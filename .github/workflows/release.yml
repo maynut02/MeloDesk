@@ -81,11 +81,14 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Verify frontend and Rust tests
-        run: |
-          npm run typecheck
-          npm run lint
-          cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Frontend typecheck
+        run: npm run typecheck
+
+      - name: Frontend lint
+        run: npm run lint
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build Tauri release and Windows NSIS installer
         run: npm run tauri:build
@@ -145,16 +148,12 @@ jobs:
 
           $assets = (Get-ChildItem "release-assets" -File | Sort-Object Name).FullName
 
-          $exists = $true
-          try {
-            gh release view $tag | Out-Null
-          } catch {
-            $exists = $false
-          }
-
-          if ($exists) {
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             gh release edit $tag --title "MeloDesk $tag" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             $argsList = @(
               "release", "create", $tag,
@@ -166,4 +165,5 @@ jobs:
             if ("${{ inputs.prerelease }}" -eq "true") { $argsList += "--prerelease" }
             $argsList += $assets
             & gh @argsList
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
