@@ -1,0 +1,11 @@
+/* 문구 아래에 연결 버튼. 버튼은 문구와 같은 세로줄에서 시작한다. */
+.notice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1rem;
+}
+
+.notice > button {
+  margin-left: var(--row-pad);
+}

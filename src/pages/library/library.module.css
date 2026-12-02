@@ -1,0 +1,127 @@
+/* 보관함 화면(/library)의 플레이리스트 줄들과 새 플레이리스트 버튼. 화면의 폭·여백과 맨 윗줄은 pages/page.module.css의 것을 쓴다. */
+
+/* 새 플레이리스트 버튼: 펼쳐지면 "+"가 돌아 닫기(×)가 된다. */
+.createButton svg {
+  transition:
+    rotate var(--dur-xl) var(--ease-out),
+    opacity var(--dur-sm) var(--ease-out);
+}
+
+.createButton[aria-expanded="true"] svg {
+  rotate: 45deg;
+}
+
+/* 최상위 층(popover)에 대신 그리는 닫기 버튼: 트리거(+)와 같은 아이콘 크기(--icon-md)로 0deg→45deg 회전을 이어받는다. */
+.createClose {
+  font-size: var(--icon-md);
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    transform 160ms var(--ease-out);
+}
+
+.createClose:active {
+  transform: scale(0.965);
+}
+
+.createClose svg {
+  rotate: 45deg;
+  transition: rotate var(--dur-xl) var(--ease-out);
+}
+
+@starting-style {
+  .createClose svg {
+    rotate: 0deg;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .createButton svg,
+  .createClose,
+  .createClose svg {
+    transition: none;
+  }
+
+  .createClose:active {
+    transform: none;
+  }
+}
+
+.list {
+  list-style: none;
+}
+
+/* 줄 끝의 재생 버튼(.rowPlay)을 줄 위에 겹쳐 둘 기준. 플레이리스트가 많을 때 화면 밖 줄의 레이아웃·그리기를 건너뛴다. */
+.item {
+  position: relative;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(3.5rem + 2 * var(--row-pad) + var(--row-gap));
+}
+
+/* 검색 결과 줄과 같은 짜임(줄 사이 틈도 같다). 오른쪽 여백은 재생 버튼 자리다. */
+.row {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: var(--row-pad) 3.5rem var(--row-pad) var(--row-pad);
+  border-top: var(--row-gap) solid transparent;
+  border-radius: var(--row-radius);
+  background-clip: padding-box;
+  color: inherit;
+  text-decoration: none;
+  transition: background-color var(--dur-sm) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item:hover .row {
+    background-color: var(--glass);
+  }
+}
+
+.row:focus-visible {
+  background-color: var(--glass-hover);
+  /* 줄이 목록 칸에 꽉 차 있어 고리는 안쪽으로 두른다. */
+  outline-offset: -2px;
+}
+
+/* 곡 줄의 썸네일과 같은 크기·모서리다(줄과 같은 중심, globals.css의 --row-radius). */
+.rowCover {
+  width: 3.5rem;
+  border-radius: var(--thumb-radius);
+  font-size: var(--icon-md);
+}
+
+.text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.title,
+.meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title {
+  font-size: var(--text-title);
+  font-weight: 600;
+}
+
+.meta {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 줄 끝의 재생 버튼(Button.module.css의 .icon.filled) */
+.rowPlay {
+  --button-icon: 1.75rem;
+
+  position: absolute;
+  top: 50%;
+  right: var(--row-pad);
+  translate: 0 -50%;
+}

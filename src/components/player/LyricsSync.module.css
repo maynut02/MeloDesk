@@ -1,0 +1,177 @@
+/*
+ * 가사 창의 "싱크 맞추기" 칸(LyricsSync). 가사를 붙여 넣는 화면과 줄마다 시각을 찍는 화면이 같은 칸에 번갈아 놓인다.
+ * 칸의 높이를 채우고 가운데(글 입력칸, 줄 목록)만 늘어난다. 안내 말과 글 입력칸은 LyricsDialog.module.css의 것을 쓴다.
+ */
+.root {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 0;
+}
+
+/* 위 줄: 재생 조작, 재생 시각, 찍은 줄 수, 가사 수정. 아래 줄(.keys)은 찍는 버튼들이다. */
+.bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.keys {
+  flex: none;
+}
+
+/* 묶음 안의 버튼(Button.module.css의 .pill). 시각과 초가 적혀 숫자 폭을 고르게 둔다. */
+.button {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 아이콘만 든 것(재생/일시정지). 알약의 글자 앞 아이콘 규칙 대신 원형 버튼과 같은 크기의 아이콘을 가운데에 둔다. */
+.button.icon {
+  width: 2.75rem;
+  padding: 0;
+}
+
+.button.icon svg {
+  margin-left: 0;
+  font-size: var(--icon-md);
+}
+
+/*
+ * 시각을 찍는 버튼. 남은 폭을 다 써서 마우스로도 누르기 쉽고, 긴 글자는 말줄임한다(말줄임이 되도록 블록으로 둔다).
+ * 초점이 늘 여기 있으므로 초점 테두리 대신 배경으로만 보인다.
+ */
+.button.tap {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tap:focus-visible {
+  box-shadow: var(--focus-inset);
+  outline: none;
+}
+
+.clock {
+  font-variant-numeric: tabular-nums;
+  flex: none;
+  min-width: 4.2rem;
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+
+.count {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 안내 말 안의 글자 버튼(이 곡 재생) */
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+
+.lines {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  list-style: none;
+}
+
+.item {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 2.5rem;
+}
+
+/*
+ * 가사 한 줄: 찍은 시각과 글. 아직 찍지 않은 줄은 흐리고, 찍은 줄은 또렷하다. 다음에 찍을 줄(data-cursor)은 밝은 바탕을 깔고,
+ * 지금 불리고 있는 줄(data-sounding)은 시각을 굵게 한다.
+ */
+.line {
+  display: grid;
+  grid-template-columns: 4.2rem minmax(0, 1fr);
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  border: 0 solid transparent;
+  border-radius: var(--inner-radius);
+  background-color: transparent;
+  background-clip: padding-box;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-body);
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-sm) ease,
+    color var(--dur-sm) ease;
+}
+
+/* 맞붙은 줄 사이의 틈(globals.css의 --row-gap): 아래 줄의 위 테두리다. 줄마다 li에 싸여 있어 li를 본다. 틈도 줄이라 가리킴이 끊기지 않는다. */
+.lines > li + li > .line {
+  border-top-width: var(--row-gap);
+}
+
+.line:focus-visible {
+  background-color: var(--glass);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .line:hover {
+    background-color: var(--glass);
+  }
+}
+
+.line[data-stamped] {
+  color: var(--fg);
+}
+
+.line[data-cursor] {
+  background-color: var(--glass-hover);
+  color: var(--fg);
+}
+
+.stamp {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: calc(var(--text-body) * 1.45);
+}
+
+.line[data-sounding] .stamp {
+  color: var(--control-on);
+}
+
+.words {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 줄 아래에 작게 붙는 것: 물려받은 번역, 간주가 시작되는 시각 */
+.sub {
+  display: block;
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .line {
+    transition: none;
+  }
+}

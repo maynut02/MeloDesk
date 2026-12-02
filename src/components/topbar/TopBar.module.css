@@ -1,0 +1,1810 @@
+/*
+ * 펼침 패널 공통 값: 안쪽 여백, 모서리 반지름, 살짝 넘쳤다가 돌아오는 스프링 곡선.
+ * 패널 모서리는 안에 겹쳐 남는 트리거(메뉴 버튼 원, 검색칸 알약)와 같은 중심으로 둥글게
+ * 트리거 반지름 + 안쪽 여백으로 잡는다. 그래야 트리거와 패널 가장자리 사이 간격이 모서리에서도 일정하다.
+ * 검색칸은 위쪽 막대 밖(첫 화면)에서도, 메뉴는 재생 화면의 곡 메뉴에서도 쓰므로 막대가 아니라 각 트리거 묶음에 둔다.
+ */
+.search,
+.menuAnchor {
+  --pad: var(--panel-pad);
+  --spring: linear(
+    0,
+    0.009,
+    0.035 2.1%,
+    0.141 4.4%,
+    0.723 12.9%,
+    0.938 16.7%,
+    1.017 19.4%,
+    1.067 22%,
+    1.083 24.3%,
+    1.077 27%,
+    1.033 33.1%,
+    1.006 38.6%,
+    0.996 45.2%,
+    1.001 63.6%,
+    1
+  );
+}
+
+/*
+ * 위쪽 막대는 창 맨 위에 고정하고 페이지는 그 아래 칸에서 스크롤한다(PageScroll). 막대 높이는 --topbar-height(globals.css)다.
+ * 앱에 하나만 있고(AppTopBar) 모든 화면이 함께 쓰며, 펼친 재생 패널(z-index 30)보다 위에 뜬다. 재생 패널은 막대 밑까지 창 전체를 덮는다.
+ *
+ * 창의 제목 표시줄이기도 하다(기본 제목 표시줄은 없앴다. src-tauri/tauri.conf.json). 막대 전체가 창을 끄는 손잡이고(-webkit-app-region: drag),
+ * 그 안의 버튼·입력칸·펼친 패널은 손잡이에서 뺀다(no-drag). 손잡이인 곳은 누름이 창으로 가서 그 아래 내용은 눌리지 않는다.
+ *
+ * 오른쪽 끝에는 창 버튼(.windowControls)이 있어 가운데 묶음(메뉴·검색칸·설정)이 그 왼쪽에서 멈춰야 한다.
+ * 오른쪽을 창 버튼만큼 비우고(--side) 왼쪽도 똑같이 비우면 묶음이 창 가운데에 온다. 창이 좁아 묶음(--center)이 다 들어가지 않으면
+ * 왼쪽 여백부터 줄이고(묶음이 왼쪽으로 밀린다), 그래도 모자라면 검색칸이 줄어든다.
+ */
+.bar {
+  --edge: 1rem;
+  --gap: 0.5rem;
+  /* 창 버튼 넷(미니 플레이어·최소화·최대화·닫기, 지름 2.5rem)과 그 사이 */
+  --window-controls: calc(2.5rem * 4 + var(--gap) * 3);
+  --side: calc(var(--edge) + var(--window-controls) + var(--gap));
+  /* 메뉴 버튼 + 검색칸(가장 넓을 때 26rem) + 설정 버튼과 그 사이 */
+  --center: calc(2.5rem * 2 + 26rem + var(--gap) * 2);
+
+  position: fixed;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 40;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--gap);
+  height: var(--topbar-height);
+  padding: 1rem var(--side) 0 clamp(1.25rem, 100vw - var(--center) - var(--side), var(--side));
+  pointer-events: none;
+  -webkit-app-region: drag;
+}
+
+.bar > * {
+  pointer-events: auto;
+}
+
+.search,
+.menuAnchor,
+.morph,
+.navControls,
+.windowControls {
+  -webkit-app-region: no-drag;
+}
+
+/* 왼쪽 끝 탐색 버튼: 뒤로, 앞으로 */
+.navControls {
+  position: absolute;
+  top: 1rem;
+  left: var(--edge);
+  display: flex;
+  gap: var(--gap);
+}
+
+@media (max-width: 740px) {
+  .navControls {
+    display: none;
+  }
+}
+
+/* 창 버튼: 최소화, 최대화(또는 이전 크기로), 닫기. 메뉴 버튼과 같은 원(.menuButton)이고 가운데 묶음과 같은 줄에 놓인다. */
+.windowControls {
+  position: absolute;
+  top: 1rem;
+  right: var(--edge);
+  display: flex;
+  gap: var(--gap);
+}
+
+/*
+ * 닫기는 가리키면 창 닫기 버튼의 관례대로 붉게 칠한다. 버튼의 가리킨 색(Button.module.css의 .icon:hover)에 덮이지 않도록 더 구체적으로 고른다.
+ * 붉은색은 곡의 색을 따르지 않아 어느 바탕에서도 같은 뜻으로 읽힌다.
+ */
+@media (hover: hover) and (pointer: fine) {
+  .menuButton.windowClose:hover:not(:disabled) {
+    background-color: rgb(232 64 52 / 0.92);
+    color: #fff;
+  }
+}
+
+.menuButton.windowClose:focus-visible {
+  background-color: rgb(232 64 52 / 0.92);
+  color: #fff;
+}
+
+/* 검색칸과 그 목록에서 여는 곡 메뉴를 묶는 요소(SearchBox). 초점만 살피고 상자는 만들지 않아, 검색칸이 그대로 막대의 칸이다. */
+.searchScope {
+  display: contents;
+}
+
+/* 검색칸 높이(--input-height)에서 알약 반지름과 패널 반지름이 나온다. */
+.search {
+  --input-height: var(--control-size);
+  --radius: calc(var(--input-height) / 2 + var(--pad));
+  /* 썸네일 없는 한 줄짜리 줄("검색 결과 모두 보기", 최근 검색어) 높이 */
+  --line-row-height: 2.5rem;
+  /* 입력칸 초기화(×)와 최근 검색어 삭제(×) 버튼의 공통 원 지름 */
+  --search-action-size: 1.75rem;
+
+  position: relative;
+  flex: 0 1 26rem;
+  min-width: 0;
+}
+
+/* 테두리 없이 반투명 흐림 배경으로만 요소를 구분한다. 결과 패널이 이 칸 뒤에서 펼쳐지므로 패널보다 위에 둔다. */
+.input {
+  position: relative;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  min-height: var(--input-height);
+  padding: 0 calc(var(--input-height) * 0.4);
+  border: 0;
+  border-radius: 999px;
+  background-color: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-body);
+  transition:
+    background-color var(--dur-sm) ease,
+    box-shadow var(--dur-sm) ease;
+}
+
+.input::placeholder {
+  color: var(--fg-placeholder);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .input:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.input:focus-visible {
+  background-color: var(--glass-active);
+  box-shadow: var(--focus-inset);
+  outline: none;
+}
+
+/* 검색어 지우기 버튼 자리만큼 오른쪽 여백을 늘려 글자가 버튼 밑으로 들어가지 않게 한다. */
+.input.hasClear {
+  padding-right: var(--input-height);
+}
+
+/* 입력칸이 비어 있고 초점이 없을 때 오른쪽에 보이는 `/` 단축키 알약 배지(원형 버튼과 구분되도록 가로로 넓은 알약 형태, 오른쪽 호와 동심원). */
+.slashHint {
+  position: absolute;
+  top: 50%;
+  right: 0.5rem;
+  z-index: 2;
+  display: inline-grid;
+  place-items: center;
+  min-width: 2rem;
+  height: 1.5rem;
+  padding: 0 0.625rem;
+  border-radius: 999px;
+  background-color: var(--glass);
+  color: var(--fg-muted);
+  font-family: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  line-height: 1;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity var(--dur-xs) ease;
+}
+
+.search:focus-within .slashHint {
+  opacity: 0;
+}
+
+.suggestionIcon {
+  flex: none;
+  color: var(--fg);
+  font-size: var(--icon-sm);
+  opacity: var(--fg-muted-alpha);
+}
+
+.thumbRound {
+  border-radius: 50%;
+}
+
+.suggestionDivider {
+  height: 1px;
+  margin: 0.375rem 0.75rem;
+  background-image: var(--divider-line);
+}
+
+/*
+ * 검색어 지우기 버튼(Button.module.css의 .icon.muted): 입력칸 오른쪽 안에 들어가는 작은 원. 입력칸보다 위에 쌓는다.
+ * 최근 검색어 삭제 버튼(.historyRemove)과 동일한 지름(--search-action-size)과 아이콘(1rem)을 공유해 세로축과 시각 크기를 맞춘다.
+ */
+.clear {
+  --button-size: var(--search-action-size);
+  --button-icon: 1rem;
+
+  position: absolute;
+  top: calc((var(--input-height) - var(--button-size)) / 2);
+  right: calc((var(--input-height) - var(--button-size)) / 2);
+  z-index: 2;
+}
+
+.clear::after {
+  content: "";
+  position: absolute;
+  inset: -0.375rem;
+  border-radius: 50%;
+}
+
+/* 나타날 때 작은 점에서 커진다. 버튼의 전환(Button.module.css)에 크기를 더하므로 부모를 붙여 쓴다. */
+.search .clear {
+  transition:
+    background-color var(--dur-sm) ease,
+    color var(--dur-sm) ease,
+    opacity var(--dur-sm) ease,
+    scale var(--dur-sm) ease;
+}
+
+@starting-style {
+  .clear {
+    opacity: 0;
+    scale: 0.6;
+  }
+}
+
+/*
+ * 원형 메뉴 버튼과 드롭다운(위쪽 막대의 메뉴·설정 메뉴, 재생 화면의 곡 메뉴, 곡 줄의 떠 있는 메뉴).
+ * 펼친 메뉴가 옆의 검색칸·곡 정보 위를 덮으므로 그보다 위에 쌓는다.
+ */
+.menuAnchor {
+  --radius: calc(var(--control-radius) + var(--pad));
+
+  position: relative;
+  z-index: 2;
+  flex: none;
+}
+
+/*
+ * 원형 메뉴 버튼(Button.module.css의 .icon.filled.muted). 배경 위에 떠 있어 뒤를 흐린다.
+ * 메뉴 패널이 이 버튼 뒤에서 펼쳐지므로 버튼을 패널보다 위에 둔다. 열린 동안에는 패널 안의 닫기 버튼 역할을 한다.
+ */
+.menuButton {
+  position: relative;
+  z-index: 1;
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+/*
+ * 펼침 패널 공통: 트리거(설정 버튼, 검색칸)가 그대로 커져서 패널이 된다.
+ * 닫힌 패널은 트리거 바로 뒤에 숨은 트리거 모양(--collapsed, clip-path)이다. 열리면 트리거 둘레로 스프링처럼
+ * 살짝 넘쳤다가 패널 모양으로 자리 잡고, 트리거는 패널 안쪽 여백만큼 들어간 자리에 그대로 남는다.
+ * 내용은 패널이 거의 다 펼쳐질 즈음 위에서부터 차례로 초점이 맞듯 또렷해진다.
+ */
+.morph {
+  position: absolute;
+  top: calc(-1 * var(--pad));
+  padding: var(--pad);
+  /* 아래 모서리만 따로 바꿀 수 있다(--bottom-radius, 검색 결과 패널). */
+  border-radius: var(--radius) var(--radius) var(--bottom-radius, var(--radius)) var(--bottom-radius, var(--radius));
+  /* 메뉴·대화상자 바탕(globals.css의 --surface, --surface-filter) */
+  background-color: var(--surface);
+  box-shadow: var(--shadow-lg);
+  -webkit-backdrop-filter: var(--surface-filter);
+  backdrop-filter: var(--surface-filter);
+  /* 열린 상태의 자르기 영역은 그림자까지 담도록 패널보다 넉넉하게, 모서리는 패널과 같은 중심으로 둥글게 잡는다. */
+  clip-path: inset(
+    -3rem -3rem -4rem -3rem round calc(var(--radius) + 3rem) calc(var(--radius) + 3rem)
+      calc(var(--bottom-radius, var(--radius)) + 3rem) calc(var(--bottom-radius, var(--radius)) + 3rem)
+  );
+  transition:
+    clip-path var(--morph-open-dur, 300ms) var(--spring),
+    opacity var(--dur-xs) ease,
+    display var(--morph-open-dur, 300ms) allow-discrete;
+}
+
+/* 닫힌 모양: 트리거 뒤로 줄어든다. 넘치지 않고 빠르게 줄어들고, 다 줄어들 즈음 사라진다. */
+.morph[hidden] {
+  display: none;
+  opacity: 0;
+  clip-path: var(--collapsed);
+  /*
+   * 누르자마자 줄어들기 시작해(처음이 빠른 곡선) 내용이 흐려지는 동안 패널도 함께 움직인다.
+   * 처음이 느리면 내용이 제자리에서 먼저 사라지고 빈 패널이 뒤늦게 줄어드는 두 단계로 보인다.
+   * 내용이 흐려진 뒤 빈 패널만 남아 있지 않도록, 줄어드는 도중부터 패널도 함께 흐려진다.
+   * 투명도 전환 시간·지연도 패널 길이에 맞춘 닫힘 시간(--morph-close-dur)에 비례해 조절한다.
+   */
+  transition:
+    clip-path var(--morph-close-dur, 180ms) var(--ease-spring),
+    opacity calc(var(--morph-close-dur, 180ms) * 0.5) ease calc(var(--morph-close-dur, 180ms) * 0.33),
+    display var(--morph-close-dur, 180ms) allow-discrete;
+}
+
+/* 열기 직전 페인트 전 크기 측정 구간(useMorphDuration): 접힌 시작 모양을 전환 없이 확정해 보정 시간으로 첫 프레임부터 펼친다. */
+.morph[data-morph-measure] {
+  opacity: 0;
+  clip-path: var(--collapsed);
+  transition: none;
+}
+
+@starting-style {
+  .morph:not([hidden]) {
+    opacity: 0;
+    clip-path: var(--collapsed);
+  }
+}
+
+/*
+ * 패널 안 줄들: --i 순서대로 늦게, 흐릿한 상태에서 또렷하게 내려앉는다.
+ * 마우스를 올리거나 고를 때의 배경색 변화는 차례 지연 없이 바로 부드럽게 바뀐다.
+ * 줄마다 transition을 따로 쓰면 이 목록을 덮어써 나타나는 효과가 사라지므로 배경색도 여기서 함께 정한다.
+ */
+.reveal {
+  --reveal-delay: calc(var(--morph-open-dur, 300ms) * 0.1 + min(var(--i, 0), 5) * 16ms);
+
+  transition:
+    opacity var(--dur-md) var(--ease-out) var(--reveal-delay),
+    filter var(--dur-lg) var(--ease-out) var(--reveal-delay),
+    transform var(--dur-xl) var(--spring) var(--reveal-delay),
+    background-color var(--dur-md) ease,
+    color var(--dur-md) ease;
+}
+
+/*
+ * 닫힐 때는 줄들이 제자리에서 한꺼번에 빠르게 흐려지고, 패널이 트리거로 줄어든다.
+ * 나타날 때처럼 줄마다 흐림·움직임을 주면 줄어드는 패널과 따로 놀아 어수선해 보인다.
+ */
+.morph[hidden] .reveal {
+  opacity: 0;
+  transition-duration: calc(var(--morph-close-dur, 180ms) * 0.5);
+  transition-delay: 0ms;
+}
+
+.morph[data-morph-measure] .reveal {
+  opacity: 0;
+  filter: blur(6px);
+  transform: translateY(-6px);
+  transition: none;
+}
+
+@starting-style {
+  .morph:not([hidden]) .reveal {
+    opacity: 0;
+    filter: blur(6px);
+    transform: translateY(-6px);
+  }
+}
+
+/*
+ * 메뉴 패널: 메뉴 버튼(원)에서 왼쪽 아래로 펼쳐진다.
+ * 버튼이 원이 아니면(플레이리스트 화면의 삭제 알약) 쓰는 쪽이 감싸는 요소에 그 폭(--origin-width)과 모서리(--origin-radius)를 준다.
+ */
+.menu {
+  --origin: var(--control-size);
+  --collapsed: inset(
+    var(--pad) var(--pad) calc(100% - var(--pad) - var(--origin))
+      calc(100% - var(--pad) - var(--origin-width, var(--origin))) round var(--origin-radius, calc(var(--origin) / 2))
+  );
+
+  right: calc(-1 * var(--pad));
+  width: min(var(--menu-width, 19rem), calc(100vw - 2rem));
+}
+
+/*
+ * 위쪽 막대 왼쪽의 메뉴(NavMenu): 버튼이 막대 왼쪽에 있어 위의 .menu를 좌우로 뒤집어 오른쪽 아래로 펼친다.
+ * 버튼은 패널의 왼쪽 위 모서리에 남고 제목은 그 오른쪽에서 시작한다. 항목이 짧아 폭은 다른 메뉴보다 좁다.
+ */
+.navMenu {
+  --menu-width: 13rem;
+  --collapsed: inset(
+    var(--pad) calc(100% - var(--pad) - var(--origin)) calc(100% - var(--pad) - var(--origin)) var(--pad) round
+      calc(var(--origin) / 2)
+  );
+
+  right: auto;
+  left: calc(-1 * var(--pad));
+}
+
+.navMenu .menuTitle {
+  padding: 0 0.75rem 0 calc(var(--origin) + 0.5rem);
+}
+
+/* 지금 보고 있는 화면의 항목은 밝혀 둔다(펼치는 메뉴와 창 옆에 고정한 메뉴가 함께 쓴다). */
+.item[aria-current="page"] {
+  background-color: var(--glass);
+}
+
+.item[aria-current="page"] .itemIcon {
+  color: var(--fg);
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item[aria-current="page"]:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.item[aria-current="page"]:focus-visible {
+  background-color: var(--glass-hover);
+}
+
+/*
+ * 떠 있는 패널(곡 줄의 메뉴: "…" 버튼·오른쪽 클릭, 현재 재생목록). 곡 줄은 스크롤 칸 안에 있어 그 안에서 펼치면 잘리고
+ * 아래 줄에 덮이며, 현재 재생목록은 버튼 두 곳(재생 화면, 미니 플레이어)이 한 패널을 연다. 그래서 메뉴 버튼 묶음(.menuAnchor)
+ * 노릇을 하는 이 요소를 최상위 층(popover)에 띄우고 쓰는 쪽(TrackMenu, QueuePanel)이 화면 좌표로 놓는다(공통 동작은 useFloating).
+ * 닫힌 뒤에도 패널이 줄어드는 동안(.morph[hidden], 300ms)은 그려 둔다.
+ *
+ * 버튼으로 열면 버튼 자리에 그 크기(--trigger)로 겹쳐 놓여, 설정 메뉴처럼 버튼이 그대로 커져 패널이 된다.
+ * 최상위 층은 버튼까지 덮으므로 같은 자리에 닫기 버튼(.floatingClose)을 대신 그린다.
+ *
+ * 떠 있는 패널 안에 또 떠 있는 패널이 들어갈 수 있다(현재 재생목록 패널 안의 곡 메뉴). 바깥 패널의 놓는 방식이 안쪽 패널에
+ * 번지지 않도록, 아래 규칙들은 이 요소 바로 아래의 패널(> .menu)만 가리킨다.
+ */
+.floating {
+  --radius: calc(var(--trigger) / 2 + var(--pad));
+
+  position: fixed;
+  inset: auto;
+  width: var(--trigger);
+  height: var(--trigger);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: none;
+  color: var(--fg);
+  transition:
+    overlay var(--morph-close-dur, 180ms) allow-discrete,
+    display var(--morph-close-dur, 180ms) allow-discrete;
+}
+
+.floating > .menu {
+  --origin: var(--trigger);
+}
+
+/*
+ * 패널이 덮은 버튼이 눌린 모습 그대로다. 패널보다 위에 둔다.
+ * 아이콘 크기는 곡 줄의 "…" 버튼(1.25rem)에 맞춘 것이고, 다른 크기의 버튼(현재 재생목록)은 쓰는 쪽이 따로 준다.
+ */
+.floatingClose {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background-color: var(--glass-active);
+  color: var(--fg);
+  font-size: var(--icon-sm);
+  cursor: pointer;
+}
+
+.floatingClose[hidden] {
+  display: none;
+}
+
+/*
+ * 버튼에서 위로 펼치는 경우(현재 재생목록: 버튼이 화면 아래쪽에 있다). 버튼은 패널의 오른쪽 아래 모서리에 남는다.
+ * 패널 왼쪽이 화면을 벗어나면 쓰는 쪽이 그만큼(--dx) 오른쪽으로 민다. 줄어든 모양은 그래도 버튼 자리다.
+ */
+.floating[data-grow="up"] > .menu {
+  --collapsed: inset(
+    calc(100% - var(--pad) - var(--origin)) calc(var(--pad) + var(--dx, 0px)) var(--pad)
+      calc(100% - var(--pad) - var(--dx, 0px) - var(--origin)) round calc(var(--origin) / 2)
+  );
+
+  top: auto;
+  right: calc(-1 * var(--pad) - var(--dx, 0px));
+  bottom: calc(-1 * var(--pad));
+}
+
+/*
+ * 한 점에서 펼치는 경우(오른쪽 클릭한 자리, 아래에 자리가 없어 버튼 위로 펼칠 때, 버튼 없이 여는 현재 재생목록).
+ * 이 요소는 크기 없이 패널의 왼쪽 끝과 그 점의 높이에 놓이고, 패널은 그 점(왼쪽 끝에서 --ox)에서 아래(below)나 위(above)로
+ * 과도한 바운스 없이 경쾌하게(clip-path, --ease-out) 펼쳐진다. 항목들은 긴 블러 스태거 없이 함께 또렷하게 나타난다.
+ */
+.floating[data-side] {
+  --trigger: var(--control-size);
+  --morph-open-dur: 210ms;
+  --morph-close-dur: 150ms;
+
+  width: 0;
+  height: 0;
+}
+
+.floating[data-side] > .menu {
+  right: auto;
+  left: 0;
+}
+
+.floating[data-side="below"] > .menu {
+  --collapsed: inset(0 calc(100% - var(--ox, 50%)) 100% var(--ox, 50%) round var(--radius));
+
+  top: 0;
+}
+
+.floating[data-side="above"] > .menu {
+  --collapsed: inset(100% calc(100% - var(--ox, 50%)) 0 var(--ox, 50%) round var(--radius));
+
+  top: auto;
+  bottom: 0;
+}
+
+.floating[data-side] > .morph {
+  transition:
+    clip-path var(--morph-open-dur, 210ms) var(--ease-out),
+    opacity var(--dur-xs) ease,
+    display var(--morph-open-dur, 210ms) allow-discrete;
+}
+
+.floating[data-side] > .morph[hidden] {
+  transition:
+    clip-path var(--morph-close-dur, 150ms) var(--ease-out),
+    opacity calc(var(--morph-close-dur, 150ms) * 0.5) ease calc(var(--morph-close-dur, 150ms) * 0.33),
+    display var(--morph-close-dur, 150ms) allow-discrete;
+}
+
+.floating[data-side] > .morph[data-morph-measure] {
+  transition: none;
+}
+
+.floating[data-side] > .morph .reveal {
+  --reveal-delay: 25ms;
+
+  transition:
+    opacity 160ms var(--ease-out) var(--reveal-delay),
+    transform 180ms var(--ease-out) var(--reveal-delay),
+    background-color var(--dur-md) ease,
+    color var(--dur-md) ease;
+}
+
+.floating[data-side] > .morph[hidden] .reveal {
+  opacity: 0;
+  transition-duration: calc(var(--morph-close-dur, 150ms) * 0.5);
+  transition-delay: 0ms;
+}
+
+.floating[data-side] > .morph[data-morph-measure] .reveal {
+  opacity: 0;
+  filter: none;
+  transform: translateY(-4px);
+  transition: none;
+}
+
+@starting-style {
+  .floating[data-side] > .morph:not([hidden]) .reveal {
+    opacity: 0;
+    filter: none;
+    transform: translateY(-4px);
+  }
+}
+
+.floating[data-side] > .menu .menuTitle {
+  padding-right: 0.75rem;
+}
+
+.floating[data-side] > .menu .menuBackRow {
+  padding-right: 0;
+}
+
+/*
+ * 떠 있는 메뉴가 펼친 쪽의 자리(--room, floatingPlace가 준다)보다 길면 그 화면 안에서 스크롤한다(키가 작은 창의 긴 곡 메뉴).
+ * 자리가 넉넉하면 아무 일도 없다. 높이를 보이는 화면에 맞추는 쪽(useDrilldown)은 이 높이를 그대로 따른다.
+ *
+ * 패널의 아래 안쪽 여백을 화면(.menuView)이 대신 갖는다(칸은 그만큼 패널의 여백으로 내려간다. 겉모양은 같다).
+ * 줄이 나타날 때 스프링으로 제자리를 살짝 지나치는데(.reveal), 맨 아랫줄이 내용 칸 밖으로 나가면 그 순간만 넘친 것으로 쳐
+ * 아래 끝이 흐려졌다 돌아온다. 여백 안에서 지나치는 것은 넘침이 아니다.
+ * 위아래 끝의 흐림은 ScrollFade.module.css가 맡는다(쓰는 쪽이 함께 붙인다).
+ */
+.floating > .menu .menuViewport {
+  margin-bottom: calc(-1 * var(--pad));
+}
+
+.floating > .menu .menuView {
+  max-height: calc(var(--room) - var(--pad));
+  padding-bottom: var(--pad);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+
+/*
+ * 제목줄 아래의 항목을 한 칸(.menuItems)으로 묶은 화면(곡 메뉴, 앨범·플레이리스트 메뉴)은 제목줄을 제자리에 두고 그 칸만 스크롤한다.
+ * 제목이 항목과 함께 올라가 사라지지 않는다. 아래 여백은 위와 같은 까닭으로 스크롤하는 칸이 갖는다.
+ * 칸의 위아래 끝은 흐린다(ScrollFade.module.css. 쓰는 쪽이 함께 붙인다). 항목 한 줄 높이쯤에 걸쳐 짧게 흐린다.
+ */
+.floating > .menu .menuView:has(> .menuItems) {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+  overflow: hidden;
+}
+
+.floating > .menu .menuItems {
+  --fade: 2.5rem;
+
+  min-height: 0;
+  padding-bottom: var(--pad);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+
+/*
+ * 긴 목록에서 고르는 하위 화면(.menuListView. 플레이리스트에 담기)은 처음 화면의 높이(--first-height, useDrilldown이 준다)까지 쓰고,
+ * 목록이 그보다 길면 목록 칸(.menuList)만 스크롤한다. 들어가도 패널 높이가 그대로라, 줄어든 패널 안에서 몇 줄씩 넘겨 보지 않는다.
+ * 목록이 짧으면 그만큼만 차지한다. 목록을 받는 동안(.menuList[aria-busy])에는 처음 화면의 높이를 지켜, 줄었다가 다시 늘지 않는다.
+ * 뒤로 줄과 목록 아래의 항목은 제자리에 남는다.
+ */
+.floating > .menu .menuListView {
+  display: flex;
+  flex-direction: column;
+  max-height: var(--first-height, calc(var(--room) - var(--pad)));
+  overflow: hidden;
+}
+
+.floating > .menu .menuListView > :not(.menuList) {
+  flex: none;
+}
+
+.floating > .menu .menuList {
+  --fade: 2.5rem;
+
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+
+.floating > .menu .menuList[aria-busy="true"] {
+  flex-basis: 100dvh;
+}
+
+/*
+ * 메뉴 안의 화면 전환(드릴다운, useDrilldown). 처음 화면과 하위 화면을 같은 칸에 겹쳐 두고,
+ * 보이지 않는 쪽은 옆으로 밀어 투명하게 둔다(처음 화면은 왼쪽, 하위 화면은 오른쪽).
+ * 바깥 칸 높이는 useDrilldown이 보이는 화면 높이로 정하고, 그 사이를 부드럽게 늘이고 줄인다.
+ */
+.menuViewport {
+  display: grid;
+  overflow: clip;
+  contain: layout style;
+  transition:
+    height var(--dur-xl) var(--ease-out),
+    opacity var(--dur-sm) ease;
+}
+
+/* 하위 화면의 줄은 나타나는 효과(.reveal)가 없으므로, 닫힐 때는 화면째 흐린다. */
+.morph[hidden] .menuViewport {
+  opacity: 0;
+}
+
+.menuView {
+  --fade: 2.5rem;
+
+  grid-area: 1 / 1;
+  align-self: start;
+  min-width: 0;
+  max-height: calc(100dvh - 5rem);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  transition:
+    transform var(--dur-xl) var(--ease-out),
+    opacity var(--dur-md) ease;
+}
+
+.menuView[data-state="behind"] {
+  transform: translateX(-30%);
+  opacity: 0;
+}
+
+.menuView[data-state="ahead"] {
+  transform: translateX(30%);
+  opacity: 0;
+}
+
+/* 하위 화면 맨 윗줄: 처음 화면의 제목줄과 같은 높이·자리. 오른쪽은 위에 겹쳐 남는 메뉴 버튼 자리라 비운다. */
+.menuBackRow {
+  display: flex;
+  align-items: center;
+  height: var(--origin);
+  padding-right: calc(var(--origin) + 0.5rem);
+}
+
+/*
+ * 뒤로 버튼: 오른쪽 위 메뉴 버튼과 마주 보는 같은 높이의 알약. 화살표와 이름만 감싸고, 바탕은 가리키거나 고를 때만 칠한다.
+ * 화살표는 왼쪽 끝 원(지름 --origin)의 가운데에 온다.
+ */
+.menuBack {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+  height: var(--origin);
+  padding: 0 1rem 0 calc((var(--origin) - 1.25rem) / 2);
+  border: 0;
+  border-radius: 999px;
+  background-color: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--text-title);
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color var(--dur-md) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .menuBack:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.menuBack:focus-visible {
+  background-color: var(--glass-active);
+  outline-offset: -2px;
+}
+
+.menuBack svg {
+  flex: none;
+  font-size: var(--icon-sm);
+}
+
+/* 패널 맨 윗줄: 왼쪽에 제목, 오른쪽은 위에 겹쳐 남는 메뉴 버튼 자리. 제목이 길면 말줄임한다(곡 제목은 흐른다). */
+.menuTitle {
+  display: flex;
+  align-items: center;
+  height: var(--origin);
+  padding: 0 calc(var(--origin) + 0.5rem) 0 0.75rem;
+  font-size: var(--text-title);
+  font-weight: 700;
+}
+
+.menuTitleText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 제목줄 바로 아래 항목(이나 항목을 묶은 칸)은 위에 겹쳐 남는 메뉴 버튼과 붙지 않도록 패널 안쪽 여백만큼 띄운다. */
+.menuTitle + .item,
+.menuTitle + .menuItems,
+.menuBackRow + .item {
+  margin-top: var(--pad);
+}
+
+/*
+ * 패널 안의 양식·물음(새 플레이리스트의 이름, 플레이리스트의 이름 바꾸기·삭제 물음, 대화상자를 닫을지 묻는 칸).
+ * 위 여백은 제목줄 옆에 겹쳐 남는 버튼과 붙지 않게 띄우는 것이다(위의 .menuTitle + .item과 같다).
+ * 좌우·아래로는 더 들이지 않는다. 입력칸·버튼 묶음이 위의 버튼(트리거, 뒤로 버튼)과 똑같이 패널 안쪽 여백(--pad)만큼만 떨어져
+ * 양 끝이 같은 세로줄에 오고, 묶음의 바깥 모서리(1.25rem)도 패널 모서리(1.25rem + --pad)와 같은 중심이 된다.
+ */
+.menuBox {
+  margin-top: var(--pad);
+}
+
+/* 물음: 묻는 말 아래에 버튼 묶음(ButtonGroup.module.css)이 줄을 다 채운다. */
+.menuConfirm {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+/* 묻는 말은 제목줄의 글자와 같은 세로줄에서 시작한다(.menuTitle의 왼쪽 여백). 되돌릴 수 없는 일을 묻는 것이라 경고 색이다. */
+.menuConfirm > p {
+  padding: 0.25rem 0.75rem 0;
+  color: var(--danger);
+  font-size: var(--text-meta);
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+.menuConfirm button {
+  flex: 1;
+}
+
+/* 검색 결과: 검색칸(알약)에서 아래로 펼쳐진다. 맨 위는 검색칸이 겹쳐 남는 자리라 그만큼 비운다. */
+.searchPanel {
+  --collapsed: inset(
+    var(--pad) var(--pad) calc(100% - var(--pad) - var(--input-height)) var(--pad) round calc(var(--input-height) / 2)
+  );
+
+  right: calc(-1 * var(--pad));
+  left: calc(-1 * var(--pad));
+  padding-top: calc(var(--pad) + var(--input-height) + var(--pad));
+}
+
+/*
+ * 맨 아래가 한 줄짜리 줄("모두 보기", 최근 검색어)이면 패널 아래 모서리를 그 줄과 같은 중심으로 둥글게 한다.
+ * 이 줄은 검색칸보다 낮아(큰 검색칸 3.25rem, 이 줄 2.5rem) 둥근 끝이 높이의 절반으로 잘리므로,
+ * 위 모서리(검색칸 기준)를 그대로 두면 아래 모서리 쪽 간격만 넓어진다. 작은 검색칸은 두 높이가 같아 위아래가 같다.
+ */
+.searchPanel[data-show-all],
+.searchPanel[data-history] {
+  --bottom-radius: calc(var(--line-row-height) / 2 + var(--pad));
+}
+
+/* 결과 줄끼리는 곡 목록처럼 붙이고, 마지막 줄과 "모두 보기" 줄 사이는 검색칸과 첫 줄 사이(--pad)만큼 띄운다. */
+.resultOptions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pad);
+}
+
+/*
+ * 결과가 화면보다 길면 패널 안에서 스크롤한다("모두 보기" 줄은 그 아래에 늘 보인다). 위아래 끝은 흐린다(ScrollFade.module.css).
+ * 새 결과를 기다리는 동안 직전 결과는 흐리게 남긴다.
+ */
+.resultList {
+  max-height: calc(100dvh - 9rem);
+  overflow-y: auto;
+  transition: opacity var(--dur-sm) ease;
+}
+
+/* 결과 한 줄 높이쯤에 걸쳐 짧게 흐린다. */
+.resultOptions > .resultList {
+  --fade: 2.5rem;
+}
+
+.resultList[data-stale] {
+  opacity: 0.45;
+}
+
+/* 화살표로 고른 줄을 밝히고, 마우스를 올린 줄은 그보다 옅게 밝힌다. */
+.result {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: var(--row-pad);
+  border: 0 solid transparent;
+  border-radius: calc(var(--radius) - var(--pad));
+  background-clip: padding-box;
+  cursor: pointer;
+}
+
+/* 맞붙은 줄 사이의 틈(globals.css의 --row-gap): 아래 줄의 위 테두리다. 첫 줄·끝 줄의 바깥쪽은 패널 여백 그대로다. */
+.result + .result {
+  border-top-width: var(--row-gap);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .result:hover {
+    background-color: var(--glass);
+  }
+}
+
+.result[aria-selected="true"] {
+  background-color: var(--glass-hover);
+}
+
+/* 목록 아래 "검색 결과 모두 보기" 줄. 썸네일이 없어 한 줄 높이(--line-row-height)만 차지한다. */
+.showAll {
+  min-height: var(--line-row-height);
+  color: var(--fg-muted);
+}
+
+.showAll .resultTitle {
+  font-size: var(--text-body);
+  font-weight: 500;
+}
+
+.showAll[aria-selected="true"] {
+  color: var(--fg);
+}
+
+.resultList[data-stale] .result,
+.result[aria-hidden="true"] {
+  cursor: default;
+}
+
+/*
+ * 검색 기록 줄: 썸네일 없이 검색어 한 줄(--line-row-height), 오른쪽 끝에 삭제 버튼.
+ * 검색어는 검색칸 글자와 같은 세로줄에서 시작하고, 삭제 버튼은 줄의 둥근 끝과 같은 중심에 놓여(위·아래·오른쪽 여백이 같다)
+ * 검색칸 지우기 버튼과 같은 세로줄에 온다. 줄 사이 틈(테두리)은 그 높이 밖에 둔다(content-box).
+ */
+.historyEntry {
+  box-sizing: content-box;
+  min-height: var(--line-row-height);
+  padding-block: 0;
+  padding-inline: calc(var(--input-height) * 0.4) calc((var(--line-row-height) - var(--search-action-size)) / 2);
+}
+
+/* 자동완성 추천 검색어 줄: .result의 padding을 덮어쓰도록 뒤에 선언해 한 줄 높이로 슬림하게 유지한다. */
+.suggestionEntry {
+  box-sizing: content-box;
+  min-height: 2.375rem;
+  padding-block: 0;
+  padding-inline: 0.75rem;
+}
+
+.historyText {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-body);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 최근 검색어 지우기(Button.module.css의 .icon.muted). 입력칸 지우기(.clear)와 동일한 원 지름과 아이콘 크기를 공유한다. */
+.historyRemove {
+  --button-size: var(--search-action-size);
+  --button-icon: 1rem;
+
+  position: relative;
+}
+
+.historyRemove::after {
+  content: "";
+  position: absolute;
+  inset: -0.375rem;
+  border-radius: 50%;
+}
+
+/* 썸네일 자리. 지금 곡 표시(PlayingBars)를 썸네일과 같은 모양으로 덮는다. */
+.thumbBox {
+  position: relative;
+  flex: none;
+  border-radius: calc(var(--radius) - var(--pad) - var(--row-pad));
+}
+
+.thumb {
+  display: block;
+  flex: none;
+  width: 3rem;
+  height: 3rem;
+  /* 결과 줄(반지름 --radius − --pad, 안쪽 여백 --row-pad)과 같은 중심으로 둥글게. 작은 검색칸에서는 --thumb-radius와 같다. */
+  border-radius: calc(var(--radius) - var(--pad) - var(--row-pad));
+  outline: var(--photo-outline);
+  outline-offset: -1px;
+  background-color: var(--glass);
+  object-fit: cover;
+}
+
+.resultText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.resultTitle,
+.resultMetaText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.resultTitle {
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+
+/* 둘째 줄. 길면 글만 말줄임하고 뒤에 붙는 가사 표시(LyricsMark)는 남긴다. */
+.resultMeta {
+  display: flex;
+  align-items: center;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+.resultMetaText {
+  min-width: 0;
+}
+
+/* 불러오는 동안 글자 자리 */
+.skeleton {
+  display: block;
+  height: 0.8em;
+  border-radius: var(--skeleton-radius);
+  background-color: var(--skeleton);
+  animation: skeleton-pulse 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes skeleton-pulse {
+  to {
+    opacity: 0.4;
+  }
+}
+
+:root[data-doc-hidden] .skeleton,
+:is([inert], [hidden]) .skeleton {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton {
+    animation: none;
+  }
+}
+
+/* 버튼처럼 좌우가 완전히 둥근 키캡 배지(Enter, ? 등). 1글자 키도 균형 잡힌 알약이 되도록 최소 너비를 둔다. */
+.enterHint {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  min-width: 2rem;
+  height: 1.5rem;
+  padding: 0 0.5rem;
+  border-radius: 999px;
+  background-color: var(--glass-hover);
+  color: var(--fg-muted);
+  font-family: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* 안내 문구("검색 기록이 없습니다." 등). 검색칸 글자와 같은 세로줄에서 시작한다. */
+.searchMessage {
+  padding: 0.5rem calc(var(--input-height) * 0.4);
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+.groupLabel {
+  padding: 0.5rem 0.75rem 0.375rem;
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.625rem 0.75rem;
+  border: 0 solid transparent;
+  /* 패널 반지름에서 안쪽 여백을 뺀 1.25rem(20px). 패널과 같은 중심이고 트리거와도 같은 곡률이다. */
+  border-radius: calc(var(--radius) - var(--pad));
+  background: transparent;
+  background-clip: padding-box;
+  color: inherit;
+  font: inherit;
+  /* 항목이 링크일 수 있다(위쪽 막대의 메뉴). */
+  text-decoration: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* 맞붙은 항목 사이의 틈(globals.css의 --row-gap): 아래 항목의 위 테두리다. 첫 항목·끝 항목의 바깥쪽은 패널 여백 그대로다. */
+.item + .item {
+  border-top-width: var(--row-gap);
+}
+
+/* 나타나는 효과(.reveal)가 없는 줄(설정 하위 화면)도 배경이 부드럽게 바뀌게 한다. .reveal 줄은 거기서 함께 정한다. */
+.item:not(.reveal) {
+  transition: background-color var(--dur-md) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item:hover {
+    background-color: var(--glass);
+  }
+}
+
+.item:focus-visible {
+  background-color: var(--glass);
+  outline-offset: -2px;
+}
+
+/*
+ * 지금은 누를 것이 없는 항목(이미 다음 곡인 곡의 "다음에 재생", 빈 플레이리스트의 "재생" 등). 지금 상태를 말하는 글이기도 해서
+ * 읽히도록 조금만 흐리게 한다. 커서는 꺼진 버튼과 같다(globals.css).
+ */
+.item[aria-disabled="true"] {
+  color: var(--fg-muted);
+}
+
+/* 되돌릴 수 없는 항목(목록에서 빼기). 글자와 아이콘만 붉고, 가리키면 바탕도 붉어진다(globals.css의 --danger*). */
+.itemDanger,
+.itemDanger .itemIcon {
+  color: var(--danger);
+}
+
+.itemDanger .itemIcon {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .itemDanger:hover {
+    background-color: var(--danger-glass);
+  }
+}
+
+.itemDanger:focus-visible {
+  background-color: var(--danger-glass);
+}
+
+/* 항목 오른쪽 끝에 붙는 것(하위 메뉴 화살표, 스위치). 글자가 남은 폭을 채워 오른쪽으로 민다. */
+.itemEnd {
+  flex: none;
+  align-self: center;
+  margin-left: auto;
+}
+
+/* 하위 메뉴 화살표 */
+svg.itemEnd {
+  color: var(--fg);
+  font-size: var(--icon-sm);
+  opacity: var(--fg-muted-alpha);
+}
+
+/* 고른 라디오 항목의 체크 표시. 선택된 항목임을 분명히 보이도록 글자 색(--fg)으로 밝힌다. */
+svg.itemCheck {
+  color: var(--fg);
+  opacity: 1;
+}
+
+.item[role="menuitemradio"][aria-checked="true"] {
+  background-color: var(--glass);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item[role="menuitemradio"][aria-checked="true"]:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.item[role="menuitemradio"][aria-checked="true"]:focus-visible {
+  background-color: var(--glass-hover);
+}
+
+/*
+ * 항목 묶음 사이의 구분선(곡 메뉴: 곡을 어디에 넣는 항목들과 검색·복사 사이). 현재 재생목록 패널의 구분선과 같은 모양이다:
+ * 양 끝이 서서히 사라지는 1px 선, 패널 바탕에서 뽑은 옅은 색(globals.css의 --divider-line).
+ * 항목의 아이콘·글자와 같은 세로줄에서 시작하고 끝난다.
+ */
+.menuDivider {
+  height: 1px;
+  margin: 0.5rem 0.75rem;
+  background-image: var(--divider-line);
+}
+
+/* 켜고 끄는 항목의 스위치. 항목의 한가운데에 놓인다(.itemEnd). 손잡이는 둘레에서 0.125rem씩 떨어진다. */
+.switch {
+  --width: 2rem;
+  --knob: 0.875rem;
+  --inset: 0.125rem;
+
+  position: relative;
+  flex: none;
+  width: var(--width);
+  height: calc(var(--knob) + 2 * var(--inset));
+  border-radius: 999px;
+  background-color: var(--control-off);
+  transition: background-color var(--dur-sm) ease;
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: var(--inset);
+  left: var(--inset);
+  width: var(--knob);
+  height: var(--knob);
+  border-radius: 50%;
+  background-color: var(--fg);
+  transition:
+    transform var(--dur-sm) ease,
+    background-color var(--dur-sm) ease;
+}
+
+.item[aria-checked="true"] .switch {
+  background-color: var(--control-on);
+}
+
+.item[aria-checked="true"] .switch::after {
+  background-color: var(--control-hole);
+  transform: translateX(calc(var(--width) - var(--knob) - 2 * var(--inset)));
+}
+
+.itemText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+/* 줄 높이를 앞의 아이콘 크기(--icon-sm)와 같게 두어, 위로 맞춘 아이콘이 이름의 첫 줄 한가운데에 온다. */
+.itemLabel {
+  font-size: var(--text-body);
+  font-weight: 600;
+  line-height: var(--icon-sm);
+}
+
+.itemDescription {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  line-height: 1.4;
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+/* 하위 메뉴 상단 안내 문구(예: 크로스페이드 설명) */
+.menuHelper {
+  padding: 0.375rem 0.75rem 0.5rem;
+}
+
+/* AirPlay 출력 장치 선택 · 지연 설정 */
+.airplayPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  margin-top: 0.375rem;
+  padding-bottom: 0.25rem;
+}
+
+.airplayGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.airplayHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: 2.25rem;
+  padding: 0.125rem 0.375rem 0.375rem 0.75rem;
+}
+
+.airplayHeaderTitle {
+  color: var(--fg);
+  font-size: var(--text-body);
+  font-weight: 700;
+}
+
+.airplaySectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: 1.75rem;
+  padding: 0 0.375rem 0 0.75rem;
+}
+
+.airplaySectionTitle {
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.airplayRefresh {
+  --button-size: 1.75rem;
+  --button-icon: 1rem;
+
+  position: relative;
+}
+
+.airplayRefresh::after {
+  content: "";
+  position: absolute;
+  inset: -0.375rem;
+  border-radius: 50%;
+}
+
+.airplayList {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.airplayDevice {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.5rem 0.75rem 0.5rem 0.5rem;
+  border: 0;
+  border-radius: calc(var(--radius) - var(--pad));
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.airplayDevice:not(.reveal) {
+  transition: background-color var(--dur-sm) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .airplayDevice:hover {
+    background-color: var(--glass);
+  }
+}
+
+.airplayDevice:focus-visible {
+  background-color: var(--glass);
+  outline-offset: -2px;
+}
+
+.airplayDevice[aria-checked="true"] {
+  background-color: var(--glass);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .airplayDevice[aria-checked="true"]:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.airplayDevice[aria-checked="true"]:focus-visible {
+  background-color: var(--glass-hover);
+}
+
+.airplayBadge {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 50%;
+  background-color: var(--glass);
+  color: var(--fg-muted);
+  font-size: var(--icon-sm);
+  transition:
+    background-color var(--dur-sm) ease,
+    color var(--dur-sm) ease;
+}
+
+.airplayDevice[aria-checked="true"] .airplayBadge {
+  background-color: var(--control-on);
+  color: var(--control-hole);
+}
+
+.airplayDevice[data-state="busy"] .airplayBadge {
+  background-color: var(--glass-active);
+  color: var(--fg);
+}
+
+.airplayDeviceText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.airplayDeviceName {
+  overflow: hidden;
+  font-size: var(--text-body);
+  font-weight: 600;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.airplayDeviceMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.airplayMetaText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.airplayDot {
+  flex: none;
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+}
+
+.airplayDot[data-status="connected"] {
+  background-color: #4ade80;
+}
+
+.airplayDot[data-status="busy"] {
+  background-color: #fbbf24;
+}
+
+.airplayEmpty {
+  padding: 0.625rem 0.75rem;
+  border-radius: calc(var(--radius) - var(--pad));
+  background-color: rgb(255 255 255 / 0.04);
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+.airplayMeta {
+  font-variant-numeric: tabular-nums;
+}
+
+.airplayError {
+  margin: 0.25rem 0.25rem 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.75rem;
+  background-color: var(--danger-glass);
+  color: var(--danger);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+.airplayDivider {
+  height: 1px;
+  margin: 0 0.75rem;
+  background-image: var(--divider-line);
+}
+
+.airplayLatency {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.airplayLatencyHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0 0.75rem;
+}
+
+.airplayLatencyValue {
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.airplayLatencyCurrent {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+/* 4x2 균등 세그먼트 격자: 바깥 1rem(16px) = 안쪽 0.75rem(12px) + 안쪽 여백 0.25rem(4px) 동심원 */
+.airplayLatencyGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.25rem;
+  margin-inline: 0.25rem;
+  padding: 0.25rem;
+  border-radius: 1rem;
+  background-color: rgb(0 0 0 / 0.2);
+}
+
+.airplayLatencyOption {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  height: 2rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.75rem;
+  background-color: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-sm) ease,
+    color var(--dur-sm) ease,
+    transform var(--dur-xs) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .airplayLatencyOption:hover {
+    background-color: var(--glass);
+    color: var(--fg);
+  }
+}
+
+.airplayLatencyOption:focus-visible {
+  background-color: var(--glass);
+  color: var(--fg);
+  outline-offset: -2px;
+}
+
+.airplayLatencyOption:active {
+  transform: scale(0.96);
+}
+
+.airplayLatencyOptionActive {
+  background-color: var(--control-on);
+  color: var(--control-hole);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .airplayLatencyOptionActive:hover {
+    background-color: var(--control-on);
+    color: var(--control-hole);
+  }
+}
+
+.airplayLatencyOptionActive:focus-visible {
+  background-color: var(--control-on);
+  color: var(--control-hole);
+}
+
+/* 5밴드 그래픽 이퀄라이저 하위 화면 */
+.eqPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding-bottom: 0.375rem;
+}
+
+.eqPresets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  padding-inline: 0.5rem;
+}
+
+.eqPreset {
+  height: 1.875rem;
+  padding: 0 0.75rem;
+  border: 0;
+  border-radius: 999px;
+  background-color: var(--glass);
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-sm) ease,
+    color var(--dur-sm) ease,
+    transform var(--dur-xs) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .eqPreset:hover {
+    background-color: var(--glass-hover);
+    color: var(--fg);
+  }
+}
+
+.eqPreset:active {
+  transform: scale(0.96);
+}
+
+.eqPresetActive {
+  background-color: var(--control-on);
+  color: var(--control-hole);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .eqPresetActive:hover {
+    background-color: var(--control-on);
+    color: var(--control-hole);
+  }
+}
+
+.eqBands {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  padding: 0.375rem 0.625rem;
+}
+
+.eqBand {
+  display: grid;
+  grid-template-columns: 3rem minmax(0, 1fr) 3.25rem;
+  align-items: center;
+  gap: 0.625rem;
+  min-height: 1.5rem;
+}
+
+.eqFreq,
+.eqValue {
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.eqFreq {
+  color: var(--fg-muted);
+  font-weight: 600;
+}
+
+.eqValue {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  cursor: default;
+  transition: color var(--dur-sm) ease;
+}
+
+.eqValue[data-active] {
+  color: var(--fg);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* 앱 재생·음량 슬라이더(Transport.module.css)와 같은 무손잡이 알약 막대: 중앙(0dB)에서 양쪽으로 채워진다. */
+.eqSlider {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+}
+
+.eqTrack {
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 10px;
+  overflow: clip;
+  border-radius: 999px;
+  background-color: var(--control-off);
+  clip-path: inset(2px 0 round 999px);
+  contain: layout style;
+  transform: translateY(-50%);
+  transition: clip-path var(--dur-sm) var(--ease-out);
+}
+
+.eqCenter {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  background-color: var(--fg);
+  opacity: 0.22;
+  transform: translateX(-50%);
+}
+
+.eqFill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--eq-start, 50%);
+  width: var(--eq-width, 0%);
+  border-radius: 999px;
+  background-color: var(--control-on);
+  opacity: 0.82;
+  transition: opacity var(--dur-sm) var(--ease-out);
+}
+
+.eqFill[data-zero] {
+  left: calc(50% - 3px);
+  width: 6px;
+  opacity: 0.5;
+}
+
+.eqSlider:is(:has(.eqRange:active), :has(.eqRange:focus-visible)) .eqTrack {
+  clip-path: inset(0 round 999px);
+}
+
+.eqSlider:is(:has(.eqRange:active), :has(.eqRange:focus-visible)) .eqFill {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .eqSlider:hover .eqTrack {
+    clip-path: inset(0 round 999px);
+  }
+
+  .eqSlider:hover .eqFill {
+    opacity: 1;
+  }
+}
+
+.eqSlider:has(.eqRange:focus-visible) {
+  outline: var(--focus-ring);
+  outline-offset: 4px;
+}
+
+.eqRange {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  transform: translateY(-50%);
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.eqRange::-webkit-slider-thumb {
+  width: 1px;
+  height: 100%;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.eqRange::-moz-range-thumb {
+  width: 1px;
+  height: 100%;
+  border: 0;
+}
+
+@media (pointer: coarse) {
+  .eqRange {
+    height: 36px;
+  }
+}
+
+.eqReset {
+  align-self: flex-end;
+  margin-right: 0.5rem;
+  --button-size: 2rem;
+  --button-pad: 0.875rem;
+  font-size: var(--text-caption);
+}
+
+/* 동작 항목(곡 메뉴 등) 앞의 아이콘. 반투명 color 대신 불투명 색 + opacity를 써서 fill+stroke 겹침 현상을 막는다. */
+.itemIcon {
+  flex: none;
+  color: var(--fg);
+  font-size: var(--icon-sm);
+  opacity: var(--fg-muted-alpha);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .menuViewport,
+  .menuView,
+  .floating,
+  .search .clear,
+  .slashHint,
+  .airplayDevice,
+  .airplayBadge,
+  .airplayLatencyOption,
+  .eqPreset,
+  .eqTrack,
+  .eqFill,
+  .eqValue,
+  .switch,
+  .switch::after {
+    transition-duration: 0ms;
+  }
+
+  .airplayLatencyOption:active,
+  .eqPreset:active {
+    transform: none;
+  }
+
+  .morph,
+  .morph[hidden],
+  .floating[data-side] > .morph,
+  .floating[data-side] > .morph[hidden],
+  .reveal,
+  .morph[hidden] .reveal,
+  .floating[data-side] > .morph .reveal,
+  .floating[data-side] > .morph[hidden] .reveal {
+    transform: none;
+    filter: none;
+    clip-path: none;
+    transition-property: opacity, display, background-color, color;
+    transition-duration: 0ms;
+    transition-delay: 0ms;
+  }
+}

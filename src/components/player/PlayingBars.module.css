@@ -1,0 +1,84 @@
+/*
+ * 지금 곡 표시: 썸네일을 어둡게 덮고 가운데에 막대 셋을 세운다. 모서리는 감싼 요소를 따른다.
+ * 막대 높이는 썸네일의 36%이되 1.5rem을 넘지 않는다. 굵기와 간격은 그대로라, 큰 앨범아트(홈의 카드)에서 높이만 따라 커지면
+ * 가늘고 긴 선 셋이 된다.
+ *
+ * scaleY로 줄이면 끝 모서리 곡률까지 함께 찌그러져 짧을 때 각진 네모가 된다. 대신 막대 슬롯(.bar)은 아래 반원만 깎고
+ * 안쪽 막대(::after)는 위 반원만 깎은 뒤 GPU translateY로 오르내리게 해, 모든 높이에서 반지름 2px 반원을 그대로 지키며
+ * 가장 짧을 때(높이 4px = 너비 4px) 온전한 원형 점으로 수렴한다.
+ */
+.bars {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: inherit;
+  background-color: var(--cover-scrim);
+  contain: strict;
+  isolation: isolate;
+}
+
+/*
+ * 굵기와 간격은 4px로 둔다. 화면 배율이 125%·150%·175%여도 기기 픽셀로 정수(5·6·7)가 되어 세 막대가 픽셀 격자의 같은 자리에
+ * 놓이고 똑같이 그려진다(3px이면 3.75·4.5가 되어 막대마다 굵기가 달라 보인다).
+ * 연속 ease-in-out GPU 합성기 애니메이션(steps 없음)으로 화면 주사율(120Hz·144Hz·240Hz 등)에 맞춰 부드럽게 보간된다.
+ * 기본값은 paused라 일시정지나 움직임 줄이기 설정에서 고른 높이로 서 있다.
+ */
+.bar {
+  position: relative;
+  width: 4px;
+  height: min(36%, 1.5rem);
+  border-radius: 0 0 2px 2px;
+  overflow: clip;
+}
+
+.bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 2px 2px 0 0;
+  background-color: var(--fg);
+  animation: wave var(--wave-dur, 833ms) ease-in-out var(--wave-delay, -208ms) infinite alternate paused;
+}
+
+.bar:nth-child(1) {
+  --wave-dur: 833ms;
+  --wave-delay: -208ms;
+}
+
+.bar:nth-child(2) {
+  --wave-dur: 667ms;
+  --wave-delay: -375ms;
+}
+
+.bar:nth-child(3) {
+  --wave-dur: 1000ms;
+  --wave-delay: -375ms;
+}
+
+/* 높이는 점(4px = 너비와 동일)에서 100%까지 고정 반원 곡률을 유지하며 연속으로 오간다. */
+@keyframes wave {
+  from {
+    transform: translateY(calc(100% - 4px));
+  }
+
+  to {
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bars[data-playing] .bar::after {
+    animation-play-state: running;
+    will-change: transform;
+  }
+
+  /* 숨겨진 창(최소화·트레이), 펼친 재생 화면 아래(PageLayer inert), 닫힌 패널(hidden)에서는 합성기 틱을 완전히 멈춘다. */
+  :root[data-doc-hidden] .bars[data-playing] .bar::after,
+  :is([inert], [hidden]) .bars[data-playing] .bar::after {
+    animation-play-state: paused;
+    will-change: auto;
+  }
+}

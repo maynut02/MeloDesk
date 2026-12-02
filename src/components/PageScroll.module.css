@@ -1,0 +1,39 @@
+/*
+ * 페이지 한 장. 위쪽 막대(창의 제목 표시줄. TopBar.module.css) 아래, 창 옆에 고정된 패널(globals.css의 --page-left, --page-right)
+ * 사이를 채우고, 내용은 문서가 아니라 이 안에서 스크롤한다. 옆 패널이 들어오고 나가면 패널과 같은 시간·곡선으로 넓어지고 좁아진다.
+ * 위쪽 끝은 옆 패널의 위쪽 끝과 같은 높이다(--page-top). 스크롤한 내용이 패널보다 위로 올라가 보이지 않는다.
+ * 막대와 옆 패널은 페이지에 속하지 않는다: 내용이 그 밑으로 들어가지 않는다. 배경(Backdrop)만 이 칸 밖에서 창 전체를 채운다.
+ * 내용이 막대 밑과 창 아래 끝에서 날카롭게 잘리지 않도록 위아래 끝을 넓고 진하게 흐린다
+ * (ScrollFade.module.css의 .fade, .deep. PageScroll이 함께 붙인다).
+ */
+.page {
+  position: fixed;
+  inset: var(--page-top) var(--page-right) 0 var(--page-left);
+  overflow-y: auto;
+  transition:
+    left var(--side-slide) var(--side-ease),
+    right var(--side-slide) var(--side-ease);
+}
+
+/*
+ * 곡을 재생하는 동안은 아래 끝에 미니 플레이어가 떠 있다. 알약에 덮이는 높이는 다 비우고(--fade-hold) 알약 윗변에서 바로 위로 흐린다.
+ * 알약 뒤에서 흐리면 흐림이 보이지 않아, 아래로 넘길 것이 남았는지 알 수 없다. 내용이 알약 뒤로 또렷하게 지나가지도 않는다.
+ * 알약 위 띄움(1rem)까지 비우거나 끝이 오래 비는 곡선(.deep)을 쓰면, 내용이 알약보다 한참 위에서 끊긴 듯 어두운 띠가 생긴다.
+ * 그래서 위쪽보다 넓게(8rem) 기본 smoothstep 곡선(ScrollFade.module.css의 --fade-a1 ~ --fade-a4 기본값)으로 흐려 알약 가까이까지 내용이 옅게 이어진다.
+ */
+:root[data-now-playing] .page {
+  /* 창 아래 끝에서 알약 윗변까지(--now-playing-space에서 알약 위 띄움 1rem을 뺀 높이) */
+  --pill-top: calc(var(--now-playing-space) - 1rem);
+  --fade-end: calc(var(--pill-top) + 8rem);
+  --fade-hold: calc(var(--pill-top) / (var(--pill-top) + 8rem));
+  --fade-b1: 0.104;
+  --fade-b2: 0.352;
+  --fade-b3: 0.648;
+  --fade-b4: 0.896;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page {
+    transition: none;
+  }
+}

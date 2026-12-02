@@ -1,0 +1,592 @@
+.root {
+  /*
+   * 아래 가운데 접기 버튼이 차지하는 높이(버튼 + 위아래 여백). 내용은 이만큼 아래를 비운다.
+   * 버튼 크기(--button-width, --button-height)와 아래 여백(--pill-bottom)은 재생 패널(NowPlayingSheet.module.css)이 정한다.
+   */
+  --collapse-space: calc(var(--button-height) + 2 * var(--pill-bottom));
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+/*
+ * 패널 접기 버튼: 아래 가운데의 납작한 알약. 누르면 패널이 이 버튼으로 빨려 들어가고 버튼이 커져 미니 플레이어가 된다.
+ * 그래서 미니 플레이어와 같은 바탕(--surface, 펼친 동안은 이 곡의 색)을 쓴다. 펼칠 때 누른 곳과 접을 때 누르는 곳이 같고,
+ * 휴대폰에서도 엄지가 바로 닿는다.
+ */
+.collapse {
+  position: absolute;
+  bottom: var(--pill-bottom);
+  left: 50%;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: var(--button-width);
+  height: var(--button-height);
+  border: 0;
+  border-radius: 999px;
+  background-color: var(--surface);
+  -webkit-backdrop-filter: var(--surface-filter);
+  backdrop-filter: var(--surface-filter);
+  color: var(--fg-muted);
+  font-size: var(--icon-md);
+  cursor: pointer;
+  transform: translateX(-50%);
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    color var(--dur-sm) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.collapse::after {
+  content: "";
+  position: absolute;
+  inset: -4px -8px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .collapse:hover {
+    background-color: oklch(from var(--surface) calc(l + 0.05) c h / alpha);
+    color: var(--fg);
+  }
+}
+
+.collapse:focus-visible {
+  background-color: oklch(from var(--surface) calc(l + 0.1) c h / alpha);
+  color: var(--fg);
+}
+
+.collapse:active {
+  transform: translateX(-50%) scale(0.965);
+}
+
+/* 위쪽 막대는 화면에 고정되어 떠 있으므로 그 높이만큼 아래에서 시작한다. */
+.layout {
+  --pad-y: clamp(1rem, 4vh, 3rem);
+  --pad-bottom: max(var(--pad-y), var(--collapse-space));
+
+  position: relative;
+  z-index: 1;
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(300px, 0.85fr) minmax(0, 1.15fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: clamp(2.5rem, 6vw, 7rem);
+  width: 100%;
+  min-height: 0;
+  max-width: 1480px;
+  margin: 0 auto;
+  padding: var(--pad-y) clamp(1.5rem, 6vw, 6rem);
+  padding-top: calc(var(--topbar-height) + var(--pad-y));
+  padding-bottom: var(--pad-bottom);
+}
+
+/*
+ * 왼쪽 플레이어 영역: 늘 고정된 세로 플렉스 컬럼(.top · .drawer · .extras)과 동일한 높이 틀을 유지한다.
+ * 닫힌 상태에서는 .top이 flex: 1로, 열린 상태에서는 .drawer가 flex: 1로 같은 높이를 채우므로
+ * 서랍을 여닫아도 상단 시작선과 하단 음량·재생목록 줄(.extras)의 좌표가 0px도 틀어지지 않는다.
+ * 그리드 변형과 FLIP은 .top 내부로만 한정하고, .extras는 독립 스택 컨텍스트로 고정한다.
+ */
+.side {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  justify-self: end;
+  align-self: center;
+  width: min(100%, 420px);
+  height: min(100%, 44.5625rem);
+  min-height: 0;
+}
+
+.side[data-drawer-open] {
+  gap: 0.875rem;
+}
+
+.top {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(160px, 1fr) auto auto auto;
+  grid-template-areas:
+    "art"
+    "meta"
+    "progress"
+    "buttons";
+  row-gap: 1.25rem;
+  min-width: 0;
+  min-height: 0;
+}
+
+.side[data-drawer-open] .top {
+  flex: none;
+  grid-template-columns: 3.5rem minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  grid-template-areas:
+    "art meta buttons"
+    "progress progress progress";
+  column-gap: 0.75rem;
+  row-gap: 0.875rem;
+  align-items: center;
+}
+
+/*
+ * 앨범아트 자리(.artSlot): 닫힌 상태에서 남은 높이와 너비 가운데 작은 쪽에 정확히 맞춘 1:1 정사각형으로 앨범아트를 세운다.
+ * FLIP 모핑의 기준점은 왼쪽 위(transform-origin: top left)로 고정해 GPU 확대·축소 좌표가 정확히 맞는다.
+ */
+.artSlot {
+  grid-area: art;
+  display: grid;
+  place-items: end center;
+  min-width: 0;
+  min-height: 0;
+  margin-bottom: 0.25rem;
+  container-type: size;
+}
+
+.side[data-drawer-open] .artSlot {
+  place-items: center;
+  width: 3.5rem;
+  height: 3.5rem;
+  margin-bottom: 0;
+  container-type: normal;
+}
+
+.art {
+  --art-radius: var(--row-radius);
+
+  position: relative;
+  z-index: 2;
+  width: min(100cqi, 100cqb);
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: var(--art-radius);
+  background-color: rgb(0 0 0 / 0.25);
+  box-shadow: var(--shadow-xl);
+  transform-origin: top left;
+}
+
+.side[data-drawer-open] .art {
+  width: 3.5rem;
+  border-radius: var(--thumb-radius);
+  box-shadow: var(--shadow-sm);
+}
+
+.art::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  outline: var(--photo-outline);
+  outline-offset: -1px;
+  pointer-events: none;
+}
+
+/*
+ * 서랍 영역: 정적 클립 래퍼(.drawer)가 overflow: hidden으로 세로 경계를 자르고,
+ * 안쪽 래퍼(.drawerInner)만 투명도·이동(filter 없음)으로 나타나 클립과 합성층 충돌을 원천 차단한다.
+ */
+.drawer {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  margin-inline: calc(-1 * var(--row-pad));
+  padding: 0.25rem var(--row-pad) 0;
+  overflow: hidden;
+}
+
+.drawerInner {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.625rem;
+  min-height: 0;
+  animation: drawer-in 360ms cubic-bezier(0.22, 1, 0.36, 1) 60ms backwards;
+}
+
+/*
+ * 재생 화면 왼쪽 하단의 음량·현재 재생목록 줄.
+ * 그리드 변형과 WAAPI 애니메이션 대상에서 제외하고 독립 스택 컨텍스트로 유지해 서랍 개폐 중에도 늘 보이고 조작된다.
+ * 양 끝 버튼(2.5rem = 40px)이 윗줄 양 끝 토글 버튼(2.75rem = 44px)과 같은 중심축에 놓이도록 좌우 0.125rem(2px) 들여 놓는다.
+ */
+.extras {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.5rem;
+  padding-inline: 0.125rem;
+  isolation: isolate;
+}
+
+.volume {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+/* 음소거 버튼과 같은 40px 원형 크기. 연결·연결 중이면 옅은 유리 바탕으로 활성화한다. */
+.airplay {
+  --button-size: var(--control-size);
+  --button-icon: var(--icon-md);
+}
+
+.airplay[aria-pressed="true"] {
+  background-color: var(--glass-active);
+  color: var(--fg);
+}
+
+/* 음소거 버튼과 같은 40px 원형 크기. 닫혀 있으면 흐리게 두고, 열려 있으면(aria-pressed) 옅은 유리 바탕을 깐다. */
+.queue {
+  --button-size: var(--control-size);
+  --button-icon: var(--icon-md);
+
+  margin-left: auto;
+}
+
+.queue[aria-pressed="true"] {
+  background-color: var(--glass-active);
+}
+
+.drawerTabs {
+  display: grid;
+  width: 100%;
+}
+
+.drawerBody {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.drawerPanel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.drawerPanel[hidden] {
+  display: none;
+}
+
+.drawerPanel[data-enter] {
+  animation: song-panel-in var(--dur-3xl) cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.drawerPanel[data-enter="forward"] {
+  --enter-from: 32px;
+}
+
+.drawerPanel[data-enter="back"] {
+  --enter-from: -32px;
+}
+
+.relatedScroll {
+  --fade: 2.5rem;
+  --shelf-card: 8.25rem;
+  --row-pad: 0.375rem;
+
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1.5rem;
+  min-height: 0;
+  margin-inline: calc(-1 * var(--row-pad));
+  padding: 0.25rem var(--row-pad) 0.75rem;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+
+.drawerEmpty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.875rem;
+  min-height: 0;
+  padding: 1.5rem;
+  text-align: center;
+}
+
+.drawerEmptyTitle {
+  color: var(--fg-muted);
+  font-size: var(--text-title);
+  font-weight: 600;
+  word-break: keep-all;
+}
+
+@keyframes drawer-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+
+@keyframes song-panel-in {
+  from {
+    opacity: 0;
+    transform: translateX(var(--enter-from)) scale(0.98);
+  }
+}
+
+/*
+ * 재생/일시정지가 바뀌면(앨범아트 클릭, 재생 버튼, Space·K, 미디어 키) 가운데에 그 동작의 아이콘이
+ * 둥근 어두운 바탕 위에 떠올랐다가 조금 더 커지며 사라진다. 앨범아트(PlayerCover)보다 위에 둔다.
+ * 바탕에 backdrop-filter를 주면 흐린 바탕의 가장자리가 밝은 테두리처럼 보여 쓰지 않는다.
+ */
+.flash {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 5.5rem;
+  height: 5.5rem;
+  margin: -2.75rem 0 0 -2.75rem;
+  border-radius: 50%;
+  background-color: var(--cover-scrim);
+  color: #fff;
+  font-size: 3rem;
+  pointer-events: none;
+  animation: flash 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes flash {
+  0% {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  25% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.25);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collapse {
+    transition: none;
+  }
+
+  .collapse:active {
+    transform: translateX(-50%);
+  }
+
+  .drawerInner,
+  .drawerPanel[data-enter] {
+    animation: none;
+  }
+
+  .flash {
+    animation-name: flash-fade;
+  }
+
+  @keyframes flash-fade {
+    0%,
+    100% {
+      opacity: 0;
+    }
+    25%,
+    60% {
+      opacity: 1;
+    }
+  }
+}
+
+.error {
+  margin-bottom: 0.5rem;
+  color: var(--danger);
+  font-size: var(--text-body);
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+/* YouTube Music이 광고를 트는 동안의 안내. 오류와 같은 자리에 흐린 글자로 둔다. */
+.notice {
+  margin-bottom: 0.5rem;
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+/* 오른쪽 칸은 온전히 가사만 채운다. */
+.lyrics {
+  min-width: 0;
+  height: 100%;
+}
+
+/* 가사가 없을 때. 가사 줄과 같은 글씨 크기로, 가사가 놓일 자리에 둔다. */
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 1rem;
+  height: 100%;
+}
+
+.emptyTitle {
+  font-size: clamp(1.55rem, 2.3vw, 2.5rem);
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  opacity: 0.55;
+  word-break: keep-all;
+  text-wrap: balance;
+}
+
+/*
+ * 가사 추가 버튼(Button.module.css의 .pill.quiet). 큰 가사 글자 자리에 홀로 놓여 다른 버튼보다 조금 크고, 배경 위에 떠 있어 뒤를 흐린다.
+ */
+.addLyrics {
+  --button-size: 2.75rem;
+  --button-pad: 1.5rem;
+
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+/* YouTube Music이 주는 가사 끝에 붙는 칸(MusicLyricsNote): 출처 한 줄과 저장 버튼 */
+.lyricsNote {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.lyricsCredit {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+/* 가사 추가 버튼과 같은 알약. 가사에 딸린 것이라 한 단계 작다. */
+.saveLyrics {
+  --button-size: var(--control-size);
+  --button-pad: 1.25rem;
+}
+
+/* 좁은 화면: 플레이어를 위로, 가사를 아래 남은 높이에 둔다. */
+@media (max-width: 860px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 1.5rem;
+    padding: 1.25rem;
+    padding-top: calc(var(--topbar-height) + 1.25rem);
+    padding-bottom: var(--collapse-space);
+  }
+
+  .side {
+    gap: 0.75rem;
+    justify-self: stretch;
+    width: 100%;
+    height: auto;
+  }
+
+  /* 칸의 최소 폭을 0으로 둔다. 그냥 1fr이면 줄바꿈 없는 긴 제목(MarqueeText)이 칸을 화면 밖으로 밀어낸다. */
+  .side:not([data-drawer-open]) .top {
+    flex: none;
+    grid-template-columns: minmax(140px, 32%) minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    grid-template-areas:
+      "art meta"
+      "art progress"
+      "art buttons";
+    column-gap: 1.25rem;
+    row-gap: 0.75rem;
+    align-items: center;
+  }
+
+  .side[data-drawer-open] {
+    height: min(56dvh, 26rem);
+  }
+
+  /* 이 짜임에서는 아트가 제 칸(왼쪽 열)을 채운다. 높이에 맞춰 줄이는 것은 넓은 화면의 일이다. */
+  .side:not([data-drawer-open]) .artSlot {
+    place-items: center;
+    margin-bottom: 0;
+    container-type: normal;
+  }
+
+  .side:not([data-drawer-open]) .art {
+    width: 100%;
+  }
+}
+
+@media (max-width: 520px) {
+  .side:not([data-drawer-open]) .top {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto auto;
+    grid-template-areas:
+      "art"
+      "meta"
+      "progress"
+      "buttons";
+    row-gap: 1rem;
+  }
+
+  .side:not([data-drawer-open]) .art {
+    width: min(100%, 220px);
+  }
+
+  /* 휴대폰은 기기 음량 버튼을 쓰고, iOS는 웹에서 음량 변경을 막아 둔다. */
+  .volume {
+    display: none;
+  }
+}
+
+/* 키가 낮은 창에서는 잘리지 않게 페이지 스크롤을 허용한다. */
+@media (max-height: 600px) {
+  .root {
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
+  }
+
+  .side {
+    height: auto;
+  }
+
+  .side:not([data-drawer-open]) .top {
+    flex: none;
+    grid-template-rows: auto auto auto auto;
+  }
+
+  .side:not([data-drawer-open]) .artSlot {
+    container-type: normal;
+  }
+
+  .side:not([data-drawer-open]) .art {
+    width: min(100%, 220px);
+  }
+
+  .side[data-drawer-open] {
+    height: 75dvh;
+  }
+
+  .lyrics {
+    height: 80dvh;
+  }
+}

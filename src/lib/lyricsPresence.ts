@@ -1,0 +1,74 @@
+import { useSyncExternalStore } from "react";
+
+/**
+ * 앱을 켠 뒤로 가사가 저장되어 있는지 확인된 곡(영상 ID → 있는지).
+ * 검색 결과(검색칸 목록, 검색 결과 화면)는 받았을 때의 가사 유무를 들고 있어, 그 뒤에 가사를 저장하거나 지워도 "가사 있음" 표시가 바뀌지 않는다.
+ * 재생 패널이 곡을 띄울 때마다 여기에 적고, 목록은 여기 적힌 곡이면 이것을, 아니면 받은 값을 본다.
+ */
+/** 장기 실행 세션에서 가사 유무 캐시가 무한히 커지지 않도록 상한을 둔다. */
+const MAX_PRESENCE_ENTRIES = 500;
+const EMPTY: ReadonlyMap<string, boolean> = new Map();
+const presenceListeners = new Set<() => void>();
+const revisionListeners = new Set<() => void>();
+let current = EMPTY;
+let revision = 0;
+
+function subscribePresence(listener: () => void): () => void {
+  presenceListeners.add(listener);
+  return () => {
+    presenceListeners.delete(listener);
+  };
+}
+
+function subscribeRevision(listener: () => void): () => void {
+  revisionListeners.add(listener);
+  return () => {
+    revisionListeners.delete(listener);
+  };
+}
+
+function getRevision(): number {
+  return revision;
+}
+
+function setPresence(videoId: string, has: boolean): boolean {
+  if (current.get(videoId) === has) return false;
+  const next = new Map(current);
+  next.delete(videoId);
+  next.set(videoId, has);
+  if (next.size > MAX_PRESENCE_ENTRIES) {
+    const oldest = next.keys().next().value;
+    if (oldest !== undefined) next.delete(oldest);
+  }
+  current = next;
+  return true;
+}
+
+export function markLyricsPresence(videoId: string, has: boolean): void {
+  if (!setPresence(videoId, has)) return;
+  for (const listener of presenceListeners) listener();
+}
+
+/** 특정 곡의 가사 유무만 구독해 다른 곡의 가사 상태 변화에 줄 전체가 다시 그려지지 않게 한다. */
+export function useHasLyrics(videoId: string, fallback: boolean): boolean {
+  return useSyncExternalStore(subscribePresence, () => current.get(videoId) ?? fallback);
+}
+
+/**
+ * 곡의 가사를 저장하거나 지우거나 되돌리거나 번역을 고쳤다. `has`는 그 뒤에 가사가 저장되어 있는지다(지웠으면 false).
+ * 가사가 있는 곡의 목록(첫 화면, /lyrics)이 새로 받게 하고, 그 곡의 가사 유무도 적는다. 가사 창은 연 곡을 붙들고 있어
+ * 재생 패널이 이미 다른 곡을 띄우고 있을 수 있으므로, 곡을 다시 받을 때를 기다리지 않는다.
+ */
+export function markLyricsSaved(videoId: string, has: boolean): void {
+  revision += 1;
+  const presenceChanged = setPresence(videoId, has);
+  if (presenceChanged) {
+    for (const listener of presenceListeners) listener();
+  }
+  for (const listener of revisionListeners) listener();
+}
+
+/** 앱을 켠 뒤로 가사를 저장한 횟수. 값이 달라지면 가사가 있는 곡의 목록을 새로 받는다(useLoaded의 revision). */
+export function useLyricsRevision(): number {
+  return useSyncExternalStore(subscribeRevision, getRevision);
+}

@@ -1,0 +1,179 @@
+/*
+ * 알림 영역 아이콘의 메뉴 창. 창 바탕은 비우고(앱 화면은 globals.css가 어두운 바탕을 칠한다) 메뉴와 그 그림자만 그린다.
+ * 메뉴는 읽는 글이 아니라 누르는 것이라 글자를 고르지 못하게 한다.
+ */
+:root {
+  background-color: transparent;
+  overflow: hidden;
+  cursor: default;
+  user-select: none;
+}
+
+/* 창의 크기와 상관없이 제 크기로 놓인다. 이 크기를 백엔드에 알려 창이 따라온다(TrayMenu.tsx). 둘레의 여백이 그림자 자리다. */
+.root {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+/*
+ * 앱의 메뉴 패널과 같은 모양: 둥근 모서리, 테두리 없는 바탕, 안쪽 여백만큼 작은 반지름의 항목.
+ * 앱 안의 패널은 반투명 바탕 뒤를 흐리지만 창 뒤(바탕 화면)는 흐릴 수 없어, 같은 색을 불투명하게 칠한다.
+ */
+.panel {
+  --pad: var(--panel-pad);
+  --radius: calc(var(--control-radius) + var(--pad));
+
+  width: 17rem;
+  padding: var(--pad);
+  border-radius: var(--radius);
+  background-color: oklch(from var(--surface) l c h / 1);
+  /* 그림자는 창 가장자리의 여백(16px) 안에서 끝난다. */
+  box-shadow: var(--shadow-sm);
+  /* 창이 드러날 때까지(TrayMenu.tsx의 data-shown) 감춰 두었다가 그때부터 부드럽게 나타난다. */
+  opacity: 0;
+}
+
+.root[data-shown] .panel {
+  opacity: 1;
+  animation: appear 150ms var(--ease-out);
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 지금 곡: 표지, 제목, 아티스트. 긴 글은 한 줄에서 말줄임한다. */
+.now {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.5rem 0.375rem;
+}
+
+.thumb {
+  flex: none;
+  width: 3rem;
+  height: 3rem;
+  border-radius: var(--thumb-radius);
+  outline: var(--photo-outline);
+  outline-offset: -1px;
+  background-color: var(--glass);
+  object-fit: cover;
+}
+
+.nowText {
+  flex: 1;
+  min-width: 0;
+}
+
+.title,
+.artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title {
+  font-size: var(--text-body);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.artist {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  line-height: 1.4;
+}
+
+.idle {
+  padding: 0.75rem 0.75rem 0.375rem;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  text-align: center;
+}
+
+/* 이전 곡, 재생/일시정지, 다음 곡. 앱의 미니 플레이어와 같은 원형 버튼(Button.module.css의 .icon)이고 재생/일시정지만 크고 바탕이 있다. */
+.transport {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.375rem 0 0.25rem;
+}
+
+.skip {
+  --button-icon: 1.3rem;
+}
+
+.play {
+  --button-size: 2.75rem;
+  --button-icon: 2rem;
+}
+
+/* 앱 메뉴의 구분선과 같다: 양 끝이 서서히 사라지는 1px 선(globals.css의 --divider-line). */
+.divider {
+  height: 1px;
+  margin: 0.5rem 0.75rem;
+  background-image: var(--divider-line);
+}
+
+/* 앱 메뉴의 항목과 같다(TopBar.module.css의 .item). */
+.item {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.625rem 0.75rem;
+  border: 0 solid transparent;
+  border-radius: calc(var(--radius) - var(--pad));
+  background: transparent;
+  background-clip: padding-box;
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-body);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-sm) var(--ease-out);
+}
+
+/* 맞붙은 항목 사이의 틈(globals.css의 --row-gap): 아래 항목의 위 테두리다. 앱 메뉴의 항목과 같다. */
+.item + .item {
+  border-top-width: var(--row-gap);
+}
+
+.item:focus-visible {
+  background-color: var(--glass);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .item:hover {
+    background-color: var(--glass);
+  }
+}
+
+.itemIcon {
+  flex: none;
+  color: var(--fg);
+  font-size: var(--icon-sm);
+  opacity: var(--fg-muted-alpha);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .root[data-shown] .panel {
+    animation: none;
+  }
+
+  .item {
+    transition: none;
+  }
+}

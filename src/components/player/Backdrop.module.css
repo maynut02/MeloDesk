@@ -1,0 +1,150 @@
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  contain: strict;
+  isolation: isolate;
+  background-color: var(--c0);
+  pointer-events: none;
+  transition:
+    --c0 1.4s ease,
+    --c1 1.4s ease,
+    --c2 1.4s ease,
+    --c3 1.4s ease,
+    --c4 1.4s ease;
+}
+
+/*
+ * 배경을 떠다니는 색 덩어리. radial-gradient(closest-side, ..., transparent) 자체가 원 바깥에서 투명하므로
+ * border-radius: 50% 클립 패스를 생략해 GPU 필레이트를 줄인다.
+ * 활성 재생 화면(data-animated)에서만 순수 GPU 합성기 연속 키프레임(120fps·144fps+)으로 미끄러진다.
+ */
+.blob {
+  position: absolute;
+  width: 95vmax;
+  height: 95vmax;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  animation-play-state: paused;
+}
+
+.blob[data-blob="1"] {
+  top: -45vmax;
+  left: -30vmax;
+  background: radial-gradient(closest-side, var(--c1), transparent);
+  animation-name: drift-1;
+  animation-duration: 46s;
+  animation-direction: alternate;
+  animation-delay: var(--backdrop-phase, 0s);
+}
+
+.blob[data-blob="2"] {
+  right: -40vmax;
+  bottom: -50vmax;
+  background: radial-gradient(closest-side, var(--c2), transparent);
+  animation-name: drift-2;
+  animation-duration: 54s;
+  animation-direction: alternate;
+  animation-delay: var(--backdrop-phase, 0s);
+}
+
+.blob[data-blob="3"] {
+  top: -20vmax;
+  right: -35vmax;
+  background: radial-gradient(closest-side, var(--c3), transparent);
+  opacity: 0.85;
+  animation-name: drift-3;
+  animation-duration: 62s;
+  animation-direction: alternate;
+  animation-delay: var(--backdrop-phase, 0s);
+}
+
+.blob[data-blob="4"] {
+  bottom: -55vmax;
+  left: -25vmax;
+  background: radial-gradient(closest-side, var(--c4), transparent);
+  opacity: 0.8;
+  animation-name: drift-4;
+  animation-duration: 70s;
+  animation-direction: alternate-reverse;
+  animation-delay: var(--backdrop-phase, 0s);
+}
+
+@keyframes drift-1 {
+  from {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+
+  to {
+    transform: translate3d(14vmax, 10vmax, 0) scale(1.12);
+  }
+}
+
+@keyframes drift-2 {
+  from {
+    transform: translate3d(0, 0, 0) scale(1.05);
+  }
+
+  to {
+    transform: translate3d(-16vmax, -8vmax, 0) scale(0.95);
+  }
+}
+
+@keyframes drift-3 {
+  from {
+    transform: translate3d(0, 0, 0) scale(0.95);
+  }
+
+  to {
+    transform: translate3d(-10vmax, 18vmax, 0) scale(1.1);
+  }
+}
+
+@keyframes drift-4 {
+  from {
+    transform: translate3d(0, 0, 0) scale(1.05);
+  }
+
+  to {
+    transform: translate3d(-16vmax, -8vmax, 0) scale(0.95);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .backdrop[data-animated] .blob {
+    animation-play-state: running;
+    will-change: transform;
+  }
+
+  /* 숨겨진 창(최소화·트레이), 접힌 재생 패널이나 덮인 페이지(inert/hidden)의 배경은 멈춘다. */
+  :root[data-doc-hidden] .backdrop .blob,
+  :is([inert], [hidden]) .backdrop .blob {
+    animation-play-state: paused;
+    will-change: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backdrop {
+    transition: none;
+  }
+}
+
+/* 글씨가 놓이는 오른쪽과 아래쪽을 조금 더 어둡게 눌러 대비를 확보한다. */
+.scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse at 25% 45%, transparent 0%, rgb(0 0 0 / 0.28) 75%),
+    linear-gradient(to bottom in oklab, oklch(0 0 0 / 0.06) 0%, oklch(0 0 0 / 0.10) 28%, oklch(0 0 0 / 0.17) 58%, oklch(0 0 0 / 0.25) 82%, oklch(0 0 0 / 0.32) 100%);
+}
+
+/* 큰 그라데이션의 계단 현상을 흩뜨리는 미세한 노이즈 */
+.grain {
+  position: absolute;
+  inset: 0;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  opacity: 0.07;
+  mix-blend-mode: overlay;
+}

@@ -1,0 +1,398 @@
+/*
+ * 대화상자(곡 정보, 가사 추가). 테두리 없이 어두운 반투명 흐림 배경으로만 화면과 구분한다(설정 메뉴 패널과 같은 바탕).
+ * 안쪽 여백(--pad)과 모서리 반지름은 안의 썸네일·내용 묶음과 같은 중심으로 둥글게 잡는다.
+ * 열릴 때 살짝 아래에서 커지며 떠오르고, 닫힐 때 반대로 가라앉는다. 좁은 화면에서는 아래에서 올라오는 시트가 된다.
+ */
+.dialog {
+  --pad: 1rem;
+  --inner-radius: var(--thumb-radius);
+  --radius: calc(var(--inner-radius) + var(--pad));
+
+  width: min(26rem, calc(100vw - 2rem));
+  max-width: none;
+  max-height: min(40rem, calc(100dvh - 4rem));
+  /* globals.css가 모든 요소의 margin을 0으로 지우므로, 브라우저 기본값인 가운데 정렬(margin: auto)을 되살린다. */
+  margin: auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  overflow: hidden;
+  /* 바탕과 블러는 ::before에 칠한다. 대화상자 본체에 backdrop-filter를 걸면 안쪽 되묻기 패널(.closePanel, .savePanel)의 블러가 중첩 제한에 막힌다(MiniPlayer.module.css와 같은 원리). */
+  background-color: transparent;
+  box-shadow: var(--shadow-xl);
+  color: var(--fg);
+  /* 창이 낮으면 대화상자가 위쪽 막대(창을 끄는 손잡이. TopBar.module.css)와 겹친다. 겹친 곳도 대화상자가 누름을 받게 한다. */
+  -webkit-app-region: no-drag;
+  opacity: 0;
+  transform: translateY(16px) scale(0.96);
+  transition:
+    opacity var(--dur-md) var(--ease-out),
+    transform var(--dur-lg) var(--ease-out),
+    overlay var(--dur-lg) allow-discrete,
+    display var(--dur-lg) allow-discrete;
+}
+
+.dialog::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  /* 메뉴·대화상자 바탕(globals.css의 --surface, --surface-filter) */
+  background-color: var(--surface);
+  -webkit-backdrop-filter: var(--surface-filter);
+  backdrop-filter: var(--surface-filter);
+  pointer-events: none;
+}
+
+/* 내용이 많은 창(가사 추가) */
+.wide {
+  width: min(38rem, calc(100vw - 2rem));
+  height: min(44rem, calc(100dvh - 4rem));
+  max-height: none;
+}
+
+.dialog[open] {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity var(--dur-md) ease,
+    transform var(--dur-2xl) var(--ease-out),
+    overlay var(--dur-2xl) allow-discrete,
+    display var(--dur-2xl) allow-discrete;
+}
+
+@starting-style {
+  .dialog[open] {
+    opacity: 0;
+    transform: translateY(16px) scale(0.96);
+  }
+}
+
+.dialog::backdrop {
+  background-color: rgb(0 0 0 / 0);
+  transition:
+    background-color var(--dur-lg) ease,
+    overlay var(--dur-lg) allow-discrete,
+    display var(--dur-lg) allow-discrete;
+}
+
+.dialog[open]::backdrop {
+  background-color: var(--scrim);
+}
+
+@starting-style {
+  .dialog[open]::backdrop {
+    background-color: rgb(0 0 0 / 0);
+  }
+}
+
+/*
+ * 머리줄은 늘 보이고, 창 높이를 넘으면 내용(DialogList, 곡 정보 줄 묶음)만 스크롤한다. 바깥(대화상자 자체)은 모서리 자르기만 맡는다.
+ * 높이가 정해진 창(wide)은 안쪽 묶음이 창 높이를 꽉 채운다.
+ */
+.body {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--pad);
+  max-height: inherit;
+  padding: var(--pad);
+  overflow: hidden;
+}
+
+.wide .body {
+  height: 100%;
+  max-height: none;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.thumb {
+  flex: none;
+  width: 3.5rem;
+  height: 3.5rem;
+  border-radius: var(--inner-radius);
+  outline: var(--photo-outline);
+  outline-offset: -1px;
+  background-color: var(--glass);
+  object-fit: cover;
+}
+
+.heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.title {
+  font-size: var(--text-title);
+  font-weight: 700;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.artist {
+  margin-top: 0.25rem;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+/*
+ * 닫기 버튼과 거기서 펼쳐지는 칸(저장하지 않은 것이 있을 때 닫을지 묻는다). 설정 메뉴처럼 버튼이 그대로 커져 패널이 된다
+ * (TopBar.module.css의 .menuAnchor·.morph·.menu). 버튼은 설정 버튼과 같은 크기(2.5rem)라 패널의 모서리와 줄어든 모양도 같다.
+ * 패널은 창 안에서 펼쳐진다(창은 모서리를 자르므로 넘치면 잘린다). 폭은 좁은 화면의 창에도 들어가는 값이다.
+ * TopBar.module.css의 같은 무게 규칙을 이기도록 부모를 붙여 쓴다.
+ */
+.header > .closeAnchor {
+  --menu-width: 21rem;
+
+  align-self: flex-start;
+}
+
+/* 대화상자 바탕 블러를 ::before로 분리했으므로, 되묻기 패널도 --surface-raised 위에서 .morph의 --surface-filter로 뒤 내용을 흐린다(Toast·Tooltip과 같은 표면). */
+.closeAnchor > .closePanel,
+.saveAnchor > .savePanel {
+  background-color: var(--surface-raised);
+  box-shadow: var(--shadow-md);
+}
+
+/* 긴 글자의 두 버튼이 좁은 화면의 패널에도 한 줄로 들어가게 안쪽 여백을 줄인다. */
+.closePanel button {
+  padding-inline: 0.75rem;
+  white-space: nowrap;
+}
+
+/* 닫기 버튼(Button.module.css의 .icon). 패널이 이 버튼 뒤에서 펼쳐지므로 패널보다 위에 둔다. */
+.close {
+  position: relative;
+  z-index: 1;
+}
+
+/* 되묻는 칸(닫을지, 저장할지)의 묻는 말 */
+.askText {
+  font-size: var(--text-meta);
+  line-height: 1.4;
+  text-wrap: pretty;
+  word-break: keep-all;
+}
+
+/*
+ * 창 안의 긴 목록(DialogList). 창 가장자리까지 넓혀 줄을 가리킬 때의 바탕이 창 끝까지 닿게 하고, 글자 줄은 위 칸들과 맞춘다.
+ * 위아래 끝의 흐림은 ScrollFade.module.css가 맡는다.
+ */
+.list {
+  flex: 1;
+  min-height: 0;
+  margin-inline: calc(-1 * var(--pad));
+  padding-inline: var(--pad);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/*
+ * 창 안에서 긴 글을 적는 칸(DialogTextarea). 남은 높이를 채우고 글이 넘치면 안에서 스크롤한다.
+ * 바탕과 초점 표시는 바깥 칸(.textareaBox)에 둔다. 위아래 끝을 흐리는 마스크(ScrollFade.module.css)가 글 칸의 바탕까지 흐리기 때문이다.
+ */
+.textareaBox {
+  display: flex;
+  flex: 1;
+  min-height: 8rem;
+  border-radius: var(--inner-radius);
+  background-color: var(--glass);
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    box-shadow var(--dur-sm) var(--ease-out);
+}
+
+.textareaBox:focus-within {
+  background-color: var(--glass-active);
+  box-shadow: var(--focus-inset);
+}
+
+.textarea {
+  flex: 1;
+  min-width: 0;
+  padding: 0.75rem 1rem;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: var(--text-meta);
+  line-height: 1.55;
+  resize: none;
+}
+
+.textarea::placeholder {
+  color: var(--fg-placeholder);
+}
+
+.textarea:focus-visible {
+  outline: none;
+}
+
+/* 창 맨 아래 줄: 왼쪽에 저장 실패 알림(없으면 상태), 오른쪽에 밝은 저장 버튼. */
+.footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+}
+
+.footerText {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-meta);
+  line-height: 1.4;
+  text-wrap: pretty;
+}
+
+.saveError {
+  color: var(--danger);
+}
+
+.status {
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * 저장 버튼과 거기서 위로 펼쳐지는 칸(저장 전에 한 번 더 묻는다). 설정 메뉴처럼 버튼이 그대로 커져 패널이 되는데
+ * (TopBar.module.css의 .menuAnchor·.morph), 버튼이 창의 오른쪽 아래에 있어 왼쪽 위로 펼쳐진다. 버튼 줄(취소·확인)은 패널 위에 그대로 놓이고,
+ * 패널은 그 줄의 자리를 아래에 비운 채 묻는 말만 담는다. 줄어든 모양은 버튼 오른쪽 끝의 원이다(밝은 버튼 뒤에 숨는다).
+ * 폭은 좁은 화면의 창에도 들어가는 값이다. TopBar.module.css의 같은 무게 규칙을 이기도록 부모를 붙여 쓴다.
+ */
+.saveAnchor > .savePanel {
+  --collapsed: inset(
+    calc(100% - var(--pad) - var(--control-size)) var(--pad) var(--pad) calc(100% - var(--pad) - var(--control-size)) round
+      var(--control-radius)
+  );
+
+  top: auto;
+  right: calc(-1 * var(--pad));
+  bottom: calc(-1 * var(--pad));
+  width: min(22rem, calc(100vw - 3rem));
+  padding-bottom: calc(var(--control-size) + 2 * var(--pad));
+}
+
+.savePanel > .askText {
+  padding: 0.5rem 0.75rem 0.375rem;
+}
+
+/* 버튼을 늘어놓는 것은 ButtonGroup.module.css의 .group이 한다. 패널이 이 줄 뒤에서 펼쳐지므로 패널보다 위에 둔다. */
+.actions {
+  position: relative;
+  z-index: 1;
+}
+
+/* 저장 버튼 옆에 생기는 취소는 패널이 펼쳐진 뒤에 나타난다. 버튼의 전환(Button.module.css)을 바꾸므로 부모를 붙여 쓴다. */
+.actions .cancel {
+  transition:
+    background-color var(--dur-sm) ease,
+    opacity var(--dur-md) ease var(--dur-xs);
+}
+
+@starting-style {
+  .actions .cancel {
+    opacity: 0;
+  }
+}
+
+/* 저장·확인 버튼(Button.module.css의 .pill.primary). 창의 주된 버튼이라 좌우 여백을 더 준다. */
+.save {
+  --button-pad: 1.5rem;
+}
+
+/* 저장할 것이 없어 꺼진 버튼만 흐리다. 저장하는 동안은 눌리지 않지만 또렷하게 둔다. */
+.save[data-saving]:is(:disabled, [aria-disabled="true"]) {
+  opacity: 1;
+}
+
+/*
+ * 저장하는 동안: 버튼이 한 단계 어두워지고, 글자가 왼쪽부터 차례로 살짝 튀어 올랐다 내려앉는다(글자 물결).
+ * SaveLabel이 글자를 하나씩 나눠 순서(--i)를 붙인다.
+ */
+.save[data-saving] {
+  background-color: oklch(from var(--surface) 0.74 calc(c * 0.8) h / 1);
+}
+
+.saveChar {
+  display: inline-block;
+  white-space: pre;
+}
+
+.save[data-saving] .saveChar {
+  animation: save-letter 1.4s ease-in-out calc(var(--i) * 70ms) infinite;
+}
+
+:root[data-doc-hidden] .save[data-saving] .saveChar,
+:is([inert], [hidden]) .save[data-saving] .saveChar {
+  animation-play-state: paused;
+}
+
+@keyframes save-letter {
+  0%,
+  40%,
+  100% {
+    transform: none;
+  }
+
+  20% {
+    transform: translateY(-0.18em);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .save[data-saving] .saveChar {
+    animation: none;
+  }
+
+  .actions .cancel {
+    transition: none;
+  }
+}
+
+/* 좁은 화면: 화면 아래에 붙어 올라오는 시트. 위쪽 모서리만 둥글다. */
+@media (max-width: 640px) {
+  .dialog {
+    width: 100%;
+    max-height: calc(100dvh - 3rem);
+    margin: auto 0 0;
+    border-radius: var(--radius) var(--radius) 0 0;
+    transform: translateY(100%);
+  }
+
+  .dialog[open] {
+    transform: none;
+  }
+
+  @starting-style {
+    .dialog[open] {
+      transform: translateY(100%);
+    }
+  }
+
+  .body {
+    padding-bottom: calc(var(--pad) + env(safe-area-inset-bottom));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dialog,
+  .dialog[open] {
+    transform: none;
+  }
+
+  @starting-style {
+    .dialog[open] {
+      transform: none;
+    }
+  }
+}

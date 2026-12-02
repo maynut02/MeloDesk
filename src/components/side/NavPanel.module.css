@@ -1,0 +1,41 @@
+/*
+ * 창 옆(왼쪽)에 고정한 메뉴(NavPanel)의 플레이리스트 목록. 패널의 틀은 SidePanel.module.css, 항목의 모양은 펼치는 메뉴의 것
+ * (TopBar.module.css의 .item)이다. 화면으로 가는 항목은 늘 보이고, 그 아래 남은 높이에서 이 목록만 스크롤한다.
+ * 위아래 끝 흐림은 ScrollFade.module.css가 맡는다.
+ */
+.list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+/* 플레이리스트 한 줄: 표지와 이름. 바깥 모서리(20px) - 안쪽 여백(8px) = 표지 모서리(12px)로 동심원을 맞춘다. */
+.list .playlist {
+  --cover-radius: 0.75rem;
+
+  align-items: center;
+  padding-block: 0.5rem;
+  padding-inline: 0.5rem;
+}
+
+/* 줄 사이의 틈(globals.css의 --row-gap): 아래 항목의 위 테두리다. 줄마다 li에 싸여 있어 항목끼리 맞붙지 않으므로 li를 본다. */
+.list li + li > .playlist {
+  border-top-width: var(--row-gap);
+}
+
+.cover {
+  width: 2rem;
+  border-radius: var(--cover-radius, 0.75rem);
+  font-size: var(--icon-sm);
+}
+
+/* 화면으로 가는 항목보다 한 단계 가볍게 둔다. */
+.list .name {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

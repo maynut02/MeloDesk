@@ -1,0 +1,337 @@
+/*
+ * 미니 플레이어에 귀속되어 위/아래로 적응형 배치되는 독립 투명 플로팅 재생목록 창(mini-queue.html).
+ * - 창 전체 높이 352px(22rem) = 상하 투명 여백 각 24px(1.5rem) + 유리 카드 304px(19rem), 좌우 투명 여백 각 24px(1.5rem)은
+ *   Rust window_mode.rs / mini_backdrop.rs 상수와 1:1로 일치한다.
+ * - data-side="up"은 알약 위쪽으로(bottom center 기점, +0.5rem → 0), data-side="down"은 알약 아래쪽으로(top center 기점, -0.5rem → 0)
+ *   WinRT Composition 백드롭(Offset + Scale + Opacity)과 같은 프레임·곡선으로 열리고 닫힌다.
+ */
+:root {
+  background-color: transparent;
+  overflow: hidden;
+  cursor: default;
+  user-select: none;
+}
+
+body {
+  background-color: transparent;
+  overflow: hidden;
+}
+
+.stage {
+  --queue-pad: 0.5rem;
+  /* 삼중 동심원: 썸네일 12px + 줄 패딩 8px = 줄 20px(--row-radius) + 패널 패딩 8px = 패널 28px(1.75rem) */
+  --queue-radius: calc(var(--row-radius) + var(--queue-pad));
+  --panel-bg: oklch(from var(--surface) calc(l - 0.05) calc(c * 1.04) h / 0.94);
+  --floating-shadow:
+    inset 0 1px 0 oklch(1 0 0 / 0.14),
+    inset 0 0 0 1px oklch(1 0 0 / 0.09),
+    0 10px 26px -10px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.54),
+    0 4px 12px -4px oklch(0 0 0 / 0.38);
+
+  position: fixed;
+  inset: 0;
+}
+
+/* Windows 11 네이티브 Composition 가우시안 블러가 활성화되면 배경 불투명도를 낮춰 실제 바탕화면·창 흐림을 드러낸다. */
+:root[data-native-blur] .stage {
+  --panel-bg: oklch(from var(--surface) calc(l - 0.04) calc(c * 1.08) h / 0.66);
+}
+
+/*
+ * 분리형 플로팅 재생목록 유리 카드(.queuePanel):
+ * 좌우·상하 24px(1.5rem) 투명 그림자 여백 안쪽에 304px(19rem) 높이로 자리잡는다.
+ * 열릴 때는 240ms(opacity 180ms), 닫힐 때는 180ms(opacity 150ms) --ease-out으로 움직인다.
+ */
+.queuePanel {
+  position: absolute;
+  inset: 1.5rem;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--queue-radius);
+  background-color: var(--panel-bg);
+  box-shadow: var(--floating-shadow);
+  contain: layout style;
+  transform-origin: top center;
+  opacity: 0;
+  transform: translateY(-0.5rem) scale(0.975);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-sm) var(--ease-out),
+    transform 180ms var(--ease-out),
+    background-color var(--dur-xl) var(--ease-out);
+}
+
+.queuePanel[data-side="up"] {
+  transform-origin: bottom center;
+  transform: translateY(0.5rem) scale(0.975);
+}
+
+.queuePanel[data-side="down"] {
+  transform-origin: top center;
+  transform: translateY(-0.5rem) scale(0.975);
+}
+
+.queuePanel[data-open] {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  transition:
+    opacity 180ms var(--ease-out),
+    transform 240ms var(--ease-out),
+    background-color var(--dur-xl) var(--ease-out);
+}
+
+/* 좌우 끝 가로 리사이즈 핸들(360~720px). 평상시엔 투명하고 호버 시에만 미세한 세로 그립 선이 비친다. */
+.resizeHandle {
+  position: absolute;
+  top: 1.5rem;
+  bottom: 1.5rem;
+  z-index: 6;
+  width: 0.625rem;
+  cursor: ew-resize;
+  pointer-events: auto;
+}
+
+.queuePanel:not([data-open]) .resizeHandle {
+  pointer-events: none;
+}
+
+.resizeHandle::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2px;
+  height: min(1.5rem, 45%);
+  border-radius: 999px;
+  background-color: oklch(1 0 0 / 0.45);
+  transform: translate(-50%, -50%) scaleY(0.7);
+  opacity: 0;
+  transition:
+    opacity var(--dur-sm) var(--ease-out),
+    transform var(--dur-sm) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .resizeHandle:hover::after {
+    opacity: 1;
+    transform: translate(-50%, -50%) scaleY(1);
+  }
+}
+
+.resizeLeft {
+  left: -0.25rem;
+}
+
+.resizeRight {
+  right: -0.25rem;
+}
+
+/* 패널 둥근 모서리 클리핑 래퍼: 리사이즈 핸들은 바깥으로 4px 나가고, 내부 목록만 28px 모서리 안에 깔끔히 담긴다. */
+.queueClip {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  contain: layout paint style;
+}
+
+/*
+ * 곡 목록 스크롤 영역:
+ * ScrollFade.module.css(.fade)의 scroll-driven animation을 그대로 적용해 맨 위에서는 위쪽 흐림을 0으로,
+ * 맨 아래에서는 아래쪽 흐림을 0으로, 스크롤할 내용이 없으면 양쪽 모두 흐리지 않는다.
+ */
+.queueScroll {
+  --fade: 2.5rem;
+
+  flex: 1;
+  min-height: 0;
+  padding: var(--queue-pad);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  contain: layout style;
+}
+
+.queueList {
+  display: flex;
+  flex-direction: column;
+  list-style: none;
+}
+
+.queueItem {
+  contain: layout style;
+  transition: opacity var(--dur-md) var(--ease-out);
+}
+
+.queueItem[data-passed] {
+  opacity: 0.55;
+}
+
+.queueItem[data-passed]:focus-within {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .queueItem[data-passed]:hover {
+    opacity: 1;
+  }
+}
+
+/* 삼중 동심원 곡 줄: 바깥 패널 28px - 패딩 8px = 줄 20px(--row-radius), 줄 패딩 8px(--row-pad) -> 썸네일 12px(--thumb-radius) */
+.queueRow {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  padding: var(--row-pad);
+  padding-right: 0.75rem;
+  border: 0 solid transparent;
+  border-radius: var(--row-radius);
+  background: transparent;
+  background-clip: padding-box;
+  scroll-margin-block: 0.75rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-sm) var(--ease-out);
+}
+
+.queueItem[data-sep] > .queueRow,
+.queueItem + .queueItem > .queueRow {
+  border-top-width: var(--row-gap);
+}
+
+.queueRow[aria-current="true"] {
+  background-color: var(--glass-hover);
+}
+
+.queueRow:focus-visible {
+  background-color: var(--glass);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .queueRow:hover {
+    background-color: var(--glass);
+  }
+
+  .queueRow[aria-current="true"]:hover {
+    background-color: var(--glass-active);
+  }
+}
+
+.queueThumbWrap {
+  position: relative;
+  flex: none;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: var(--thumb-radius);
+  overflow: hidden;
+  background-color: var(--glass);
+}
+
+.queueThumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  outline: var(--photo-outline);
+  outline-offset: -1px;
+  object-fit: cover;
+}
+
+.queueRowText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.queueRowTitle,
+.queueRowArtist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queueRowTitle {
+  font-size: var(--text-meta);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.queueRowArtist {
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  line-height: 1.3;
+}
+
+.queueDuration {
+  flex: none;
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.queueSectionDivider {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  height: 2rem;
+  padding: 0.5rem 0.75rem 0.375rem var(--row-pad);
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  contain: layout style;
+}
+
+.queueSectionDivider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background-image: var(--divider-line);
+}
+
+.queueEmpty {
+  display: grid;
+  place-items: center;
+  flex: 1;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .stage,
+  :root[data-native-blur] .stage {
+    --panel-bg: oklch(from var(--surface) calc(l - 0.05) c h / 1);
+  }
+}
+
+@media (prefers-contrast: more) {
+  .queuePanel {
+    box-shadow:
+      inset 0 0 0 1px oklch(1 0 0 / 0.3),
+      0 10px 26px -10px oklch(0 0 0 / 0.65);
+  }
+}
+
+@media (forced-colors: active) {
+  .queuePanel {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .queuePanel,
+  .queuePanel[data-open],
+  .queueItem,
+  .queueRow,
+  .resizeHandle::after {
+    transition: none;
+  }
+}

@@ -1,0 +1,257 @@
+/*
+ * 줄어든 정도: 0 펼침 ~ 1 접힘. 숫자로 등록해 두어야 펼치고 접을 때 이 값 자체가 부드럽게 바뀌고,
+ * 이 값으로 정한 자르기·크기·투명도가 한 박자로 함께 움직인다. 패널·내용·미니 플레이어가 각자 같은 시간으로 바꾼다.
+ */
+@property --fold {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+/*
+ * --fold에서 셈한 값들(아래 .sheet, .full, .mini). 물려받지 않게 등록한다. 등록하지 않은 변수는 늘 물려받아, --fold가 바뀌는
+ * 프레임마다 재생 패널과 미니 플레이어 안의 요소 전부(가사 줄, 버튼 등 수백 개)의 스타일을 다시 계산하게 된다.
+ * 이 값을 쓰는 자식(MiniPlayer의 알약 바탕과 내용)은 저마다 받아 온다(inherit).
+ */
+@property --sheet-fold {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
+@property --grow {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
+@property --target-width {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --target-height {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --target-shift {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --mini-backing {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
+@property --mini-content {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
+/*
+ * 접기 버튼(SongPlayer의 .collapse) 크기. 패널은 이 버튼으로 빨려 들어가고, 미니 플레이어는 이 버튼 크기에서 알약으로 커진다.
+ * 길이로 등록해 두어 NowPlayingSheet가 픽셀 값을 읽을 수 있다(내용 축소 비율, 끌기 거리 계산).
+ */
+@property --button-width {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 72px;
+}
+
+@property --button-height {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 32px;
+}
+
+/*
+ * 재생 패널(.sheet)과 미니 플레이어(.mini). 둘 다 화면에 고정하고, 알약·접기 버튼 크기와 자리 값을 함께 쓴다.
+ * 접기 버튼과 알약은 아래 여백(--pill-bottom)이 같다. 버튼은 창 가운데에, 알약은 페이지 가운데에 놓인다.
+ * 창 옆에 패널이 고정되어 있으면(globals.css의 --page-left, --page-right) 페이지가 좁아지고 그 가운데가 창 가운데에서 옮겨 간다.
+ * 그러면 버튼 모양이 알약으로 커지는 동안(--grow) 그만큼 옆으로 옮겨 가(--target-shift), 패널이 알약 자리로 빨려 들어간다.
+ * 묶음(.root)은 상자를 만들지 않고(display: contents) 값과 상태(data-expanded, data-dragging)만 나른다.
+ * --button-scale, --pill-scale(버튼·알약 너비 / 화면 너비)은 NowPlayingSheet가 재어 넣는다.
+ *
+ * 접힐 때(--fold 0 → 1) 패널이 줄어드는 동안 접기 버튼도 함께 알약으로 커지고, 패널은 그 커지는 버튼 속으로 빨려 들어간다.
+ * 펼칠 때는 거꾸로 되감아, 알약이 버튼으로 작아지는 동안 그 버튼에서 패널이 커져 나온다.
+ * - --sheet-fold(0 ~ --sheet-end): 패널이 사방에서 버튼(--target-*) 자리로 줄어들고, 내용은 버튼 가운데를 향해 작아지며 흐려진다.
+ * - --grow(--grow-start부터 --grow-span 동안): 버튼 모양(--target-*)이 접기 버튼 크기에서 알약 크기로 커진다. MiniPlayer의 바탕이 이 모양이다.
+ * - --mini-content: 끝 무렵 알약 내용이 나타난다.
+ * 구간 값은 아래 .root에만 적는다. NowPlayingSheet도 끌어내릴 때(패널 윗변이 손가락을 따라오게 하는 계산) 여기서 읽는다.
+ */
+.root {
+  --pill-max: 42rem;
+  --pill-width: min(var(--pill-max), calc(100vw - var(--page-left) - var(--page-right) - 2rem));
+  --pill-height: 4rem;
+  --pill-bottom: 1rem;
+  --button-width: 4.5rem;
+  --button-height: 2rem;
+  /* 접히는 구간(--fold 기준): 패널은 --sheet-end에서 다 줄어들고, 버튼은 --grow-start부터 --grow-span 동안 알약으로 커진다. */
+  --sheet-end: 0.75;
+  --grow-start: 0.05;
+  --grow-span: 0.8;
+  /*
+   * 펼칠 때와 접힐 때 빠르기를 따로 둔다(시간은 globals.css의 --player-expand, --player-collapse). 같은 곡선을 쓰면 접힐 때가 훨씬 빨라 보인다.
+   * 접힐 때는 크게 보이는 패널 축소가 앞부분(--fold 0 ~ --sheet-end)에 있어 곡선의 빠른 머리에 몰리고,
+   * 펼칠 때는 패널 확대가 뒷부분(--fold --sheet-end ~ 0)에 있어 곡선의 느린 꼬리를 쓰기 때문이다.
+   * 그래서 접힐 때는 더 길고 처음이 느린 곡선으로 패널 축소에 펼칠 때와 비슷한 시간(약 0.3초)을 준다.
+   */
+  --expand-transition: --fold var(--player-expand) cubic-bezier(0.3, 0, 0, 1);
+  --collapse-transition: --fold var(--player-collapse) cubic-bezier(0.4, 0, 0.2, 1);
+  --ambient-surface-dur: 1.4s;
+
+  /* 곡이 바뀌면 바탕색(--surface, NowPlayingSheet가 곡의 색을 넣는다)이 배경 색과 같은 빠르기로 넘어간다. */
+  transition: --surface var(--ambient-surface-dur) ease;
+  display: contents;
+}
+
+.sheet,
+.full,
+.mini {
+  --fold: 1;
+  --sheet-fold: clamp(0, var(--fold) / var(--sheet-end), 1);
+  --grow: clamp(0, (var(--fold) - var(--grow-start)) / var(--grow-span), 1);
+  --target-width: calc(var(--button-width) + var(--grow) * (var(--pill-width) - var(--button-width)));
+  --target-height: calc(var(--button-height) + var(--grow) * (var(--pill-height) - var(--button-height)));
+  /* 버튼 모양의 가운데가 창 가운데에서 옮겨 간 거리: 접기 버튼일 때 0, 알약일 때 페이지 가운데까지(--page-shift). */
+  --target-shift: calc(var(--grow) * var(--page-shift));
+  /* 미니 플레이어 바탕은 접기 시작하자마자 접기 버튼 위에 나타나고, 내용은 끝 무렵 나타난다(MiniPlayer가 쓴다). */
+  --mini-backing: clamp(0, var(--fold) * 12, 1);
+  --mini-content: clamp(0, (var(--fold) - 0.8) / 0.2, 1);
+
+  /* 바뀐 뒤 상태의 transition이 쓰이므로, 접힌 상태에는 접힐 때의 것을, 펼친 상태에는 펼칠 때의 것을 둔다. */
+  transition: var(--collapse-transition);
+}
+
+.root[data-expanded] :is(.sheet, .full, .mini) {
+  --fold: 0;
+
+  transition: var(--expand-transition);
+}
+
+/* 끄는 동안은 NowPlayingSheet가 --fold를 손가락 위치로 바로 정한다. */
+.root[data-dragging] :is(.sheet, .full, .mini) {
+  transition: none;
+}
+
+/*
+ * 패널: 네 변이 같은 비율로 커지는 버튼 자리를 향해 들어온다. 윗변은 버튼 윗변까지, 양옆은 버튼 양옆까지, 아랫변은 버튼 아래 여백까지.
+ * 모서리는 조금만 줄어도 곧 둥글어지고(1.75rem) 다 줄면 버튼 반지름이 된다. 다 줄어든 뒤에는 버튼과 함께 알약 크기까지 커진다(미니 플레이어 밑에 가려진다).
+ * 잘린 바깥은 클릭이 통과하므로 접혀 있는 동안 아래 페이지를 그대로 쓴다.
+ */
+.sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  clip-path: inset(
+    calc(var(--sheet-fold) * (100% - var(--pill-bottom) - var(--target-height)))
+      calc(var(--sheet-fold) * ((100% - var(--target-width)) / 2 - var(--target-shift)))
+      calc(var(--sheet-fold) * var(--pill-bottom))
+      calc(var(--sheet-fold) * ((100% - var(--target-width)) / 2 + var(--target-shift)))
+      round calc(min(var(--sheet-fold) * 20, 1) * 1.75rem + var(--sheet-fold) * (var(--target-height) / 2 - 1.75rem))
+  );
+}
+
+.root[data-dragging] .sheet {
+  user-select: none;
+}
+
+/*
+ * 펼친 내용: 커지는 버튼 가운데를 향해 버튼 너비까지 작아지며, 절반쯤 줄었을 때부터 흐려진다.
+ * 다 접힌 뒤에는 숨긴다(visibility).
+ * transform이 있어 안쪽의 position: fixed 요소(배경)는 화면 대신 이 칸을 기준으로 잡힌다. 그래서 스크롤은 안쪽(.scroll)이 맡는다.
+ * will-change: 크기가 바뀌는 프레임마다 내용 전체를 그 크기로 다시 그리지 않고, 한 번 그려 둔 것을 줄이고 늘인다.
+ */
+.full {
+  position: absolute;
+  inset: 0;
+  will-change: transform, opacity;
+  opacity: clamp(0, (0.75 - var(--sheet-fold)) * 3, 1);
+  transform: scale(
+    calc(
+      1 - var(--sheet-fold) *
+        (1 - var(--button-scale, 0.05) - var(--grow) * (var(--pill-scale, 0.5) - var(--button-scale, 0.05)))
+    )
+  );
+  transform-origin: calc(50% + var(--target-shift)) calc(100% - var(--pill-bottom) - var(--target-height) / 2);
+}
+
+.root:not([data-expanded]) .full {
+  visibility: hidden;
+  transition:
+    var(--collapse-transition),
+    visibility 0s linear var(--player-collapse);
+}
+
+:root[data-doc-hidden] .full {
+  will-change: auto;
+}
+
+/*
+ * 세로 터치 끌기는 이 패널이 받는다(pan-x만 브라우저에 맡긴다).
+ * 창이 낮아 패널이 스크롤될 때도 끝을 흐리지 않는다(ScrollFade.module.css): 마스크를 씌우면 안에 있는 버튼들의 backdrop-filter가
+ * 패널 밖의 배경을 보지 못한다.
+ */
+.scroll {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  touch-action: pan-x pinch-zoom;
+}
+
+/*
+ * 미니 플레이어: 패널이 접혀 끝나는 알약 자리에 패널 위로 겹친다. 커지는 모양과 내용이 나타나는 때는 MiniPlayer가 --fold로 정한다.
+ * 패널 안에 두면 패널의 clip-path 때문에 알약의 backdrop-filter가 뒤 페이지를 흐리지 못해 밖에 둔다.
+ * 같은 까닭으로 이 칸 자체에는 투명도를 주지 않는다(바탕의 흐림이 뒤 페이지를 보지 못한다).
+ *
+ * 자리는 페이지 칸(옆 패널 사이)의 양옆에서 1rem씩 들인 가운데이고 폭은 --pill-max를 넘지 않는다(--pill-width와 같은 값이 된다).
+ * 옆 패널이 들어오고 나가면 페이지처럼 왼쪽·오른쪽을 같은 시간·곡선으로 옮겨 함께 미끄러진다(globals.css).
+ * 접히고 펼쳐지는 동안에는 이 칸은 알약 자리에 그대로 있고, 버튼에서 알약으로 커지며 옮겨 가는 것은 안쪽 바탕이다(MiniPlayer.module.css).
+ */
+.mini {
+  position: fixed;
+  right: calc(var(--page-right) + 1rem);
+  bottom: var(--pill-bottom);
+  left: calc(var(--page-left) + 1rem);
+  z-index: 31;
+  max-width: var(--pill-max);
+  height: var(--pill-height);
+  margin-inline: auto;
+}
+
+.root:not([data-expanded], [data-dragging]) .mini {
+  transition:
+    var(--collapse-transition),
+    left var(--side-slide) var(--side-ease),
+    right var(--side-slide) var(--side-ease);
+}
+
+.root[data-expanded]:not([data-dragging]) .mini {
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    var(--expand-transition),
+    visibility 0s linear var(--player-expand);
+}
+
+/* 키가 낮은 창(가로로 든 휴대폰 등)에서는 내용을 세로로 스크롤해야 하므로 터치 세로 이동을 브라우저에 맡긴다. 접기는 버튼으로 한다. */
+@media (max-height: 600px) {
+  .scroll {
+    touch-action: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .root {
+    --ambient-surface-dur: 0ms;
+
+    transition: none;
+  }
+}

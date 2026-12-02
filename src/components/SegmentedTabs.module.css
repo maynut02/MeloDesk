@@ -1,0 +1,96 @@
+/*
+ * 가사 추가 창(LyricsDialog.module.css)과 동일한 슬라이딩 알약 탭 바.
+ * 같은 너비의 탭(--tab-count개, 고른 탭은 --tab-index번째) 뒤로 밝은 알약(.indicator)이 GPU transform만으로 건너간다.
+ */
+.tabs {
+  --tabs-pad: 0.25rem;
+  --tabs-gap: 0.25rem;
+  --tab-width: calc((100% - 2 * var(--tabs-pad) - (var(--tab-count) - 1) * var(--tabs-gap)) / var(--tab-count));
+
+  position: relative;
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  flex: none;
+  gap: var(--tabs-gap);
+  max-width: 100%;
+  padding: var(--tabs-pad);
+  border-radius: 999px;
+  background-color: var(--glass);
+}
+
+.blur {
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.indicator {
+  position: absolute;
+  top: var(--tabs-pad);
+  bottom: var(--tabs-pad);
+  left: var(--tabs-pad);
+  width: var(--tab-width);
+  border-radius: 999px;
+  background-color: var(--glass-active);
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+  transform: translateX(calc(var(--tab-index) * (100% + var(--tabs-gap))));
+  transition: transform 280ms var(--ease-out);
+}
+
+.tab {
+  position: relative;
+  min-width: 0;
+  padding: 0.5rem 1rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-body);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-md) var(--ease-out),
+    color var(--dur-lg) var(--ease-out);
+}
+
+/* 툴바 검색칸(2.25rem)과 높이를 맞춘 컴팩트 단계 */
+.compact {
+  --tabs-pad: 0.1875rem;
+  --tabs-gap: 0.1875rem;
+}
+
+.compact .tab {
+  min-height: 1.875rem;
+  padding: 0 0.875rem;
+  font-size: var(--text-meta);
+}
+
+.tab[aria-selected="true"] {
+  color: var(--fg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tab:hover {
+    color: var(--fg);
+  }
+}
+
+.tab:focus-visible {
+  outline-offset: -2px;
+}
+
+.tab[aria-selected="false"]:focus-visible {
+  background-color: var(--glass);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .indicator,
+  .tab {
+    transition: none;
+  }
+}

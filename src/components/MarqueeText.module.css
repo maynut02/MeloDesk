@@ -1,0 +1,75 @@
+/* 왼쪽 페이드 폭. 멈춰 있을 때는 0이라 첫 글자가 흐려지지 않고, 흐르기 시작하면 --fade까지 벌어진다(MarqueeText.tsx). */
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+/*
+ * 상자는 놓인 자리의 폭을 넘지 않는다(옆의 글자·버튼과 줄이 맞고 간격도 지켜진다).
+ * 넘치는 글자는 오른쪽 끝을 흐리게 하고, 흐르는 동안에는 왼쪽 끝도 흐리게 한다.
+ */
+.box {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+/* 목록에서 마우스·초점이 오지 않은 줄: 흐르지 않고 넘치는 글자를 말줄임으로 둔다. */
+.still {
+  text-overflow: ellipsis;
+}
+
+/*
+ * 링크가 든 줄(아티스트). 링크에 마우스를 올리면 뜨는 알약 배경(PillLink)이 글자 밖으로 나오므로(위아래 0.15em, 좌우 0.5em),
+ * 상자 끝에서 잘리지 않게 그만큼 상자를 넓힌다. 바깥 여백을 같은 만큼 당겨 글자 자리는 그대로다.
+ */
+.rich {
+  margin: -0.15em -0.5em;
+  padding: 0.15em 0.5em;
+}
+
+.box[data-overflow] {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 var(--fade-start),
+    #000 calc(100% - var(--fade)),
+    transparent
+  );
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade)), transparent);
+}
+
+.track {
+  display: inline-flex;
+  gap: var(--gap);
+}
+
+.box[data-overflow] > .track {
+  will-change: transform;
+}
+
+:root[data-doc-hidden] .box > .track,
+:is([inert], [hidden]) .box > .track {
+  will-change: auto;
+}
+
+/* 움직임을 줄이는 설정이면 흘려보내지 않고 줄바꿈한다. 줄 높이가 정해진 곳은 줄바꿈 대신 말줄임으로 둔다. */
+@media (prefers-reduced-motion: reduce) {
+  .box:not(.singleLine) {
+    white-space: normal;
+  }
+
+  .singleLine {
+    text-overflow: ellipsis;
+  }
+
+  .box[data-overflow] {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .track {
+    display: inline;
+  }
+}

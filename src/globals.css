@@ -1,0 +1,406 @@
+/* 배경색이 바뀔 때 부드럽게 넘어가도록 색 변수를 타입이 있는 속성으로 등록한다. */
+@property --c0 {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #12141c;
+}
+
+@property --c1 {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #2a3150;
+}
+
+@property --c2 {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #3a2f4a;
+}
+
+@property --c3 {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #23384a;
+}
+
+@property --c4 {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #312a3c;
+}
+
+/*
+ * 메뉴·대화상자 바탕. 재생 패널이 펼쳐진 동안은 NowPlayingSheet가 곡의 배경 색에 맞춰 바꾼다(palette.ts의 surface).
+ * 기본값은 기본 배경(--c0)보다 한 단계 밝은 같은 색 계열이다.
+ */
+@property --surface {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: oklch(31.5% 0.015 270 / 0.82);
+}
+
+/*
+ * 창 옆에 고정된 패널이 차지한 폭(--page-left, --page-right. 없으면 0)은 :root에 둔다. 패널이 들어오고 나갈 때 이 값은 한 번에 바뀌고,
+ * 이 값으로 자리를 잡는 것들(패널, 페이지, 미니 플레이어, 알림)이 저마다 제 자리 속성을 같은 시간·곡선(--side-slide, --side-ease)으로
+ * 옮겨 한 박자로 움직인다. 이 값 자체를 부드럽게 바꾸면 물려받는 값이라 프레임마다 그 아래 요소 전부의 스타일을 다시 계산해
+ * 프레임이 떨어진다.
+ */
+
+:root {
+  --fg: #fff;
+  --fg-muted-alpha: 0.62;
+  --fg-muted: rgb(255 255 255 / var(--fg-muted-alpha));
+  /* 입력칸이 비어 있을 때의 안내 글 */
+  --fg-placeholder: rgb(255 255 255 / 0.4);
+  /* 테두리 대신 쓰는 반투명 흐림 배경 */
+  --glass: rgb(255 255 255 / 0.08);
+  --glass-hover: rgb(255 255 255 / 0.12);
+  --glass-active: rgb(255 255 255 / 0.18);
+  --glass-blur: blur(20px) saturate(1.4);
+  /* 그림 위에 글자·아이콘을 올릴 때 까는 어두운 막(지금 곡 표시, 표지 위의 아이콘)과, 대화상자 뒤 화면을 덮는 막 */
+  --cover-scrim: rgb(0 0 0 / 0.55);
+  --scrim: rgb(0 0 0 / 0.6);
+  /* 불러오는 동안의 글자·그림 자리(스켈레톤). 어디서나 같은 밝기로 깜빡인다. 글자 자리의 모서리는 --skeleton-radius다. */
+  --skeleton: rgb(255 255 255 / 0.12);
+  --skeleton-radius: 4px;
+  /*
+   * 글자 크기 단계. 화면의 글자는 이 여섯 가운데 하나를 쓴다(가사만 화면 폭을 따르는 제 크기다).
+   * 조금씩 다른 크기가 섞이면 뜻 없는 차이로 읽히므로 단계를 줄이고, 한 묶음 안의 위아래는 굵기와 색(--fg-muted)으로 가른다.
+   * - caption: 시간, 단축키·Enter 표시, 묶음 이름
+   * - meta: 곡 줄의 둘째 줄, 설명, 안내 문구
+   * - body: 메뉴 항목, 버튼, 입력칸, 패널 안 작은 곡 줄의 제목
+   * - title: 곡 줄 제목, 패널·대화상자 제목
+   * - heading: 화면 제목
+   * - display: 화면의 주인공(플레이리스트 이름, 재생 화면의 곡 제목)
+   */
+  --text-caption: 0.75rem;
+  --text-meta: 0.8125rem;
+  --text-body: 0.9375rem;
+  --text-title: 1rem;
+  --text-heading: 1.25rem;
+  --text-display: 1.5rem;
+  /* 선 아이콘 크기: 줄·메뉴 항목·알약 버튼 안에서는 sm, 바탕이 있는 원형 버튼(--control-size) 안에서는 md. */
+  --icon-sm: 1.25rem;
+  --icon-md: 1.5rem;
+  /*
+   * 조작 요소(원형 버튼, 알약 버튼, 입력칸, 검색칸)의 높이와 그 반지름.
+   * 겹친 둥근 모서리는 같은 중심을 써야 사이 간격이 모서리에서도 일정하므로, 바깥 반지름 = 안쪽 반지름 + 안쪽 여백으로 잡는다.
+   * 버튼에서 펼쳐지는 패널과 옆 패널, 알림 영역 메뉴의 모서리가 이 반지름 + 제 안쪽 여백이다.
+   */
+  --control-size: 2.5rem;
+  --control-radius: calc(var(--control-size) / 2);
+  /*
+   * 간격(안쪽 여백, 바깥 여백, 사이 틈)은 0.25rem(4px)의 배수를 기본으로 잡는다: 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5rem.
+   * 작은 것 안에서는 4px 한 걸음이 값의 절반을 넘어 모양이 달라지므로, 그런 자리에만 사이의 2px 단계(0.125, 0.375, 0.625rem)를 쓴다.
+   * 1rem 이상에는 쓰지 않는다.
+   * - 0.125rem: 붙어 보여야 하는 것 사이(미니 플레이어의 버튼 줄, 미리 보는 글줄), 작은 배지의 위아래 여백
+   * - 0.25rem: 한 덩어리로 읽히는 것 사이(제목과 그 아랫줄, 붙여 놓은 버튼 묶음)
+   * - 0.375rem: 펼침 패널의 안쪽 여백(--panel-pad), 알약 안의 아이콘과 글자 사이, 한 묶음 안의 글줄 덩어리 사이
+   * - 0.5rem: 한 요소 안의 것 사이(떨어진 버튼 둘)와 곡 줄의 안쪽 여백
+   * - 0.625rem: 메뉴 항목의 위아래 여백(항목 높이가 조작 요소의 높이 2.5rem이 된다)
+   * - 0.75rem: 한 줄 안에서 나란한 것 사이(썸네일과 글, 글과 버튼), 메뉴 항목·입력칸의 글자 옆 여백
+   * - 1rem 이상: 서로 다른 덩어리 사이, 대화상자·페이지의 안쪽 여백
+   * 안에 겹쳐 놓이는 것의 바깥 여백은 위아래·좌우가 같다(같은 중심의 모서리가 되려면 같아야 한다).
+   * 예외는 값을 고르지 않고 다른 것에서 계산해 나오는 간격뿐이다: 글자 크기를 따라가는 것(가사 줄, 글 사이 링크의 바탕. em),
+   * 창 크기에 비례하는 것(재생 화면의 둘레 여백. vw·vh), 원 안에 아이콘을 가운데 두는 여백((원 지름 - 아이콘) / 2),
+   * 선 하나로 보이는 것(붙어 늘어선 줄 사이의 틈 --row-gap. 1px).
+   *
+   * 펼침 패널(메뉴, 검색 결과, 옆 패널, 알림 영역 메뉴)의 안쪽 여백. 패널 모서리가 --control-radius + 이 값이다.
+   * 패널 자리를 계산하는 쪽도 같은 값을 쓴다(floatingPlace.ts의 PANEL_PAD_REM).
+   */
+  --panel-pad: 0.375rem;
+  /*
+   * 곡 줄(검색 결과, 플레이리스트, 현재 재생목록, 검색칸 패널)의 모서리. 썸네일과 같은 중심으로 둥글게 썸네일 반지름 + 안쪽 여백으로 잡는다.
+   * 줄 반지름(1.25rem)은 조작 요소의 반지름(--control-radius)과 같아, 펼침 패널 안에 놓인 줄의 반지름과도 같다.
+   * 화면 제목·안내 문구도 --row-pad만큼 들여 썸네일과 같은 세로줄에서 시작한다.
+   */
+  --thumb-radius: 0.75rem;
+  --row-pad: 0.5rem;
+  --row-radius: calc(var(--thumb-radius) + var(--row-pad));
+  /*
+   * 붙어 늘어선 줄(메뉴 항목, 곡 줄, 검색 결과, 싱크 맞추기의 가사 줄) 사이에 보이는 가는 틈. 밝힌 두 줄의 바탕이 맞붙지 않게 한다.
+   * 틈은 아래 줄의 위 테두리(투명)로 두고 바탕은 그 안쪽에만 칠한다(background-clip). 틈도 줄의 일부라 마우스가 줄 사이를 지나도
+   * 가리키는 줄이 끊기지 않고 바로 옆 줄로 넘어가며, 틈을 눌러도 그 줄이 눌린다.
+   * 테두리 두께는 기기 픽셀 단위로 내려 그리므로 화면 배율(125%, 150%)과 상관없이 모든 줄 사이가 같은 한 줄 선이다. 안쪽 여백이나
+   * 두 줄에 반씩 나눈 테두리로 두면 1px 아래에서는 줄 자리에 따라 1~2 기기 픽셀로 들쭉날쭉하다.
+   */
+  --row-gap: 1px;
+  /*
+   * 전환 시간 단계. 제자리에서 바뀌는 것(색, 투명도)은 짧게, 크게 움직이는 것일수록 길게 쓴다.
+   * - xs: 눌림(크기), 말풍선
+   * - sm: 가리키거나 초점이 갔을 때의 색·투명도. 가장 흔하다.
+   * - md: 메뉴 항목·목록 줄의 바탕, 떠 있는 칸이 나타나고 사라지는 투명도
+   * - lg: 떠 있는 칸이 나타나고 사라지는 움직임
+   * - xl: 패널이 접히는 움직임, 패널 안에서 화면이 바뀌는 움직임
+   * - 2xl: 넘쳤다 돌아오는(스프링) 움직임, 대화상자가 떠오르는 움직임
+   * - 3xl: 패널이 펼쳐지는 움직임
+   * 한 가지 연출만을 위한 시간(가사 줄 넘김, 배경 색, 깜빡임, 차례로 나타나는 간격)은 그 스타일에 둔다.
+   * 여럿이 한 박자로 움직여야 하는 것은 따로 이름을 붙인다(아래의 --side-slide, --player-expand, --player-collapse).
+   */
+  --dur-xs: 100ms;
+  --dur-sm: 150ms;
+  --dur-md: 200ms;
+  --dur-lg: 250ms;
+  --dur-xl: 300ms;
+  --dur-2xl: 400ms;
+  --dur-3xl: 500ms;
+  /* 전역 이징 곡선. 진입·상호작용은 강감속(--ease-out), 탄성 스냅은 --ease-spring을 쓴다. */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-spring: cubic-bezier(0.2, 0, 0, 1);
+  /* 사진·앨범아트 내부 윤곽선. 일반 화면에서는 테두리 없는 유리 느낌을 지키고, 고대비 모드에서만 드러낸다. */
+  --photo-outline: 1px solid transparent;
+  /* 화면 위에 고정된 막대(검색칸·설정 버튼) 높이 */
+  --topbar-height: 3.5rem;
+  /* 막대 아래에 놓이는 칸(페이지, 옆 패널)의 위쪽 끝. 막대와 조금 띄우고, 셋이 같은 높이에서 시작한다. */
+  --page-top: calc(var(--topbar-height) + 0.75rem);
+  /* 화면 아래 미니 플레이어가 차지하는 높이(알약 4rem + 아래 여백 1rem + 띄움 1rem). 곡을 재생하는 동안만 생긴다. */
+  --now-playing-space: 0px;
+  /*
+   * 창 옆에 고정하는 패널(SidePanel.module.css): 창 가장자리와의 간격, 왼쪽 메뉴와 오른쪽 현재 재생목록의 폭, 들어오고 나가는 시간과 곡선.
+   * 패널이 차지한 폭이 --page-left, --page-right다. 페이지(PageScroll)가 그만큼 비킨다.
+   * --page-shift는 그래서 페이지 가운데가 창 가운데에서 옮겨 간 거리다. 미니 플레이어와 알림이 페이지 가운데에 오도록 이만큼 옮긴다.
+   */
+  --page-left: 0px;
+  --page-right: 0px;
+  --side-edge: 1rem;
+  --nav-width: 14rem;
+  --queue-width: 20rem;
+  --side-slide: 420ms;
+  --side-ease: cubic-bezier(0.3, 0, 0, 1);
+  /* 재생 패널이 펼쳐지고 접히는 시간(NowPlayingSheet.module.css). 그에 맞춰 바뀌는 것(아래의 --surface)이 있어 여기에 둔다. */
+  --player-expand: 500ms;
+  --player-collapse: 620ms;
+  --page-shift: calc((var(--page-left) - var(--page-right)) / 2);
+  /* 메뉴·대화상자 바탕(--surface) 뒤를 흐리는 정도 */
+  --surface-filter: blur(28px) saturate(1.5);
+  /* 되돌릴 수 없는 동작(삭제, 비우기, 저장하지 않고 닫기)의 버튼: 붉은 글자에 옅게 붉은 바탕. 곡의 색을 따르지 않아 어느 바탕에서도 같은 뜻으로 읽힌다. */
+  --danger: #ffb4ab;
+  --danger-glass: rgb(255 104 92 / 0.16);
+  --danger-glass-hover: rgb(255 104 92 / 0.28);
+  color-scheme: dark;
+}
+
+/*
+ * 재생 패널이 펼쳐진 동안의 바탕(--surface)은 패널이 창을 다 덮은 뒤에 한 번에 바뀌고, 접기 시작하면 바로 돌아온다.
+ * 어느 쪽이든 그 값을 쓰는 것(옆 패널 등)이 패널에 가려진 동안이라 바뀌는 것이 보이지 않는다.
+ * 이 값을 부드럽게 바꾸면 물려받는 값이라 그동안 프레임마다 문서 전체의 스타일을 다시 계산해, 펼치고 접는 움직임이 끊긴다.
+ */
+:root[data-player-expanded] {
+  transition: --surface 0s step-end var(--player-expand);
+}
+
+/*
+ * 메뉴·대화상자 안 조작 요소(스위치, 저장 버튼, 미니 플레이어의 재생바)와 구분선의 색. 바탕(--surface)에서 뽑아 배경 색을 따라간다.
+ * - off: 꺼진 바탕. 패널보다 한 단계 밝고 진한 같은 색.
+ * - on: 켜진 바탕·저장 버튼. 아주 밝게 물든 같은 색.
+ * - hole: 켜진 바탕 위의 손잡이·글자. 패널과 같은 색이라 뚫린 구멍처럼 보인다.
+ * - divider: 묶음을 가르는 구분선(곡 메뉴, 현재 재생목록)의 색. off와 같은 색을 더 비치게 해, 패널에 옅게 묻어난다.
+ *   divider-line은 그 색으로 그은 선이다: 양 끝 2rem이 서서히 사라져, 1px 선의 끝이 잘린 듯 각져 보이지 않는다.
+ * --surface는 반투명이라 on과 hole은 불투명하게 둔다. 비치면 점이 바탕 색에 섞여 흐려진다.
+ *
+ * var()는 선언한 요소에서 풀려 그 결과가 내려간다. :root에만 두면 --surface를 따로 정한 요소(재생 패널) 안에서도 페이지 바탕에서
+ * 뽑은 색이 쓰이므로, 그런 요소는 data-surface를 달아 제 바탕에서 다시 뽑는다.
+ */
+:root,
+[data-surface] {
+  --control-off: oklch(from var(--surface) calc(l + 0.12) calc(c * 1.4) h / 0.7);
+  --control-on: oklch(from var(--surface) 0.93 calc(c * 0.6) h / 1);
+  --control-hole: oklch(from var(--surface) l c h / 1);
+  --divider: oklch(from var(--surface) calc(l + 0.14) calc(c * 1.4) h / 0.5);
+  --divider-line: linear-gradient(to right, transparent, var(--divider) 2rem, var(--divider) calc(100% - 2rem), transparent);
+  /* 화면 위에 잠깐 뜨는 작은 것(말풍선, 알림)의 바탕. 어두운 화면에서 떠 있는 것은 바탕보다 밝아, 메뉴 바탕을 한 단계 밝고 덜 비치게 한 색이다. */
+  --surface-raised: oklch(from var(--surface) calc(l + 0.06) c h / 0.92);
+  /* 키보드 초점 고리. 버튼·카드의 탭 이동에는 --focus-ring을 두고, 입력칸(--focus-inset)은 일반 모드에서 테두리 없이 배경 밝기(--glass-active)와 커서로 표현한다(고대비 모드에서만 내부 선 활성화). */
+  --focus-ring: 2px solid oklch(from var(--surface) 0.93 calc(c * 0.6) h / 0.6);
+  --focus-inset: none;
+  /*
+   * 그림자. 퍼짐을 줄여(음수) 옆·위로는 번지지 않고 아래로만 떨어지는 바탕(--surface) 색조의 다층 그림자다.
+   * - sm: 바탕에 붙어 살짝 뜬 작은 것(말풍선, 고른 탭, 알림 영역 메뉴). 창 여백(16px) 안에서 끝난다.
+   * - md: 잠깐 떠 있는 작은 칸(알림, 음량 막대, 재생바, 끄는 곡 줄)과 페이지에 놓인 표지
+   * - lg: 버튼에서 펼쳐진 패널(메뉴, 검색 결과)
+   * - xl: 화면을 덮고 뜨는 것(대화상자)과 재생 화면의 앨범아트
+   */
+  --shadow-sm:
+    0 4px 12px -6px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.36),
+    0 6px 16px -6px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.24);
+  --shadow-md:
+    0 10px 26px -12px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.36),
+    0 14px 36px -14px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.28);
+  --shadow-lg:
+    0 14px 38px -12px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.36),
+    0 22px 54px -14px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.3);
+  --shadow-xl:
+    0 22px 60px -18px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.42),
+    0 36px 86px -22px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.34);
+}
+
+/* 투명 효과를 끈 환경(Windows 투명 효과 끄기 등): 반투명 흐림을 걷어내고 불투명 표면과 뚜렷한 대비로 전환한다. */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --surface-filter: none;
+    --glass-blur: none;
+    --glass: rgb(255 255 255 / 0.14);
+    --glass-hover: rgb(255 255 255 / 0.2);
+    --glass-active: rgb(255 255 255 / 0.26);
+  }
+
+  :root,
+  [data-surface] {
+    --surface: oklch(31.5% 0.015 270 / 1) !important;
+    --surface-raised: oklch(from var(--surface) calc(l + 0.06) c h / 1);
+  }
+}
+
+/* 고대비 선호 환경: 흐린 글자·외곽선·초점 고리의 대비를 높인다. */
+@media (prefers-contrast: more) {
+  :root {
+    --fg-muted-alpha: 0.85;
+    --fg-placeholder: rgb(255 255 255 / 0.65);
+    --photo-outline: 1px solid oklch(1 0 0 / 0.24);
+  }
+
+  :root,
+  [data-surface] {
+    --focus-ring: 2px solid oklch(from var(--surface) 0.98 calc(c * 0.4) h / 0.95);
+    --focus-inset: inset 0 0 0 2px oklch(from var(--surface) 0.98 calc(c * 0.4) h / 0.9);
+  }
+
+  dialog,
+  [role="menu"],
+  [role="dialog"],
+  [role="status"][popover],
+  [data-surface][popover] {
+    outline: 1px solid oklch(1 0 0 / 0.28);
+    outline-offset: -1px;
+  }
+}
+
+/* Windows 고대비 테마(forced-colors): 일반 화면의 테두리 없는 유리 스타일은 그대로 두고, 시스템 고대비에서만 경계를 세운다. */
+@media (forced-colors: active) {
+  dialog,
+  [role="menu"],
+  [role="dialog"],
+  [role="status"][popover],
+  [data-surface][popover],
+  button,
+  input:not([type="range"]),
+  textarea,
+  select {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
+
+:root[data-now-playing] {
+  --now-playing-space: 6rem;
+}
+
+/* 패널이 고정되어 있는 동안(lib/sidePanels의 useDockMark). */
+:root[data-nav-docked] {
+  --page-left: calc(var(--side-edge) + var(--nav-width));
+}
+
+:root[data-queue-docked] {
+  --page-right: calc(var(--side-edge) + var(--queue-width));
+}
+
+/* 움직임을 줄이면 패널과 페이지가 미끄러지지 않고, 재생 패널도 펼쳐지고 접히는 움직임 없이 바로 제자리에 놓인다. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --side-slide: 0s;
+    --player-expand: 0ms;
+    --player-collapse: 0ms;
+  }
+}
+
+/*
+ * 꺼진 조작 요소는 누를 수 없음을 커서로도 알린다. 화살표로 지나갈 수 있게 disabled 대신 aria-disabled로 끈 메뉴 항목도 같다.
+ * 각 모듈의 `cursor: pointer`(예: `.buttons button`)보다 앞서도록 :root를 붙여 우선순위를 올린다.
+ */
+:root :is(button, input, textarea, select):disabled,
+:root [aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+/*
+ * 키보드로 옮긴 초점에는 요소 모양(둥근 모서리)을 따라 밝은 고리를 두른다. 배경이 밝아지는 것만으로는 어디인지 알기 어렵다.
+ * 마우스로 누른 것에는 뜨지 않는다(:focus-visible).
+ * - 목록 줄·메뉴 항목처럼 칸에 꽉 찬 요소는 잘리지 않게 안쪽으로 두른다(각 모듈의 outline-offset: -2px).
+ * - 글자 입력칸은 누를 때마다 뜨므로 고리 없이 배경만 밝힌다(각 모듈의 outline: none).
+ */
+:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  height: 100%;
+  background-color: #12141c;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+#root {
+  isolation: isolate;
+}
+
+button,
+a,
+input,
+select,
+textarea {
+  touch-action: manipulation;
+}
+
+body {
+  min-height: 100%;
+  color: var(--fg);
+  font-family:
+    "Pretendard Variable",
+    Pretendard,
+    -apple-system,
+    BlinkMacSystemFont,
+    system-ui,
+    "Apple SD Gothic Neo",
+    "Noto Sans KR",
+    "Malgun Gothic",
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+a {
+  color: inherit;
+}
+
+/*
+ * 선 아이콘(icons.tsx의 outline)은 크기와 상관없이 같은 굵기로 그린다. viewBox 비율대로 두면 작은 아이콘은 가늘고
+ * 큰 아이콘은 굵어져(20px에서 1.46px, 28px에서 2.04px) 한 화면에 선 굵기가 섞인다.
+ * vector-effect는 물려받지 않으므로 그리는 요소마다 준다.
+ */
+svg[data-outline] > * {
+  stroke-width: var(--icon-stroke, 1.75px);
+  vector-effect: non-scaling-stroke;
+}
+
+/*
+ * 스크롤바는 어디에도 그리지 않는다. 있는 칸과 없는 칸이 섞이지 않게 하나로 맞춘 것이다. 휠·터치패드·키보드·끌기로 스크롤하고,
+ * 넘길 것이 남은 쪽은 끝을 흐려 알린다(ScrollFade.module.css).
+ */
+* {
+  scrollbar-width: none;
+}

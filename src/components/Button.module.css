@@ -1,0 +1,200 @@
+/*
+ * 버튼. 모양은 둘이다: 글자가 든 알약(.pill)과 아이콘 하나가 든 원(.icon). 쓰는 쪽이 제 클래스와 함께 붙인다.
+ * 높이(원은 지름)는 조작 요소의 높이(globals.css의 --control-size)라, 한 줄에 놓인 버튼·입력칸·검색칸의 높이가 같다.
+ *
+ * 어느 것을 쓰나
+ * - .pill: 글자로 읽히는 동작(재생, 취소, 다시 시도).
+ *   한 자리의 주된 동작 하나에만 .primary를, 되돌릴 수 없는 동작(삭제, 비우기, 저장하지 않고 닫기)에 .danger를 붙인다.
+ *   배경 위에 홀로 놓여 내용보다 덜 드러나야 하는 것(가사 추가, 다시 시도)은 .quiet.
+ * - .icon: 아이콘만으로 뜻이 통하는 동작(닫기, 메뉴, 재생 조작). aria-label을 꼭 단다.
+ *   줄·패널·알약 안에서는 바탕 없이 두고(기본), 배경 위에 홀로 떠 있으면 .filled로 바탕을 깐다.
+ *   주된 것이 아니면 .muted로 흐리게 둔다. 가리키거나 켜지면(aria-pressed) 또렷해진다.
+ * - 글 사이의 링크는 버튼 모양을 쓰지 않는다(PillLink.module.css). 메뉴 항목과 목록 줄도 그렇다(줄 전체가 누르는 곳이다).
+ *
+ * 크기가 다른 자리는 쓰는 쪽 클래스가 변수로 알린다: --button-size(높이, 원의 지름), --button-icon(원 안 아이콘 크기),
+ * --button-pad(알약의 좌우 여백). 여기서는 이 변수를 정하지 않고 기본값만 두므로(var(--x, 기본값)) 쓰는 쪽은 클래스 하나로 바꿀 수 있다.
+ * 자리 잡기(position, margin)는 쓰는 쪽이 한다. 여기서 정한 속성 자체를 바꾸려면 모듈 사이의 순서에 기대지 않도록
+ * 선택자를 더 구체적으로 쓴다(예: .more .retry).
+ */
+.pill,
+.icon {
+  flex: none;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+  /* 연달아 누르는 버튼(더블 클릭)이 글자를 골라 놓지 않게 한다. */
+  user-select: none;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    color var(--dur-sm) var(--ease-out),
+    opacity var(--dur-sm) var(--ease-out),
+    transform 160ms var(--ease-out);
+}
+
+.pill:not(:disabled, [aria-disabled="true"]):active,
+.icon:not(:disabled, [aria-disabled="true"]):active {
+  transform: scale(0.965);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  min-height: var(--button-size, var(--control-size));
+  padding: 0 var(--button-pad, 1rem);
+  border-radius: 999px;
+  background-color: var(--glass-hover);
+  color: inherit;
+  font-size: var(--text-body);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* 글자 앞뒤에 붙은 아이콘은 글자보다 커서(--icon-sm), 아이콘 쪽 여백을 2px 줄여 눈에 가운데로 보이게 한다. */
+.pill svg {
+  flex: none;
+  font-size: var(--icon-sm);
+}
+
+.pill:has(> :is(svg, [data-icon-swap]):first-child:not(:last-child)) {
+  padding-inline-start: calc(var(--button-pad, 1rem) - 0.125rem);
+}
+
+.pill:has(> :is(svg, [data-icon-swap]):last-child:not(:first-child)) {
+  padding-inline-end: calc(var(--button-pad, 1rem) - 0.125rem);
+}
+
+/* 화살표로 지나갈 수 있게 disabled 대신 aria-disabled로 끈 버튼도 꺼진 것으로 본다. */
+.pill:focus-visible:not([aria-disabled="true"]) {
+  background-color: var(--glass-active);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pill:hover:not(:disabled, [aria-disabled="true"]) {
+    background-color: var(--glass-active);
+  }
+}
+
+.pill:disabled,
+.pill[aria-disabled="true"] {
+  opacity: 0.45;
+}
+
+/* 그 자리의 주된 동작. 바탕에서 뽑은 밝은 색 위에 바탕 색 글자(globals.css의 --control-*)로, 스위치를 켠 모습과 같다. */
+.primary {
+  background-color: var(--control-on);
+  color: var(--control-hole);
+}
+
+.primary:focus-visible:not([aria-disabled="true"]) {
+  background-color: oklch(from var(--surface) 0.86 calc(c * 0.6) h / 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .primary:hover:not(:disabled, [aria-disabled="true"]) {
+    background-color: oklch(from var(--surface) 0.86 calc(c * 0.6) h / 1);
+  }
+}
+
+/* 되돌릴 수 없는 동작. 눌러 보기 전에 알아보도록 붉은 기를 넣는다(globals.css의 --danger*). */
+.danger {
+  background-color: var(--danger-glass);
+  color: var(--danger);
+}
+
+.danger:focus-visible:not([aria-disabled="true"]) {
+  background-color: var(--danger-glass-hover);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .danger:hover:not(:disabled, [aria-disabled="true"]) {
+    background-color: var(--danger-glass-hover);
+  }
+}
+
+/* 덜 드러나는 알약: 옅은 바탕에 흐린 글자. 가리키면 한 단계 밝아지고 글자가 또렷해진다. 바탕 있는 흐린 원(.icon.filled.muted)과 같은 짜임이다. */
+.quiet {
+  background-color: var(--glass);
+  color: var(--fg-muted);
+}
+
+.quiet:focus-visible:not([aria-disabled="true"]) {
+  background-color: var(--glass-active);
+  color: var(--fg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .quiet:hover:not(:disabled, [aria-disabled="true"]) {
+    background-color: var(--glass-hover);
+    color: var(--fg);
+  }
+}
+
+.icon {
+  display: grid;
+  place-items: center;
+  width: var(--button-size, var(--control-size));
+  height: var(--button-size, var(--control-size));
+  padding: 0;
+  border-radius: 50%;
+  background-color: transparent;
+  color: var(--fg);
+  font-size: var(--button-icon, var(--icon-md));
+}
+
+.icon.filled {
+  background-color: var(--glass);
+}
+
+/*
+ * 반투명 color(--fg-muted)를 아이콘에 직접 주면 fill+stroke를 함께 쓰는 SVG(QueueIcon, HeartIcon solid 등)에서
+ * 테두리와 내부 경계가 이중 합성된다. 색은 불투명 --fg로 유지하고 아이콘 자식의 opacity만 낮춰 균일한 단색으로 그린다.
+ */
+.muted > :is(svg, [data-icon-swap]) {
+  opacity: var(--fg-muted-alpha);
+  transition: opacity var(--dur-sm) var(--ease-out);
+}
+
+/* 메뉴나 패널을 펼쳐 둔 버튼(aria-expanded)도 눌린 모습으로 둔다. */
+.icon:focus-visible:not([aria-disabled="true"]),
+.icon[aria-expanded="true"] {
+  background-color: var(--glass-active);
+  color: var(--fg);
+}
+
+/* 켜진 토글(좋아요를 누른 곡의 하트, 펼쳐 둔 현재 재생목록)과 초점·펼침 상태는 아이콘을 또렷이 둔다. */
+.muted:focus-visible:not([aria-disabled="true"]) > :is(svg, [data-icon-swap]),
+.muted[aria-expanded="true"] > :is(svg, [data-icon-swap]),
+.muted[aria-pressed="true"] > :is(svg, [data-icon-swap]) {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .icon:hover:not(:disabled, [aria-disabled="true"]) {
+    background-color: var(--glass-hover);
+    color: var(--fg);
+  }
+
+  .muted:hover:not(:disabled, [aria-disabled="true"]) > :is(svg, [data-icon-swap]) {
+    opacity: 1;
+  }
+}
+
+.icon:disabled,
+.icon[aria-disabled="true"] {
+  opacity: 0.3;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pill,
+  .icon,
+  .muted > :is(svg, [data-icon-swap]) {
+    transition: none;
+  }
+
+  .pill:not(:disabled, [aria-disabled="true"]):active,
+  .icon:not(:disabled, [aria-disabled="true"]):active {
+    transform: none;
+  }
+}

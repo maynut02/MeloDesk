@@ -1,0 +1,38 @@
+/*
+ * 상태 전환 아이콘 스왑. 같은 1×1 격자 칸에 겹쳐 두고 크기·흐림·투명도로 교차해 레이아웃 이동 없이 전환한다.
+ */
+.swap {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+}
+
+.layer {
+  grid-area: 1 / 1;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transform: scale(0.25);
+  filter: blur(4px);
+  pointer-events: none;
+  transition:
+    opacity 240ms var(--ease-spring),
+    transform 300ms var(--ease-spring),
+    filter 260ms var(--ease-spring);
+}
+
+.layer[data-visible] {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0px);
+  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .layer,
+  .layer[data-visible] {
+    transform: none;
+    filter: none;
+    transition: opacity 120ms ease;
+  }
+}

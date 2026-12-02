@@ -1,0 +1,195 @@
+/*
+ * 스크롤바는 앱 어디에도 그리지 않는다(globals.css). 대신 넘길 것이 남은 쪽의 끝을 흐려 알린다.
+ * 세로로 스크롤하는 칸은 모두 .fade를 붙인다: 페이지(PageScroll), 대화상자 목록(DialogList)과 곡 정보 줄 묶음, 긴 글을 적는 칸,
+ * 메뉴의 화면과 항목 칸, 검색 결과, 옆 패널의 목록. 옆으로 넘기는 카드 줄(Shelf)은 양옆 끝을 흐린다(.sides).
+ *
+ * 흐림: 맨 위(처음)에 있을 때는 그쪽을, 맨 아래(끝)에서는 그쪽을 흐리지 않는다
+ * (스크롤 위치에 따라 흐림 폭이 바뀌는 scroll-driven animation). 스크롤할 게 없으면 흐리지 않는다(--fade-live).
+ * - 흐림은 --fade에 걸쳐 smoothstep 곡선(양 끝이 완만한 S자)으로 바뀐다. 짧은 직선 흐림은 흐린 띠의 경계가 줄처럼 보인다.
+ *   곡선은 다섯 등분한 자리의 불투명도(--fade-a1 ~ --fade-a4)로 적어 둔다. 아래쪽 폭은 --fade-end로, 아래쪽 곡선은 --fade-b1 ~ --fade-b4로
+ *   따로 줄 수 있다(주지 않으면 위쪽과 같다).
+ * - 아래 끝을 다른 것이 덮고 있으면 그만큼은 다 비우고(--fade-hold: 아래쪽 폭 가운데 비워 둘 몫, 0~1) 그 위에서 흐린다.
+ *   덮인 자리에서 흐리면 흐림이 보이지 않는다(페이지: 미니 플레이어가 있을 때. PageScroll.module.css).
+ * - 마스크는 요소의 배경까지 흐리므로, 배경이 있는 묶음은 바깥 요소에 배경을 두고 안쪽 요소에 이 클래스를 붙인다.
+ *
+ * 값은 모두 이 클래스에서 정한다. 물려받게 두면 이 칸 안에 놓인 다른 칸(페이지 안의 목록)까지 바뀐다.
+ */
+@property --fade-top {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-bottom {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-left {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-right {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+/*
+ * 스크롤할 것이 있으면 1, 없으면 0. 흐림 폭에 곱한다.
+ * 내용이 줄어 스크롤할 것이 없어지면 타임라인이 멈추는데, 그때 끝까지 간 애니메이션(fill: both)은 마지막 값을 그대로 쥐고 있다.
+ * 아래로 내려 둔 긴 목록이 짧은 목록으로 바뀌면 위쪽 흐림이 남던 까닭이다.
+ * 범위 전체에 걸치고 채우지 않는(fill: none) 애니메이션은 타임라인이 멈추면 값을 내놓으므로, 그것으로 스크롤할 것이 있는지를 안다.
+ */
+@property --fade-live {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+.fade,
+.sides {
+  --fade: 4.5rem;
+  --fade-end: var(--fade);
+  --fade-hold: 0;
+  --fade-a1: 0.104;
+  --fade-a2: 0.352;
+  --fade-a3: 0.648;
+  --fade-a4: 0.896;
+}
+
+.fade,
+.sides {
+  -webkit-mask-image: var(--fade-mask);
+  mask-image: var(--fade-mask);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+.fade {
+  --fade-b1: var(--fade-a1);
+  --fade-b2: var(--fade-a2);
+  --fade-b3: var(--fade-a3);
+  --fade-b4: var(--fade-a4);
+  --fade-mask: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 0) 0,
+    rgb(0 0 0 / var(--fade-a1)) calc(var(--fade-top) * var(--fade-live) * 0.2),
+    rgb(0 0 0 / var(--fade-a2)) calc(var(--fade-top) * var(--fade-live) * 0.4),
+    rgb(0 0 0 / var(--fade-a3)) calc(var(--fade-top) * var(--fade-live) * 0.6),
+    rgb(0 0 0 / var(--fade-a4)) calc(var(--fade-top) * var(--fade-live) * 0.8),
+    #000 calc(var(--fade-top) * var(--fade-live)),
+    #000 calc(100% - var(--fade-bottom) * var(--fade-live)),
+    rgb(0 0 0 / var(--fade-b4)) calc(100% - var(--fade-bottom) * var(--fade-live) * (var(--fade-hold) + var(--fade-rise) * 0.8)),
+    rgb(0 0 0 / var(--fade-b3)) calc(100% - var(--fade-bottom) * var(--fade-live) * (var(--fade-hold) + var(--fade-rise) * 0.6)),
+    rgb(0 0 0 / var(--fade-b2)) calc(100% - var(--fade-bottom) * var(--fade-live) * (var(--fade-hold) + var(--fade-rise) * 0.4)),
+    rgb(0 0 0 / var(--fade-b1)) calc(100% - var(--fade-bottom) * var(--fade-live) * (var(--fade-hold) + var(--fade-rise) * 0.2)),
+    rgb(0 0 0 / 0) calc(100% - var(--fade-bottom) * var(--fade-live) * var(--fade-hold)),
+    rgb(0 0 0 / 0) 100%
+  );
+  --fade-rise: calc(1 - var(--fade-hold));
+
+  animation:
+    fade-top linear both,
+    fade-bottom linear both,
+    fade-live linear none;
+  animation-timeline: scroll(self), scroll(self), scroll(self);
+  animation-range:
+    0 var(--fade),
+    calc(100% - var(--fade-end)) 100%,
+    0% 100%;
+}
+
+/*
+ * 큰 칸(페이지)의 흐림: 더 넓고, 끝 쪽이 더 오래 비어 있다(위 곡선의 1.5제곱). 위쪽 막대와 미니 플레이어 바로 뒤로는 내용이 옅게만 비친다.
+ */
+.deep {
+  --fade: 6rem;
+  --fade-a1: 0.034;
+  --fade-a2: 0.209;
+  --fade-a3: 0.522;
+  --fade-a4: 0.848;
+}
+
+/* 옆으로 넘기는 줄의 양옆 끝. 카드 한 장(9.5rem)의 3분의 1쯤에 걸쳐 흐린다. */
+.sides {
+  --fade: 3rem;
+  --fade-mask: linear-gradient(
+    to right,
+    rgb(0 0 0 / 0) 0,
+    rgb(0 0 0 / var(--fade-a1)) calc(var(--fade-left) * var(--fade-live) * 0.2),
+    rgb(0 0 0 / var(--fade-a2)) calc(var(--fade-left) * var(--fade-live) * 0.4),
+    rgb(0 0 0 / var(--fade-a3)) calc(var(--fade-left) * var(--fade-live) * 0.6),
+    rgb(0 0 0 / var(--fade-a4)) calc(var(--fade-left) * var(--fade-live) * 0.8),
+    #000 calc(var(--fade-left) * var(--fade-live)),
+    #000 calc(100% - var(--fade-right) * var(--fade-live)),
+    rgb(0 0 0 / var(--fade-a4)) calc(100% - var(--fade-right) * var(--fade-live) * 0.8),
+    rgb(0 0 0 / var(--fade-a3)) calc(100% - var(--fade-right) * var(--fade-live) * 0.6),
+    rgb(0 0 0 / var(--fade-a2)) calc(100% - var(--fade-right) * var(--fade-live) * 0.4),
+    rgb(0 0 0 / var(--fade-a1)) calc(100% - var(--fade-right) * var(--fade-live) * 0.2),
+    rgb(0 0 0 / 0) 100%
+  );
+
+  animation:
+    fade-left linear both,
+    fade-right linear both,
+    fade-live linear none;
+  animation-timeline: scroll(self inline), scroll(self inline), scroll(self inline);
+  animation-range:
+    0 var(--fade),
+    calc(100% - var(--fade)) 100%,
+    0% 100%;
+}
+
+@keyframes fade-top {
+  from {
+    --fade-top: 0px;
+  }
+  to {
+    --fade-top: var(--fade);
+  }
+}
+
+@keyframes fade-bottom {
+  from {
+    --fade-bottom: var(--fade-end);
+  }
+  to {
+    --fade-bottom: 0px;
+  }
+}
+
+@keyframes fade-left {
+  from {
+    --fade-left: 0px;
+  }
+  to {
+    --fade-left: var(--fade);
+  }
+}
+
+@keyframes fade-right {
+  from {
+    --fade-right: var(--fade);
+  }
+  to {
+    --fade-right: 0px;
+  }
+}
+
+@keyframes fade-live {
+  from,
+  to {
+    --fade-live: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade,
+  .sides {
+    scroll-behavior: auto;
+  }
+}

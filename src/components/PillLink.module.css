@@ -1,0 +1,63 @@
+/*
+ * 글 사이에 놓인 링크(가수·앨범 이름 검색, 가사 출처). 재생 화면·대화상자 어디서나 같은 모양이다.
+ * 글자 모양과 자리는 그대로 두고, 마우스를 올리면 글자 뒤에 알약 모양 배경을 따로(absolute) 띄워 레이아웃이 움직이지 않게 한다.
+ * 링크 자신에는 배경을 칠하지 않으므로, 올렸다 떼도 글자 쪽은 색만 바뀐다.
+ * 키보드 초점 고리는 링크(글자 줄 모양)가 아니라 이 알약 배경에 두른다.
+ */
+.link {
+  position: relative;
+  isolation: isolate;
+  color: inherit;
+  text-decoration: none;
+  transition: color 140ms var(--ease-out);
+}
+
+.link::before {
+  content: "";
+  position: absolute;
+  inset: -0.15em -0.5em;
+  z-index: -1;
+  border-radius: 999px;
+  background-color: var(--glass);
+  opacity: 0;
+  transform: scale(0.94);
+  transition:
+    opacity 140ms var(--ease-out),
+    transform 140ms var(--ease-out);
+}
+
+/* 고리는 알약 배경에만 두른다. 링크 자신에는 두르지 않는다(모든 요소에 고리를 주는 globals.css의 :focus-visible을 이긴다). */
+.link:focus-visible {
+  color: var(--fg);
+  outline: none;
+}
+
+.link:focus-visible::before {
+  opacity: 1;
+  transform: none;
+  outline: var(--focus-ring);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .link:hover {
+    color: var(--fg);
+  }
+
+  .link:hover::before {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .link,
+  .link::before {
+    transition: none;
+  }
+
+  .link::before,
+  .link:hover::before,
+  .link:focus-visible::before {
+    transform: none;
+  }
+}

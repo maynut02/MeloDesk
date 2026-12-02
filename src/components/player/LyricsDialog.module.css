@@ -1,0 +1,402 @@
+/*
+ * 가져올 곳 고르기: 같은 너비의 알약 탭 여럿(--tab-count개, 고른 탭은 --tab-index번째. LyricsDialog가 넣는다).
+ * 고른 탭 뒤의 밝은 알약(.indicator)은 GPU transform(translateX)만으로 건너가 레이아웃 재계산이 없다.
+ */
+.tabs {
+  --tabs-pad: 0.25rem;
+  --tabs-gap: 0.25rem;
+  /* 탭 하나의 너비. 100%는 이 묶음의 너비다(쓰는 곳에서 풀린다). */
+  --tab-width: calc((100% - 2 * var(--tabs-pad) - (var(--tab-count) - 1) * var(--tabs-gap)) / var(--tab-count));
+
+  position: relative;
+  display: flex;
+  flex: none;
+  gap: var(--tabs-gap);
+  padding: var(--tabs-pad);
+  border-radius: 999px;
+  background-color: var(--glass);
+}
+
+.indicator {
+  position: absolute;
+  top: var(--tabs-pad);
+  bottom: var(--tabs-pad);
+  left: var(--tabs-pad);
+  width: var(--tab-width);
+  border-radius: 999px;
+  background-color: var(--glass-active);
+  box-shadow: var(--shadow-sm);
+  transform: translateX(calc(var(--tab-index) * (100% + var(--tabs-gap))));
+  transition: transform 280ms var(--ease-out);
+}
+
+.tab {
+  position: relative;
+  flex: 1;
+  /* 긴 탭 이름이 있어도 탭 너비가 같아야 알약(.indicator)이 맞는다. */
+  min-width: 0;
+  padding: 0.5rem 0.75rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-body);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-md) var(--ease-out),
+    color var(--dur-lg) var(--ease-out);
+}
+
+.tab[aria-selected="true"] {
+  color: var(--fg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tab:hover {
+    color: var(--fg);
+  }
+}
+
+/* 알약은 고른 탭에만 있으므로, 키보드로 고르지 않은 탭에 왔을 때만 옅은 배경을 따로 띄운다. */
+.tab:focus-visible {
+  outline-offset: -2px;
+}
+
+.tab[aria-selected="false"]:focus-visible {
+  background-color: var(--glass);
+}
+
+/* 남은 높이를 채우고 각자 스크롤한다. */
+.panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 0;
+}
+
+.panel[hidden] {
+  display: none;
+}
+
+/* 탭을 바꾸면 새 칸이 알약이 간 쪽에서 흐릿하게 미끄러져 들어와 또렷해진다. */
+.panel[data-enter] {
+  animation: panel-in var(--dur-3xl) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.panel[data-enter="forward"] {
+  --enter-from: 32px;
+}
+
+.panel[data-enter="back"] {
+  --enter-from: -32px;
+}
+
+@keyframes panel-in {
+  from {
+    opacity: 0;
+    filter: blur(6px);
+    transform: translateX(var(--enter-from)) scale(0.98);
+  }
+}
+
+/* 입력칸과 검색 버튼(Button.module.css의 .pill)을 늘어놓는 것은 ButtonGroup.module.css의 .group이 한다. */
+.searchForm {
+  flex: none;
+}
+
+.searchInput {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: 0 1rem;
+  border: 0;
+  border-radius: 999px;
+  background-color: var(--glass);
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-body);
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    box-shadow var(--dur-sm) var(--ease-out);
+}
+
+.searchInput::placeholder {
+  color: var(--fg-placeholder);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .searchInput:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.searchInput:focus-visible {
+  background-color: var(--glass-active);
+  box-shadow: var(--focus-inset);
+  outline: none;
+}
+
+/* 가사 출처 필터 칩 줄 (전체 · LRCLIB · NetEase · QQ Music) */
+.filterRow {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.filterChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-height: 2rem;
+  padding: 0 0.75rem;
+  border: 0;
+  border-radius: 999px;
+  background-color: var(--glass);
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-meta);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    color var(--dur-sm) var(--ease-out);
+}
+
+.filterChip[aria-pressed="true"] {
+  background-color: var(--glass-active);
+  color: var(--fg);
+}
+
+.filterChip:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .filterChip:hover {
+    background-color: var(--glass-hover);
+    color: var(--fg);
+  }
+
+  .filterChip[aria-pressed="true"]:hover {
+    background-color: var(--glass-active);
+  }
+}
+
+.filterCount {
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.filterChip[aria-pressed="true"] .filterCount {
+  color: var(--fg);
+  opacity: 0.75;
+}
+
+.message {
+  padding: 1.5rem 0.25rem;
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+  line-height: 1.5;
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+.candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  transition: opacity var(--dur-sm) ease;
+}
+
+.candidates[data-stale] {
+  opacity: 0.45;
+}
+
+/* 기록 하나: 테두리 없이 배경으로만 구분하고, 고른 기록은 더 밝게 한다. */
+.candidate {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  width: 100%;
+  padding: 0.75rem;
+  border: 0;
+  border-radius: var(--inner-radius);
+  background-color: var(--glass);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 9.375rem;
+  transition: background-color var(--dur-md) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .candidate:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.candidate:focus-visible {
+  background-color: var(--glass-hover);
+  outline-offset: -2px;
+}
+
+.candidate[aria-checked="true"] {
+  background-color: var(--glass-active);
+}
+
+.candidateHead {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.candidateTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-body);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge {
+  flex: none;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  background-color: var(--glass);
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.badge[data-match] {
+  background-color: var(--control-on);
+  color: var(--control-hole);
+  font-weight: 600;
+}
+
+.candidateMeta {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+}
+
+.preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  margin-top: 0.375rem;
+  font-size: var(--text-meta);
+  line-height: 1.4;
+}
+
+.previewLine {
+  display: grid;
+  grid-template-columns: 2.6rem minmax(0, 1fr);
+  gap: 0.5rem;
+}
+
+/* 시간이 없는 가사는 시각 칸 없이 글만 보인다. */
+.previewLine[data-plain] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.previewTime {
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.previewTranslation {
+  display: block;
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+}
+
+/*
+ * 불러오는 동안의 기록 자리. 실제 기록(제목, 둘째 줄, 미리 보는 네 줄)과 같은 높이를 차지해, 결과가 오면 목록이 밀리지 않는다.
+ * 높이는 실제 기록의 것을 더한 값이다: 제목 줄 1.15 + 둘째 줄 1 + 미리 보기(위 틈 0.375, 네 줄 4.5, 줄 사이 0.375) + 줄 사이 0.5 = 7.9rem에
+ * 위아래 여백 1.5rem(재어 보면 150.5px). 그 줄들의 높이나 틈을 바꾸면 함께 고친다. 막대 여섯은 그 안에 고르게 놓는다.
+ */
+.candidateSkeleton {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 9.375rem;
+  padding: 0.75rem;
+  border-radius: var(--inner-radius);
+  background-color: var(--glass);
+}
+
+.skeleton {
+  display: block;
+  height: 0.8em;
+  border-radius: var(--skeleton-radius);
+  background-color: var(--skeleton);
+  animation: pulse 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes pulse {
+  to {
+    opacity: 0.45;
+  }
+}
+
+:root[data-doc-hidden] .skeleton,
+:is([inert], [hidden]) .skeleton {
+  animation-play-state: paused;
+}
+
+/* 칸 맨 위의 안내 말(직접 입력, 버전 기록) */
+.hint {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  line-height: 1.5;
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+/* 직접 입력 칸의 맨 아래 줄: 인식한 줄 수와 "현재 가사 불러오기" · "싱크 맞추기" */
+.manualBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.5rem;
+}
+
+.manualActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.manualStatus {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton,
+  .panel[data-enter] {
+    animation: none;
+  }
+
+  .indicator,
+  .searchInput,
+  .filterChip,
+  .tab,
+  .candidate {
+    transition: none;
+  }
+}

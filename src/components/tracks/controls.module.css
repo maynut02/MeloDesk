@@ -1,0 +1,130 @@
+/*
+ * 입력칸 하나와 버튼이 한 줄에 놓인 작은 양식(새 플레이리스트, 이름 바꾸기). 늘어놓는 것은 ButtonGroup.module.css의 .group이 한다.
+ * 입력칸은 옆의 버튼(Button.module.css의 .pill)과 같은 높이의 알약이다.
+ */
+.form {
+  min-width: 0;
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--control-size);
+  padding: 0 1rem;
+  border: 0;
+  border-radius: 999px;
+  background-color: var(--glass);
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-body);
+  transition:
+    background-color var(--dur-sm) ease,
+    box-shadow var(--dur-sm) ease;
+}
+
+.input::placeholder {
+  color: var(--fg-placeholder);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .input:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.input:focus-visible {
+  background-color: var(--glass-active);
+  box-shadow: var(--focus-inset);
+  outline: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .input,
+  .privacyOption {
+    transition: none;
+  }
+
+  .privacyOption:active {
+    transform: none;
+  }
+}
+
+.inlineContents {
+  display: contents;
+}
+
+.stackForm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--panel-pad);
+}
+
+/*
+ * 공개 범위 세그먼트 트랙: 바깥 반지름(--control-radius, 20px)이 패널 여백(--panel-pad, 6px)을 더해
+ * 패널 모서리(26px)와 동심원을 이루고, 안쪽 버튼 반지름(16px)이 트랙 여백(4px)을 더해 트랙과 이중 동심원을 이룬다.
+ */
+.privacyRow {
+  --track-pad: 0.25rem;
+
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--track-pad);
+  padding: var(--track-pad);
+  border-radius: var(--control-radius);
+  background-color: rgb(0 0 0 / 0.2);
+}
+
+.privacyOption {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  min-height: calc(var(--control-size) - var(--track-pad) * 2);
+  padding: 0 0.5rem;
+  border: 0;
+  border-radius: calc(var(--control-radius) - var(--track-pad));
+  background-color: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    color var(--dur-sm) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .privacyOption:hover {
+    background-color: var(--glass);
+    color: var(--fg);
+  }
+}
+
+.privacyOption:focus-visible {
+  background-color: var(--glass);
+  color: var(--fg);
+  outline-offset: -2px;
+}
+
+.privacyOption:active {
+  transform: scale(0.965);
+}
+
+.privacyActive {
+  background-color: var(--control-on);
+  color: var(--control-hole);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .privacyActive:hover {
+    background-color: var(--control-on);
+    color: var(--control-hole);
+  }
+}
+
+.privacyActive:focus-visible {
+  background-color: var(--control-on);
+  color: var(--control-hole);
+}

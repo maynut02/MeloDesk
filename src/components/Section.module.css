@@ -1,0 +1,43 @@
+/* 화면 안의 묶음(홈의 추천, 검색 결과의 노래·앨범, 보관함의 플레이리스트). 화면의 폭·여백은 쓰는 화면이 정하고, 여기에는 묶음을 나누는 것만 둔다. */
+.section + .section {
+  margin-top: 2.5rem;
+}
+
+/* 묶음의 윗줄: 왼쪽에 이름, 오른쪽에 그 묶음의 버튼(모두 보기, 카드 넘기기). 곡 줄의 썸네일·"…" 버튼과 같은 세로줄에서 시작하고 끝난다. */
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: 2rem;
+  margin-bottom: 1rem;
+  padding: 0 var(--row-pad);
+}
+
+.title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-heading);
+  font-weight: 700;
+  text-overflow: ellipsis;
+  text-wrap: balance;
+  white-space: nowrap;
+}
+
+/*
+ * "모두 보기". 글 사이 링크와 같은 모양이다(PillLink.module.css).
+ * 글자만 한 줄이라 누를 자리가 좁으므로 링크 자신에 안쪽 여백을 주어 키우고, 알약 배경을 그 상자에 꼭 맞춘다(누르는 자리 = 알약).
+ * 바깥 여백을 같은 만큼 당겨 글자 크기·자리와 윗줄 높이는 그대로다. 높이는 옆 화살표 버튼(2rem)과 비슷하다.
+ */
+.more {
+  flex: none;
+  margin: -0.5rem -0.75rem;
+  padding: 0.5rem 0.75rem;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+}
+
+/* PillLink의 배경은 글자 밖으로 조금 넘치게(위아래 0.15em, 좌우 0.5em) 그리지만, 여기서는 여백까지 넓힌 링크 상자에 맞춘다. */
+.more::before {
+  inset: 0;
+}

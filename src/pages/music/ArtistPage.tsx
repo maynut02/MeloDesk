@@ -1,0 +1,194 @@
+import { useState } from "react";
+import button from "@/components/Button.module.css";
+import group from "@/components/ButtonGroup.module.css";
+import { BellIcon, MixIcon, PlayIcon, RefreshIcon, ShuffleIcon } from "@/components/icons";
+import { Cover } from "@/components/music/Cover";
+import { Shelf } from "@/components/music/Shelf";
+import { PageScroll } from "@/components/PageScroll";
+import { Backdrop } from "@/components/player/Backdrop";
+import { useNowPlaying } from "@/components/player/nowPlayingContext";
+import { Section, SectionMore } from "@/components/Section";
+import { SkeletonRows } from "@/components/tracks/SkeletonRows";
+import { SongRows } from "@/components/tracks/SongRows";
+import { api } from "@/lib/api";
+import { setSubscribed } from "@/lib/library";
+import type { MusicArtist } from "@/lib/music";
+import { shuffled } from "@/lib/queue";
+import { moreHref } from "@/lib/routes";
+import { usePageTitle } from "@/lib/title";
+import { showToast } from "@/lib/toast";
+import { useLoaded } from "@/lib/useLoaded";
+import page from "../page.module.css";
+import styles from "./collection.module.css";
+
+const loadArtist = (id: string) => api.artist(id);
+
+/**
+ * 아티스트 화면(/artist/채널ID): 이름과 구독·믹스 버튼, 구독자·월간 시청자 수, 인기곡, 묶음(앨범·싱글·비슷한 아티스트), 아티스트 소개.
+ */
+export function ArtistPage({ id }: { id: string }) {
+  const artist = useLoaded(loadArtist, id);
+  usePageTitle(artist.state === "ready" && artist.value.name ? artist.value.name : "아티스트");
+  return (
+    <>
+      <Backdrop />
+      <PageScroll>
+        <main className={page.main}>
+          {artist.state === "loading" ? (
+            <div aria-busy="true" aria-label="불러오는 중">
+              <div className={styles.headerSkeleton} aria-hidden="true">
+                <span className={`${styles.coverSkeleton} ${styles.coverSkeletonRound}`} />
+                <div className={styles.infoSkeleton}>
+                  <span className={`${styles.lineSkeleton} ${styles.titleSkeleton}`} />
+                  <span className={`${styles.lineSkeleton} ${styles.metaSkeleton}`} />
+                  <span className={styles.actionsSkeleton} />
+                </div>
+              </div>
+              <SkeletonRows count={6} />
+            </div>
+          ) : artist.state === "failed" ? (
+            <div className={page.errorBox}>
+              <p className={page.message}>아티스트를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.</p>
+              <button type="button" className={`${button.pill} ${button.quiet}`} onClick={artist.retry}>
+                <RefreshIcon />
+                다시 시도
+              </button>
+            </div>
+          ) : (
+            <Found artist={artist.value} />
+          )}
+        </main>
+      </PageScroll>
+    </>
+  );
+}
+
+function Found({ artist }: { artist: MusicArtist }) {
+  const { name, songs, songsMore, shelves, description, radioId, radioParams } = artist;
+  const stats = [artist.subscribers, artist.monthlyListeners].filter(Boolean).join(" · ");
+  const { playTracks } = useNowPlaying();
+  const [subState, setSubState] = useState<{ base: MusicArtist; subscribed: boolean } | null>(null);
+  const [subBusy, setSubBusy] = useState(false);
+  const [radioBusy, setRadioBusy] = useState(false);
+
+  const subscribed = subState?.base === artist ? subState.subscribed : (artist.subscribed ?? null);
+
+  const toggleSubscribe = () => {
+    if (subscribed === null || subBusy) return;
+    const next = !subscribed;
+    setSubBusy(true);
+    setSubState({ base: artist, subscribed: next });
+    void setSubscribed(artist.id, next)
+      .then((done) => {
+        if (!done) setSubState(null);
+      })
+      .finally(() => setSubBusy(false));
+  };
+
+  const startRadio = () => {
+    if (!radioId || radioBusy) return;
+    setRadioBusy(true);
+    void api
+      .radio(radioId, radioParams ?? "")
+      .then(
+        (tracks) => {
+          if (tracks.length > 0) playTracks(tracks, 0);
+          else showToast("아티스트 믹스를 불러올 수 없습니다");
+        },
+        () => showToast("아티스트 믹스를 불러올 수 없습니다"),
+      )
+      .finally(() => setRadioBusy(false));
+  };
+
+  return (
+    <>
+      <header className={styles.header}>
+        <Cover src={artist.thumbnail} round className={styles.cover} />
+        <div className={styles.info}>
+          <h1 className={styles.name}>{name}</h1>
+          {stats ? <p className={styles.summary}>{stats}</p> : null}
+          <div className={styles.actions}>
+            <div className={group.group}>
+              <button
+                type="button"
+                className={`${button.pill} ${button.primary}`}
+                disabled={songs.length === 0}
+                onClick={() => playTracks(songs, 0)}
+              >
+                <PlayIcon />
+                인기곡 재생
+              </button>
+              <button
+                type="button"
+                className={button.pill}
+                disabled={songs.length < 2}
+                data-tooltip=""
+                onClick={() => playTracks(shuffled(songs), 0)}
+              >
+                <ShuffleIcon />
+                <span className={styles.label}>셔플 재생</span>
+              </button>
+              {radioId ? (
+                <button
+                  type="button"
+                  className={button.pill}
+                  disabled={radioBusy}
+                  data-tooltip=""
+                  onClick={startRadio}
+                >
+                  <MixIcon />
+                  <span className={styles.label}>믹스</span>
+                </button>
+              ) : null}
+              {subscribed !== null ? (
+                <button
+                  type="button"
+                  className={button.pill}
+                  aria-pressed={subscribed}
+                  disabled={subBusy}
+                  data-tooltip=""
+                  onClick={toggleSubscribe}
+                >
+                  <BellIcon solid={subscribed} />
+                  <span className={styles.label}>{subscribed ? "구독 중" : "구독"}</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </header>
+      {songs.length > 0 ? (
+        <Section title="인기곡" action={songsMore ? <SectionMore title="인기곡" href={moreHref(songsMore)} /> : undefined}>
+          <SongRows tracks={songs} label={`${name}의 인기곡`} />
+        </Section>
+      ) : null}
+      {shelves.map((shelf, index) => (
+        <Shelf key={`${index}:${shelf.title}`} title={shelf.title} cards={shelf.cards} more={shelf.more} />
+      ))}
+      {description ? <ArtistAbout description={description} /> : null}
+      {songs.length === 0 && shelves.length === 0 ? <p className={page.message}>표시할 음악이 없습니다.</p> : null}
+    </>
+  );
+}
+
+function ArtistAbout({ description }: { description: string }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <Section title="소개">
+      <div className={styles.aboutBox}>
+        <p className={expanded ? styles.aboutText : `${styles.aboutText} ${styles.aboutClamped}`}>
+          {description}
+        </p>
+        {description.length > 140 ? (
+          <button
+            type="button"
+            className={styles.aboutToggle}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? "접기" : "더 보기"}
+          </button>
+        ) : null}
+      </div>
+    </Section>
+  );
+}

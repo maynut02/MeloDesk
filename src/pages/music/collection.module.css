@@ -1,0 +1,371 @@
+/*
+ * 곡이 담긴 것 하나(앨범, 플레이리스트)와 아티스트 화면의 머리말: 왼쪽에 표지, 오른쪽에 이름·설명·버튼들.
+ * 화면의 폭·여백과 안내 문구는 pages/page.module.css의 것을 쓴다.
+ */
+
+/* 플레이리스트 하나: 왼쪽에 표지(상단 정렬), 오른쪽에 이름·정보·설명·버튼들 */
+.header {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: flex-start;
+  gap: 1.25rem;
+  margin-bottom: 1.5rem;
+  padding: 0 var(--row-pad);
+}
+
+.cover {
+  width: 9rem;
+  border-radius: var(--row-radius);
+  outline: var(--photo-outline);
+  outline-offset: -1px;
+  box-shadow: var(--shadow-md);
+  font-size: 3rem;
+}
+
+/* 버튼 줄이 이 칸의 폭을 보고 글자를 감춘다(.label). */
+.info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.nameRow {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+}
+
+.name {
+  min-width: 0;
+  font-size: var(--text-display);
+  font-weight: 700;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+/* 이름 바꾸기(Button.module.css의 .icon.muted). 이름에 딸린 조용한 버튼이라 아이콘은 작은 단계다. */
+.rename {
+  --button-icon: var(--icon-sm);
+}
+
+.summary {
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 버튼 묶음(ButtonGroup.module.css). 줄바꿈하지 않는다. */
+.actions {
+  display: flex;
+  margin-top: 0.5rem;
+}
+
+/* 글자가 보이는 동안에는 말풍선이 같은 이름을 되풀이하지 않게 끈다(Tooltip.tsx). 글자를 감추면(아래 @container) 띄운다. */
+.actions button:has(> .label) {
+  --tooltip: none;
+}
+
+/*
+ * 삭제 버튼 자리(DeletePlaylist). 묶음 맨 끝의 알약 모양을 유지한다.
+ * 되묻기 패널(.deleteFloating)은 최상위 층(popover)에 띄워 PageScroll의 mask-image 바깥에서 배경 블러를 살린다.
+ */
+.deleteAnchor {
+  display: flex;
+  flex: none;
+}
+
+.deleteAnchor > button {
+  border-radius: var(--inner) var(--outer) var(--outer) var(--inner);
+}
+
+.deleteFloating {
+  --menu-width: 16rem;
+}
+
+.deleteClose {
+  background-color: var(--danger-glass-hover);
+  color: var(--danger);
+}
+
+.deleteFloating > .deletePanel[data-align="start"] {
+  --collapsed: inset(
+    var(--pad) calc(100% - var(--pad) - var(--origin)) calc(100% - var(--pad) - var(--origin)) var(--pad) round
+      calc(var(--origin) / 2)
+  );
+
+  right: auto;
+  left: calc(-1 * var(--pad));
+}
+
+.deleteFloating > .deletePanel[data-align="start"] .deleteTitle {
+  padding: 0 0.75rem 0 calc(var(--origin) + 0.5rem);
+}
+
+/*
+ * 5개 버튼(재생·셔플·믹스·재생목록 추가·삭제)이 한 줄에 여유 있게 들어가도록 폭에 따라 2단계로 압축한다.
+ * 1단계(42rem 이하): 버튼 여백을 살짝 줄이고, 2단계(38.5rem 이하): 재생 외 버튼은 아이콘만 남겨 말풍선으로 안내한다.
+ */
+@container (max-width: 42rem) {
+  .header .info .actions button {
+    --button-pad: 0.875rem;
+  }
+}
+
+@container (max-width: 38.5rem) {
+  .label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .header .info .actions button:has(> .label) {
+    --tooltip: initial;
+    padding-inline: 0.75rem;
+  }
+
+  /* 글자 앞에 놓일 때 당겨 둔 여백(Button.module.css의 .pill svg)을 되돌린다. */
+  .actions button:has(> .label) svg {
+    margin-left: 0;
+  }
+}
+
+@container (max-width: 20rem) {
+  .actions > div {
+    flex-wrap: wrap;
+  }
+}
+
+/* 좁은 화면: 표지를 위로 올리고 이름·버튼을 그 아래에 둔다. */
+@media (max-width: 560px) {
+  .header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1rem;
+  }
+
+  .info {
+    width: 100%;
+  }
+}
+
+/* 헤더 스켈레톤(아티스트·앨범·플레이리스트 로딩 중) */
+.headerSkeleton {
+  display: flex;
+  align-items: flex-start;
+  gap: 1.25rem;
+  margin-bottom: 1.5rem;
+  padding: 0 var(--row-pad);
+}
+
+.coverSkeleton {
+  flex: none;
+  width: 9rem;
+  height: 9rem;
+  border-radius: var(--row-radius);
+  background-color: var(--skeleton);
+  animation: header-pulse 1.2s ease-in-out infinite alternate;
+}
+
+.coverSkeletonRound {
+  border-radius: 50%;
+}
+
+.infoSkeleton {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.625rem;
+  min-width: 0;
+}
+
+.lineSkeleton {
+  display: block;
+  height: 0.9rem;
+  border-radius: var(--skeleton-radius);
+  background-color: var(--skeleton);
+  animation: header-pulse 1.2s ease-in-out infinite alternate;
+}
+
+.titleSkeleton {
+  width: min(18rem, 70%);
+  height: 1.6rem;
+}
+
+.metaSkeleton {
+  width: min(12rem, 50%);
+}
+
+.actionsSkeleton {
+  width: 14rem;
+  height: var(--control-size);
+  margin-top: 0.375rem;
+  border-radius: 999px;
+  background-color: var(--skeleton);
+  animation: header-pulse 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes header-pulse {
+  to {
+    opacity: 0.4;
+  }
+}
+
+:root[data-doc-hidden] :is(.coverSkeleton, .lineSkeleton, .actionsSkeleton),
+:is([inert], [hidden]) :is(.coverSkeleton, .lineSkeleton, .actionsSkeleton) {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .coverSkeleton,
+  .lineSkeleton,
+  .actionsSkeleton {
+    animation: none;
+  }
+}
+
+/* 아티스트·컬렉션 소개 글 */
+.aboutBox {
+  margin: 0 var(--row-pad) 1.5rem;
+  padding: 1rem 1.25rem;
+  border-radius: var(--row-radius);
+  background-color: var(--glass);
+}
+
+.aboutText {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  line-height: 1.65;
+  white-space: pre-line;
+  word-break: keep-all;
+}
+
+.aboutClamped {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.aboutToggle {
+  margin-top: 0.5rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--text-meta);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.descriptionInline {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  line-height: 1.5;
+  word-break: keep-all;
+  text-wrap: pretty;
+}
+
+/* 플레이리스트 수정 드롭다운 패널(.floating + .morph): 최상위 층(popover)에서 연필 버튼 위치로 펼쳐진다. */
+.editAnchor {
+  --menu-width: 21rem;
+}
+
+.editAnchor > .editPanel[data-align="start"] {
+  --collapsed: inset(
+    var(--pad) calc(100% - var(--pad) - var(--origin)) calc(100% - var(--pad) - var(--origin)) var(--pad) round
+      calc(var(--origin) / 2)
+  );
+
+  right: auto;
+  left: calc(-1 * var(--pad));
+}
+
+.editAnchor > .editPanel[data-align="start"] .editTitle {
+  padding: 0 0.75rem 0 calc(var(--origin) + 0.5rem);
+}
+
+.editForm {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+/* 설명 입력칸은 스크롤 페이드 마스크가 바탕까지 흐리지 않도록 바깥 상자에 유리 바탕을 둔다(DialogTextarea와 같은 구조). */
+.editTextareaBox {
+  display: flex;
+  border-radius: calc(var(--radius) - var(--pad));
+  background-color: var(--glass);
+  transition:
+    background-color var(--dur-sm) ease,
+    box-shadow var(--dur-sm) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .editTextareaBox:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.editTextareaBox:focus-within {
+  background-color: var(--glass-active);
+  box-shadow: var(--focus-inset);
+}
+
+.editTextarea {
+  --fade: 1.75rem;
+
+  flex: 1;
+  min-width: 0;
+  min-height: 4.5rem;
+  max-height: 9rem;
+  padding: 0.625rem 0.875rem;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-meta);
+  line-height: 1.5;
+  resize: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.editTextarea::placeholder {
+  color: var(--fg-placeholder);
+}
+
+.editTextarea:focus-visible {
+  outline: none;
+}
+
+.editActions button {
+  flex: 1;
+}
+
+.privacyBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  background-color: var(--glass);
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .editTextareaBox {
+    transition: none;
+  }
+}

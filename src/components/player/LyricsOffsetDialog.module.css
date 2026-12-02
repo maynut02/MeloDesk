@@ -1,0 +1,51 @@
+/*
+ * 싱크 조절 창(LyricsOffsetDialog). 안내 말과 글자 버튼, 알약 버튼은 가사 창의 것(LyricsDialog·LyricsSync.module.css)을 쓴다.
+ */
+
+/* 미리보기: 앞줄, 지금 줄, 다음 줄. 줄이 바뀌어도 창의 높이가 달라지지 않게 줄마다 한 줄 높이를 지키고 넘치면 말줄임한다. */
+.preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 1rem;
+  border-radius: var(--inner-radius);
+  background-color: var(--glass);
+}
+
+.near,
+.now {
+  min-height: 1.4em;
+  overflow: hidden;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.near {
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+  opacity: 0.7;
+}
+
+.now {
+  font-size: var(--text-title);
+  font-weight: 700;
+}
+
+/* 재생 버튼과 당기기·미루기 버튼 묶음 */
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+/* 지금까지 조절한 양과 되돌리기 */
+.amount {
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  min-height: 1.5em;
+  font-size: var(--text-body);
+}

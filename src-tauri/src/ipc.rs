@@ -1,0 +1,1266 @@
+use crate::account::AccountManager;
+use crate::audio::eq::{clamp_eq_band_db, EQ_BAND_COUNT};
+use crate::audio::{AirPlayState, NativeAudioEngine, MAX_AIRPLAY_LATENCY_MS, MIN_AIRPLAY_LATENCY_MS};
+use crate::cache::LookupCache;
+use crate::db::Database;
+use crate::error::{
+    AppError, AppResult, BAD_REQUEST, LRCLIB_DOWN, LYRICS_SEARCH_DOWN, MUSIC_LYRICS_DOWN,
+};
+use crate::innertube::InnerTube;
+use crate::library;
+use crate::lrclib::{fetch_lrclib_lyrics, search_lrclib};
+use crate::lyrics::{read_lyrics_text, MAX_SHIFT_MS};
+use crate::lyrics_providers::{
+    fetch_netease_lyrics, fetch_qqmusic_lyrics, is_valid_qq_song_mid, search_lyrics_all,
+};
+use crate::lyrics_store::{
+    delete_lyrics, read_lyrics_history, restore_lyrics, save_lyrics, save_translations,
+    shift_saved_lyrics, RestoreLyricsResult, SaveTranslationsResult, ShiftLyricsResult,
+};
+use crate::models::{
+    is_browse_params, is_feedback_token, is_music_id, is_video_id, AccountStatus, AudioQuality,
+    CollectionKind, EditablePlaylist, HistorySection, LrclibCandidate, LrclibSearch, Lyrics,
+    LyricsCandidate, LyricsHistoryEntry, LyricsProviderFilter, LyricsSearchRequest, LyricsSource,
+    MoveTarget, MusicArtist, MusicBrowse, MusicCollection, MusicHome, MusicLibrary, MusicLyrics,
+    MusicSearch, MusicShelf, PlayerKey, PlayerState, PlaylistPrivacy, SaveLyricsRequest,
+    SaveLyricsResult, SearchSuggestions, Song, SongPreview, SongSearchPage, Track, TrackMenuInfo,
+    MAX_PLAYLIST_DESCRIPTION_LENGTH, MAX_PLAYLIST_NAME_LENGTH, MAX_QUERY_LENGTH,
+};
+use crate::music::MusicService;
+use crate::music_lyrics::fetch_music_lyrics;
+use crate::search::{SearchService, MAX_RESULTS};
+use crate::songs::{find_song, find_songs, find_songs_with_lyrics};
+use crate::suspend::SuspendController;
+use crate::tray::{is_tray_window_label, TrayController};
+use crate::window_mode::{
+    MiniQueueState, QueueSide, WindowModeController, MINI_QUEUE_WINDOW_LABEL, MINI_WINDOW_LABEL,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+
+const MAX_SEARCH_LIMIT: usize = 40;
+const MAX_LYRIC_SONGS: usize = 200;
+const MAX_LRCLIB_QUERY_LENGTH: usize = 200;
+const MAX_LRC_LENGTH: usize = 200_000;
+const MAX_TRANSLATION_LENGTH: usize = 1_000;
+const MAX_NEW_PLAYLIST_TRACKS: usize = 500;
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub cache: Arc<LookupCache>,
+    pub account: AccountManager,
+    pub yt: Arc<InnerTube>,
+    pub music: Arc<MusicService>,
+    pub search: Arc<SearchService>,
+    pub player: Arc<NativeAudioEngine>,
+    pub suspend: SuspendController,
+    pub tray: TrayController,
+    pub window_mode: WindowModeController,
+}
+
+fn arg(args: &[Value], index: usize) -> &Value {
+    args.get(index).unwrap_or(&Value::Null)
+}
+
+fn read_video_id_str(val: &Value) -> AppResult<&str> {
+    let Some(s) = val.as_str() else {
+        return Err(AppError::user("영상 ID가 올바르지 않습니다."));
+    };
+    if !is_video_id(s) {
+        return Err(AppError::user("영상 ID가 올바르지 않습니다."));
+    }
+    Ok(s)
+}
+
+fn read_video_id(val: &Value) -> AppResult<String> {
+    read_video_id_str(val).map(str::to_string)
+}
+
+fn read_music_id_str(val: &Value) -> AppResult<&str> {
+    let Some(s) = val.as_str() else {
+        return Err(AppError::user(BAD_REQUEST));
+    };
+    if !is_music_id(s) {
+        return Err(AppError::user(BAD_REQUEST));
+    }
+    Ok(s)
+}
+
+fn read_browse_params_str(val: &Value) -> AppResult<&str> {
+    let Some(s) = val.as_str() else {
+        return Err(AppError::user(BAD_REQUEST));
+    };
+    if !is_browse_params(s) {
+        return Err(AppError::user(BAD_REQUEST));
+    }
+    Ok(s)
+}
+
+fn read_query_str(val: &Value) -> AppResult<&str> {
+    let text = val.as_str().unwrap_or("").trim();
+    let len = text.chars().count();
+    if len == 0 || len > MAX_QUERY_LENGTH {
+        return Err(AppError::user(format!(
+            "검색어는 1~{MAX_QUERY_LENGTH}자로 입력해 주세요."
+        )));
+    }
+    Ok(text)
+}
+
+fn read_playlist_name_str(val: &Value) -> AppResult<&str> {
+    let Some(s) = val.as_str() else {
+        return Err(AppError::user(BAD_REQUEST));
+    };
+    if s.chars().count() > MAX_PLAYLIST_NAME_LENGTH {
+        return Err(AppError::user(format!(
+            "이름은 {MAX_PLAYLIST_NAME_LENGTH}자까지 입력할 수 있습니다."
+        )));
+    }
+    Ok(s)
+}
+
+fn json_as_exact_i64(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        Some(n)
+    } else if let Some(f) = val.as_f64() {
+        (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64)
+            .then_some(f as i64)
+    } else {
+        None
+    }
+}
+
+fn read_int(val: &Value, fallback: usize, min: usize, max: usize) -> usize {
+    match json_as_exact_i64(val) {
+        Some(n) => n.clamp(min as i64, max as i64) as usize,
+        None => fallback,
+    }
+}
+
+fn read_lrclib_search(val: &Value) -> AppResult<LrclibSearch> {
+    let read_field = |key: &str| -> &str {
+        val.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+    };
+    let q = read_field("q");
+    let track = read_field("track");
+    let artist = read_field("artist");
+    if q.is_empty() && track.is_empty() {
+        return Err(AppError::user("검색어를 입력해 주세요."));
+    }
+    if q.chars().count() > MAX_LRCLIB_QUERY_LENGTH
+        || track.chars().count() > MAX_LRCLIB_QUERY_LENGTH
+        || artist.chars().count() > MAX_LRCLIB_QUERY_LENGTH
+    {
+        return Err(AppError::user(format!(
+            "검색어는 {MAX_LRCLIB_QUERY_LENGTH}자까지 입력할 수 있습니다."
+        )));
+    }
+    if !q.is_empty() {
+        Ok(LrclibSearch::Query(q.to_string()))
+    } else {
+        Ok(LrclibSearch::TrackArtist {
+            track: track.to_string(),
+            artist: artist.to_string(),
+        })
+    }
+}
+
+fn read_lyrics_search(val: &Value) -> AppResult<LyricsSearchRequest> {
+    let query = read_lrclib_search(val)?;
+    let provider = match val.get("provider").and_then(Value::as_str) {
+        None | Some("") | Some("all") => LyricsProviderFilter::All,
+        Some("lrclib") => LyricsProviderFilter::Lrclib,
+        Some("netease") => LyricsProviderFilter::Netease,
+        Some("qqmusic") => LyricsProviderFilter::Qqmusic,
+        Some(_) => return Err(AppError::user(BAD_REQUEST)),
+    };
+    let video_id = match val.get("videoId") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v.as_str().unwrap_or("");
+            if s.is_empty() {
+                None
+            } else if is_video_id(s) {
+                Some(s.to_string())
+            } else {
+                return Err(AppError::user(BAD_REQUEST));
+            }
+        }
+    };
+    Ok(LyricsSearchRequest {
+        query,
+        provider,
+        video_id,
+    })
+}
+
+fn read_move_target(val: &Value) -> AppResult<MoveTarget> {
+    if let Some(after) = val.get("after") {
+        return Ok(MoveTarget::After {
+            after: read_video_id(after)?,
+        });
+    }
+    if let Some(before) = val.get("before") {
+        return Ok(MoveTarget::Before {
+            before: read_video_id(before)?,
+        });
+    }
+    Err(AppError::user(BAD_REQUEST))
+}
+
+fn read_audio_quality(val: &Value) -> AppResult<AudioQuality> {
+    match val.as_str() {
+        Some("high") => Ok(AudioQuality::High),
+        Some("normal") => Ok(AudioQuality::Normal),
+        Some("low") => Ok(AudioQuality::Low),
+        _ => Err(AppError::user(BAD_REQUEST)),
+    }
+}
+
+fn read_crossfade_seconds(val: &Value) -> AppResult<u8> {
+    let seconds = json_as_exact_i64(val).ok_or_else(|| AppError::user(BAD_REQUEST))?;
+    if !(0..=12).contains(&seconds) {
+        return Err(AppError::user(BAD_REQUEST));
+    }
+    Ok(seconds as u8)
+}
+
+fn read_optional_video_id(val: &Value) -> AppResult<Option<String>> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    read_video_id(val).map(Some)
+}
+
+fn read_optional_browse_params_str(val: &Value) -> AppResult<&str> {
+    if val.is_null() {
+        return Ok("");
+    }
+    read_browse_params_str(val)
+}
+
+fn read_playlist_privacy(val: &Value) -> AppResult<PlaylistPrivacy> {
+    match val.as_str().and_then(PlaylistPrivacy::parse_str) {
+        Some(p) => Ok(p),
+        None => Err(AppError::user(BAD_REQUEST)),
+    }
+}
+
+fn read_playlist_description_str(val: &Value) -> AppResult<&str> {
+    let Some(s) = val.as_str() else {
+        return Err(AppError::user(BAD_REQUEST));
+    };
+    if s.chars().count() > MAX_PLAYLIST_DESCRIPTION_LENGTH {
+        return Err(AppError::user(format!(
+            "설명은 {MAX_PLAYLIST_DESCRIPTION_LENGTH}자까지 입력할 수 있습니다."
+        )));
+    }
+    Ok(s)
+}
+
+fn read_eq_bands(val: &Value) -> AppResult<[f32; EQ_BAND_COUNT]> {
+    let Some(arr) = val.as_array() else {
+        return Err(AppError::user(BAD_REQUEST));
+    };
+    if arr.len() != EQ_BAND_COUNT {
+        return Err(AppError::user(BAD_REQUEST));
+    }
+    let mut bands = [0.0_f32; EQ_BAND_COUNT];
+    for (dst, item) in bands.iter_mut().zip(arr.iter()) {
+        let Some(v) = item.as_f64().filter(|x| x.is_finite()) else {
+            return Err(AppError::user(BAD_REQUEST));
+        };
+        *dst = clamp_eq_band_db(v as f32);
+    }
+    Ok(bands)
+}
+
+fn is_valid_lrclib_id(id: i64) -> bool {
+    id > 0
+}
+
+fn is_valid_shift_delta(delta: i64) -> bool {
+    delta != 0 && delta.unsigned_abs() <= MAX_SHIFT_MS as u64
+}
+
+fn is_mini_ready_label(label: &str) -> bool {
+    label == MINI_WINDOW_LABEL
+}
+
+fn is_mini_queue_ready_label(label: &str) -> bool {
+    label == MINI_QUEUE_WINDOW_LABEL
+}
+
+fn is_mini_allowed_channel(channel: &str) -> bool {
+    matches!(
+        channel,
+        "songs:get"
+            | "player:state"
+            | "player:play"
+            | "player:pause"
+            | "player:seek"
+            | "player:setVolume"
+            | "player:setMuted"
+            | "player:triggerKey"
+            | "player:jumpTo"
+            | "airplay:state"
+            | "window:setMiniMode"
+            | "window:isMiniMode"
+    )
+}
+
+/// Direct typed IPC payload serialized once by Tauri without building intermediate `serde_json::Value` trees.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum IpcData {
+    Null,
+    Bool(bool),
+    SongSearchPage(SongSearchPage),
+    Song(Option<Box<Song>>),
+    SongPreview(Option<SongPreview>),
+    Tracks(Vec<Track>),
+    LrclibCandidates(Vec<LrclibCandidate>),
+    LyricsCandidates(Vec<LyricsCandidate>),
+    MusicLyrics(Option<MusicLyrics>),
+    SaveLyricsResult(SaveLyricsResult),
+    TranslatedCount {
+        #[serde(rename = "translatedCount")]
+        translated_count: usize,
+    },
+    LyricsHistory(Vec<LyricsHistoryEntry>),
+    Home(Arc<MusicHome>),
+    Suggestions(SearchSuggestions),
+    History(Vec<HistorySection>),
+    TrackMenu(Box<TrackMenuInfo>),
+    MusicSearch(Arc<MusicSearch>),
+    Collection(Arc<MusicCollection>),
+    Artist(Arc<MusicArtist>),
+    Browse(Arc<MusicBrowse>),
+    Shelves(Arc<Vec<MusicShelf>>),
+    Library(Arc<MusicLibrary>),
+    LikedIds(Vec<String>),
+    EditablePlaylists(Vec<EditablePlaylist>),
+    EditablePlaylist(EditablePlaylist),
+    PlayerState(Box<PlayerState>),
+    AirPlayState(Box<AirPlayState>),
+    AccountStatus(AccountStatus),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum IpcResponse {
+    Ok { ok: bool, value: IpcData },
+    Err { ok: bool, error: String },
+}
+
+impl IpcResponse {
+    fn ok(value: IpcData) -> Self {
+        Self::Ok { ok: true, value }
+    }
+
+    fn err(error: impl Into<String>) -> Self {
+        Self::Err {
+            ok: false,
+            error: error.into(),
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn ipc_call(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    channel: String,
+    args: Vec<Value>,
+) -> Result<IpcResponse, String> {
+    let label = window.label();
+    let allowed = label == "main" || (is_mini_window_label(label) && is_mini_allowed_channel(&channel));
+    if !allowed {
+        return Ok(IpcResponse::err("허용되지 않은 요청입니다."));
+    }
+
+    match dispatch(&app, &state, &channel, &args).await {
+        Ok(val) => Ok(IpcResponse::ok(val)),
+        Err(err) => {
+            if matches!(err, AppError::Internal(_)) {
+                log::error!("{channel} 요청 처리 오류: {err}");
+            }
+            Ok(IpcResponse::err(err.user_message()))
+        }
+    }
+}
+
+async fn dispatch(
+    app: &AppHandle,
+    state: &AppState,
+    channel: &str,
+    args: &[Value],
+) -> AppResult<IpcData> {
+    match channel {
+        "songs:search" => {
+            let query = read_query_str(arg(args, 0))?;
+            let offset = read_int(arg(args, 1), 0, 0, MAX_RESULTS);
+            let limit = read_int(arg(args, 2), 8, 1, MAX_SEARCH_LIMIT);
+            let page = find_songs(&state.db, &state.search, query, offset, limit).await?;
+            Ok(IpcData::SongSearchPage(page))
+        }
+        "songs:get" => {
+            let song = match arg(args, 0).as_str() {
+                Some(vid) => find_song(&state.db, &state.cache, &state.yt, vid, true).await?,
+                None => None,
+            };
+            Ok(IpcData::Song(song.map(Box::new)))
+        }
+        "songs:preview" => {
+            let song = match arg(args, 0).as_str() {
+                Some(vid) => find_song(&state.db, &state.cache, &state.yt, vid, false).await?,
+                None => None,
+            };
+            let preview = song.map(|s| SongPreview {
+                video_id: s.video_id,
+                title: s.title,
+                artist: s.artist,
+                art_track: s.art_track,
+                has_lyrics: !s.lines.is_empty(),
+            });
+            Ok(IpcData::SongPreview(preview))
+        }
+        "songs:withLyrics" => {
+            let limit = read_int(arg(args, 0), MAX_LYRIC_SONGS, 1, MAX_LYRIC_SONGS);
+            let tracks =
+                find_songs_with_lyrics(&state.db, &state.cache, &state.yt, limit).await?;
+            Ok(IpcData::Tracks(tracks))
+        }
+        "lrclib:search" => {
+            let input = read_lrclib_search(arg(args, 0))?;
+            let found = search_lrclib(state.yt.http(), &input)
+                .await
+                .map_err(|_| AppError::user(LRCLIB_DOWN))?;
+            Ok(IpcData::LrclibCandidates(found))
+        }
+        "lyrics:search" => {
+            let input = read_lyrics_search(arg(args, 0))?;
+            let found = search_lyrics_all(&state.yt, &state.cache, &input)
+                .await
+                .map_err(|_| AppError::user(LYRICS_SEARCH_DOWN))?;
+            Ok(IpcData::LyricsCandidates(found))
+        }
+        "lyrics:music" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            let lyrics = fetch_music_lyrics(&state.yt, &state.cache, vid)
+                .await
+                .map_err(|_| AppError::user(MUSIC_LYRICS_DOWN))?;
+            Ok(IpcData::MusicLyrics(lyrics))
+        }
+        "lyrics:save" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            let req = SaveLyricsRequest::deserialize(arg(args, 1))
+                .map_err(|_| AppError::user(BAD_REQUEST))?;
+            let (source, lrclib_id, lyrics): (LyricsSource, Option<i64>, Lyrics) = match req {
+                SaveLyricsRequest::Lrclib { lrclib_id } => {
+                    if !is_valid_lrclib_id(lrclib_id) {
+                        return Err(AppError::user(BAD_REQUEST));
+                    }
+                    let found = fetch_lrclib_lyrics(state.yt.http(), lrclib_id)
+                        .await
+                        .map_err(|_| AppError::user(LRCLIB_DOWN))?;
+                    let Some(l) = found else {
+                        return Err(AppError::user("LRCLIB에서 가사를 찾을 수 없습니다."));
+                    };
+                    (LyricsSource::Lrclib, Some(lrclib_id), l)
+                }
+                SaveLyricsRequest::Netease { song_id } => {
+                    if song_id <= 0 {
+                        return Err(AppError::user(BAD_REQUEST));
+                    }
+                    let found = fetch_netease_lyrics(state.yt.http(), &state.cache, song_id, "")
+                        .await
+                        .map_err(|_| AppError::user(LYRICS_SEARCH_DOWN))?;
+                    let Some(l) = found else {
+                        return Err(AppError::user("NetEase에서 가사를 찾을 수 없습니다."));
+                    };
+                    (LyricsSource::Netease, None, l)
+                }
+                SaveLyricsRequest::Qqmusic { song_mid } => {
+                    if !is_valid_qq_song_mid(&song_mid) {
+                        return Err(AppError::user(BAD_REQUEST));
+                    }
+                    let found = fetch_qqmusic_lyrics(state.yt.http(), &state.cache, &song_mid)
+                        .await
+                        .map_err(|_| AppError::user(LYRICS_SEARCH_DOWN))?;
+                    let Some(l) = found else {
+                        return Err(AppError::user("QQ Music에서 가사를 찾을 수 없습니다."));
+                    };
+                    (LyricsSource::Qqmusic, None, l)
+                }
+                SaveLyricsRequest::Ytmusic => {
+                    let found = fetch_music_lyrics(&state.yt, &state.cache, vid)
+                        .await
+                        .map_err(|_| AppError::user(MUSIC_LYRICS_DOWN))?;
+                    let Some(l) = found else {
+                        return Err(AppError::user("YouTube Music에 이 곡의 가사가 없습니다."));
+                    };
+                    (
+                        LyricsSource::Ytmusic,
+                        None,
+                        Lyrics {
+                            synced: l.synced,
+                            lines: l.lines,
+                        },
+                    )
+                }
+                SaveLyricsRequest::Manual { text } => {
+                    if text.chars().count() > MAX_LRC_LENGTH {
+                        return Err(AppError::user("가사가 너무 깁니다."));
+                    }
+                    let l = read_lyrics_text(&text, &text);
+                    if l.lines.is_empty() {
+                        return Err(AppError::user("가사를 찾을 수 없습니다."));
+                    }
+                    (LyricsSource::Manual, None, l)
+                }
+            };
+            let line_count = lyrics.lines.len();
+            let carried = save_lyrics(
+                &state.db,
+                vid,
+                source,
+                lrclib_id,
+                lyrics.synced,
+                lyrics.lines,
+            )?;
+            Ok(IpcData::SaveLyricsResult(SaveLyricsResult {
+                line_count,
+                carried,
+            }))
+        }
+        "lyrics:delete" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            if !delete_lyrics(&state.db, vid)? {
+                return Err(AppError::user("등록된 가사가 없는 곡입니다."));
+            }
+            Ok(IpcData::Null)
+        }
+        "lyrics:shift" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            let delta = arg(args, 1)
+                .as_i64()
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            if !is_valid_shift_delta(delta) {
+                return Err(AppError::user(BAD_REQUEST));
+            }
+            match shift_saved_lyrics(&state.db, vid, delta)? {
+                ShiftLyricsResult::Shifted => Ok(IpcData::Null),
+                ShiftLyricsResult::Missing => Err(AppError::user("등록된 가사가 없는 곡입니다.")),
+                ShiftLyricsResult::Unsynced => Err(AppError::user(
+                    "싱크가 없는 가사입니다. 먼저 싱크를 맞춰 주세요.",
+                )),
+                ShiftLyricsResult::Early => Err(AppError::user(
+                    "첫 줄이 곡의 시작보다 앞서게 됩니다. 덜 당겨 주세요.",
+                )),
+            }
+        }
+        "lyrics:translate" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            let Some(arr) = arg(args, 1).as_array() else {
+                return Err(AppError::user(BAD_REQUEST));
+            };
+            let mut translations = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(AppError::user(BAD_REQUEST));
+                };
+                if s.chars().count() > MAX_TRANSLATION_LENGTH {
+                    return Err(AppError::user(format!(
+                        "번역은 한 줄에 {MAX_TRANSLATION_LENGTH}자까지 입력할 수 있습니다."
+                    )));
+                }
+                translations.push(s);
+            }
+            match save_translations(&state.db, vid, &translations)? {
+                SaveTranslationsResult::Saved => {
+                    let count = translations.iter().filter(|t| !t.trim().is_empty()).count();
+                    Ok(IpcData::TranslatedCount {
+                        translated_count: count,
+                    })
+                }
+                SaveTranslationsResult::Missing => {
+                    Err(AppError::user("등록된 가사가 없는 곡입니다."))
+                }
+                SaveTranslationsResult::Mismatch => Err(AppError::user(
+                    "가사가 변경되었습니다. 창을 닫고 다시 시도해 주세요.",
+                )),
+            }
+        }
+        "lyrics:history" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            let history = read_lyrics_history(&state.db, vid)?;
+            Ok(IpcData::LyricsHistory(history))
+        }
+        "lyrics:restore" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            let history_id = arg(args, 1)
+                .as_i64()
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            if history_id < 1 {
+                return Err(AppError::user(BAD_REQUEST));
+            }
+            match restore_lyrics(&state.db, vid, history_id)? {
+                RestoreLyricsResult::Restored => Ok(IpcData::Null),
+                RestoreLyricsResult::Missing => Err(AppError::user(
+                    "해당 버전을 찾을 수 없습니다. 이미 복원된 버전일 수 있습니다.",
+                )),
+            }
+        }
+        "music:home" => {
+            let params = read_optional_browse_params_str(arg(args, 0))?;
+            Ok(IpcData::Home(state.music.fetch_home(params).await?))
+        }
+        "music:refresh" => {
+            state.music.clear_cache();
+            Ok(IpcData::Null)
+        }
+        "music:suggestions" => {
+            let q = read_query_str(arg(args, 0))?;
+            Ok(IpcData::Suggestions(
+                state.music.fetch_search_suggestions(q).await?,
+            ))
+        }
+        "music:history" => Ok(IpcData::History(state.music.fetch_history().await?)),
+        "music:trackMenu" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            Ok(IpcData::TrackMenu(Box::new(
+                state.music.fetch_track_menu(vid).await?,
+            )))
+        }
+        "music:search" => {
+            let q = read_query_str(arg(args, 0))?;
+            Ok(IpcData::MusicSearch(state.music.search_music(q).await?))
+        }
+        "music:album" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            Ok(IpcData::Collection(state.music.fetch_album(id).await?))
+        }
+        "music:playlist" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            Ok(IpcData::Collection(state.music.fetch_playlist(id).await?))
+        }
+        "music:artist" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            Ok(IpcData::Artist(state.music.fetch_artist(id).await?))
+        }
+        "music:browse" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            let params = read_browse_params_str(arg(args, 1))?;
+            Ok(IpcData::Browse(state.music.fetch_browse(id, params).await?))
+        }
+        "music:upNext" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            Ok(IpcData::Tracks(state.music.fetch_up_next(vid).await?))
+        }
+        "music:related" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            Ok(IpcData::Shelves(state.music.fetch_related(vid).await?))
+        }
+        "music:radio" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            let params = read_optional_browse_params_str(arg(args, 1))?;
+            Ok(IpcData::Tracks(state.music.fetch_radio(id, params).await?))
+        }
+        "library:get" => Ok(IpcData::Library(state.music.fetch_library().await?)),
+        "library:likedIds" => Ok(IpcData::LikedIds(
+            library::fetch_liked_ids(&state.music).await?,
+        )),
+        "library:setLiked" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            let liked = arg(args, 1)
+                .as_bool()
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            library::set_liked(&state.music, vid, liked).await?;
+            Ok(IpcData::Null)
+        }
+        "library:setDisliked" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            let disliked = arg(args, 1)
+                .as_bool()
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            library::set_disliked(&state.music, vid, disliked).await?;
+            Ok(IpcData::Null)
+        }
+        "library:setSaved" => {
+            let kind = match arg(args, 0).as_str() {
+                Some("album") => CollectionKind::Album,
+                Some("playlist") => CollectionKind::Playlist,
+                _ => return Err(AppError::user(BAD_REQUEST)),
+            };
+            let id = read_music_id_str(arg(args, 1))?;
+            let saved = arg(args, 2)
+                .as_bool()
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            library::set_saved(&state.music, kind, id, saved).await?;
+            Ok(IpcData::Null)
+        }
+        "library:setSubscribed" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            let subscribed = arg(args, 1)
+                .as_bool()
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            library::set_subscribed(&state.music, id, subscribed).await?;
+            Ok(IpcData::Null)
+        }
+        "library:sendFeedback" => {
+            let token = arg(args, 0)
+                .as_str()
+                .filter(|s| is_feedback_token(s))
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            library::send_feedback(&state.music, token).await?;
+            Ok(IpcData::Null)
+        }
+        "library:editablePlaylists" => {
+            let vid = read_video_id_str(arg(args, 0))?;
+            Ok(IpcData::EditablePlaylists(
+                library::fetch_editable_playlists(&state.music, vid).await?,
+            ))
+        }
+        "library:createPlaylist" => {
+            let name = read_playlist_name_str(arg(args, 0))?;
+            let Some(arr) = arg(args, 1).as_array() else {
+                return Err(AppError::user(BAD_REQUEST));
+            };
+            if arr.len() > MAX_NEW_PLAYLIST_TRACKS {
+                return Err(AppError::user(format!(
+                    "새 플레이리스트에는 한 번에 {MAX_NEW_PLAYLIST_TRACKS}곡까지 담을 수 있습니다."
+                )));
+            }
+            let mut vids = Vec::with_capacity(arr.len());
+            for v in arr {
+                vids.push(read_video_id_str(v)?);
+            }
+            let privacy = if arg(args, 2).is_null() {
+                PlaylistPrivacy::Private
+            } else {
+                read_playlist_privacy(arg(args, 2))?
+            };
+            let description = if arg(args, 3).is_null() {
+                ""
+            } else {
+                read_playlist_description_str(arg(args, 3))?
+            };
+            Ok(IpcData::EditablePlaylist(
+                library::create_playlist(&state.music, name, &vids, privacy, description).await?,
+            ))
+        }
+        "library:renamePlaylist" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            let name = read_playlist_name_str(arg(args, 1))?;
+            library::rename_playlist(&state.music, id, name).await?;
+            Ok(IpcData::Null)
+        }
+        "library:updatePlaylist" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            let patch = arg(args, 1);
+            let name = match patch.get("name") {
+                Some(v) if !v.is_null() => Some(read_playlist_name_str(v)?),
+                _ => None,
+            };
+            let description = match patch.get("description") {
+                Some(v) if !v.is_null() => Some(read_playlist_description_str(v)?),
+                _ => None,
+            };
+            let privacy = match patch.get("privacy") {
+                Some(v) if !v.is_null() => Some(read_playlist_privacy(v)?),
+                _ => None,
+            };
+            library::update_playlist(&state.music, id, name, description, privacy).await?;
+            Ok(IpcData::Null)
+        }
+        "library:deletePlaylist" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            library::delete_playlist(&state.music, id).await?;
+            Ok(IpcData::Null)
+        }
+        "library:addToPlaylist" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            let vid = read_video_id_str(arg(args, 1))?;
+            let allow_duplicate = arg(args, 2).as_bool() == Some(true);
+            library::add_to_playlist(&state.music, id, vid, allow_duplicate).await?;
+            Ok(IpcData::Null)
+        }
+        "library:removeFromPlaylist" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            let vid = read_video_id_str(arg(args, 1))?;
+            library::remove_from_playlist(&state.music, id, vid).await?;
+            Ok(IpcData::Null)
+        }
+        "library:movePlaylistTrack" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            let moved = read_video_id_str(arg(args, 1))?;
+            let target = read_move_target(arg(args, 2))?;
+            let neighbor = match &target {
+                MoveTarget::After { after } => after.as_str(),
+                MoveTarget::Before { before } => before.as_str(),
+            };
+            if neighbor == moved {
+                return Err(AppError::user(BAD_REQUEST));
+            }
+            library::move_playlist_track(&state.music, id, moved, &target).await?;
+            Ok(IpcData::Null)
+        }
+        "player:state" => Ok(IpcData::PlayerState(Box::new(state.player.state()))),
+        "player:load" => {
+            let vid = read_video_id(arg(args, 0))?;
+            let autoplay = arg(args, 1).as_bool() == Some(true);
+            let start_ms = arg(args, 2)
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.round() as u64)
+                .unwrap_or(0);
+            state.player.load_at(vid, autoplay, start_ms);
+            Ok(IpcData::Null)
+        }
+        "player:play" => {
+            state.player.play();
+            Ok(IpcData::Null)
+        }
+        "player:pause" => {
+            state.player.pause();
+            Ok(IpcData::Null)
+        }
+        "player:seek" => {
+            let ms = arg(args, 0)
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            state.player.seek(ms.max(0.0).round() as u64);
+            Ok(IpcData::Null)
+        }
+        "player:setVolume" => {
+            let v = arg(args, 0)
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            let vol = if v.fract() == 0.0 {
+                v.clamp(0.0, 100.0) as u8
+            } else {
+                100
+            };
+            state.player.set_volume(vol);
+            Ok(IpcData::Null)
+        }
+        "player:setMuted" => {
+            let muted = arg(args, 0).as_bool() == Some(true);
+            state.player.set_muted(muted);
+            Ok(IpcData::Null)
+        }
+        "player:setQuality" => {
+            let quality = read_audio_quality(arg(args, 0))?;
+            state.player.set_quality(quality);
+            Ok(IpcData::Null)
+        }
+        "player:setCrossfade" => {
+            let seconds = read_crossfade_seconds(arg(args, 0))?;
+            state.player.set_crossfade(seconds);
+            Ok(IpcData::Null)
+        }
+        "player:setNext" => {
+            let vid = read_optional_video_id(arg(args, 0))?;
+            state.player.set_next(vid);
+            Ok(IpcData::Null)
+        }
+        "player:setNormalize" => {
+            let enabled = arg(args, 0).as_bool() == Some(true);
+            state.player.set_normalize(enabled);
+            Ok(IpcData::Null)
+        }
+        "player:setEq" => {
+            let bands = read_eq_bands(arg(args, 0))?;
+            state.player.set_eq(bands);
+            Ok(IpcData::Null)
+        }
+        "player:triggerKey" => {
+            let key = match arg(args, 0).as_str() {
+                Some("next") => PlayerKey::Next,
+                Some("previous") => PlayerKey::Previous,
+                _ => return Err(AppError::user(BAD_REQUEST)),
+            };
+            state.suspend.deliver_to_main(app, move |h| {
+                let _ = h.emit_to("main", "player:key", key);
+            });
+            Ok(IpcData::Null)
+        }
+        "player:jumpTo" => {
+            let vid = read_video_id(arg(args, 0))?;
+            state.suspend.deliver_to_main(app, move |h| {
+                let _ = h.emit_to("main", "player:jumpTo", vid);
+            });
+            Ok(IpcData::Null)
+        }
+        "airplay:state" => Ok(IpcData::AirPlayState(Box::new(state.player.airplay_state()))),
+        "airplay:refresh" => Ok(IpcData::AirPlayState(Box::new(
+            state.player.airplay_refresh(),
+        ))),
+        "airplay:connect" => {
+            let id = arg(args, 0)
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 255)
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            state.player.airplay_connect(id).map_err(AppError::user)?;
+            Ok(IpcData::Null)
+        }
+        "airplay:disconnect" => {
+            state.player.airplay_disconnect();
+            Ok(IpcData::Null)
+        }
+        "airplay:setLatency" => {
+            let ms = json_as_exact_i64(arg(args, 0)).ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            if ms < MIN_AIRPLAY_LATENCY_MS as i64 || ms > MAX_AIRPLAY_LATENCY_MS as i64 {
+                return Err(AppError::user(BAD_REQUEST));
+            }
+            state.player.airplay_set_latency(ms as u32);
+            Ok(IpcData::Null)
+        }
+        "account:status" => Ok(IpcData::AccountStatus(state.account.status())),
+        "account:login" => {
+            state.account.open_login(app)?;
+            Ok(IpcData::Null)
+        }
+        "account:disconnect" => {
+            state.player.dispose();
+            state.account.disconnect(app).await?;
+            crate::invalidate_session_caches(&state.yt, &state.music).await;
+            Ok(IpcData::Null)
+        }
+        "window:minimize" => {
+            if let Some(win) = app.get_webview_window("main") {
+                state.suspend.on_minimized(app);
+                let _ = win.minimize();
+            }
+            Ok(IpcData::Null)
+        }
+        "window:toggleMaximize" => {
+            if !state.window_mode.is_mini() {
+                if let Some(win) = app.get_webview_window("main") {
+                    if win.is_maximized().unwrap_or(false) {
+                        let _ = win.unmaximize();
+                    } else {
+                        let _ = win.maximize();
+                    }
+                }
+            }
+            Ok(IpcData::Null)
+        }
+        "window:setMiniMode" => {
+            let Some(enabled) = arg(args, 0).as_bool() else {
+                return Err(AppError::user(BAD_REQUEST));
+            };
+            let next = state
+                .window_mode
+                .set_mini_mode(app, enabled, &state.suspend, &state.player)
+                .await;
+            Ok(IpcData::Bool(next))
+        }
+        "window:isMiniMode" => Ok(IpcData::Bool(state.window_mode.is_mini())),
+        "window:close" => {
+            if let Some(win) = app.get_webview_window("main") {
+                if state.player.state().status.is_playing() && !state.suspend.is_quitting() {
+                    state.suspend.hide_and_schedule_suspend(app);
+                } else {
+                    let _ = win.close();
+                }
+            }
+            Ok(IpcData::Null)
+        }
+        "window:isMaximized" => {
+            let maximized = app
+                .get_webview_window("main")
+                .and_then(|w| w.is_maximized().ok())
+                .unwrap_or(false);
+            Ok(IpcData::Bool(maximized))
+        }
+        _ => Err(AppError::user("허용되지 않은 요청입니다.")),
+    }
+}
+
+#[tauri::command]
+pub fn tray_playing(window: WebviewWindow, state: State<'_, AppState>) -> bool {
+    if !is_tray_window_label(window.label()) {
+        return false;
+    }
+    state.player.state().status.is_playing()
+}
+
+#[tauri::command]
+pub fn tray_show(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    width: f64,
+    height: f64,
+    seq: Option<u64>,
+) {
+    if !is_tray_window_label(window.label()) {
+        return;
+    }
+    state
+        .tray
+        .show_sized(&app, window.label(), width, height, seq);
+}
+
+#[tauri::command]
+pub fn tray_run(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+) {
+    if !is_tray_window_label(window.label()) {
+        return;
+    }
+    state
+        .tray
+        .run_action(&app, window.label(), &action, &state.player, &state.suspend);
+}
+
+#[tauri::command]
+pub fn tray_close(window: WebviewWindow, app: AppHandle, state: State<'_, AppState>) {
+    if !is_tray_window_label(window.label()) {
+        return;
+    }
+    state.tray.close_window(&app, window.label());
+}
+
+fn is_mini_window_label(label: &str) -> bool {
+    label == MINI_WINDOW_LABEL || label == MINI_QUEUE_WINDOW_LABEL
+}
+
+#[tauri::command]
+pub fn mini_ready(window: WebviewWindow, app: AppHandle, state: State<'_, AppState>) {
+    if !is_mini_ready_label(window.label()) {
+        return;
+    }
+    state.window_mode.notify_mini_ready(&app);
+}
+
+#[tauri::command]
+pub fn mini_queue_ready(window: WebviewWindow, app: AppHandle, state: State<'_, AppState>) {
+    if !is_mini_queue_ready_label(window.label()) {
+        return;
+    }
+    state.window_mode.notify_queue_ready(&app);
+}
+
+#[tauri::command]
+pub fn mini_start_resize(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    left_edge: bool,
+) {
+    if !is_mini_window_label(window.label()) {
+        return;
+    }
+    state.window_mode.start_mini_resize(&app, left_edge);
+}
+
+#[tauri::command]
+pub async fn mini_set_queue_open(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    open: bool,
+    animate_only: Option<bool>,
+    reduced_motion: Option<bool>,
+) -> Result<MiniQueueState, String> {
+    if !is_mini_window_label(window.label()) {
+        return Ok(MiniQueueState {
+            open: false,
+            side: QueueSide::Down,
+        });
+    }
+    Ok(state
+        .window_mode
+        .set_queue_open(
+            &app,
+            open,
+            animate_only == Some(true),
+            reduced_motion == Some(true),
+        )
+        .await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn read_move_target_parses_after_before_and_rejects_invalid() {
+        assert!(matches!(
+            read_move_target(&json!({ "after": "dQw4w9WgXcQ" })),
+            Ok(MoveTarget::After { after }) if after == "dQw4w9WgXcQ"
+        ));
+        assert!(matches!(
+            read_move_target(&json!({ "before": "hcb_QNndmsc" })),
+            Ok(MoveTarget::Before { before }) if before == "hcb_QNndmsc"
+        ));
+        assert!(read_move_target(&json!({ "after": "bad" })).is_err());
+        assert!(read_move_target(&json!({})).is_err());
+        assert!(read_move_target(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn read_audio_quality_parses_valid_tiers_and_rejects_invalid() {
+        assert_eq!(read_audio_quality(&json!("high")).ok(), Some(AudioQuality::High));
+        assert_eq!(read_audio_quality(&json!("normal")).ok(), Some(AudioQuality::Normal));
+        assert_eq!(read_audio_quality(&json!("low")).ok(), Some(AudioQuality::Low));
+        assert!(read_audio_quality(&json!("HIGH")).is_err());
+        assert!(read_audio_quality(&json!("ultra")).is_err());
+        assert!(read_audio_quality(&json!("")).is_err());
+        assert!(read_audio_quality(&json!(3)).is_err());
+        assert!(read_audio_quality(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn read_crossfade_seconds_validates_zero_to_twelve_integers() {
+        for s in 0..=12u8 {
+            assert_eq!(read_crossfade_seconds(&json!(s)).ok(), Some(s));
+        }
+        assert_eq!(read_crossfade_seconds(&json!(4.0)).ok(), Some(4));
+        assert!(read_crossfade_seconds(&json!(-1)).is_err());
+        assert!(read_crossfade_seconds(&json!(13)).is_err());
+        assert!(read_crossfade_seconds(&json!(4.5)).is_err());
+        assert!(read_crossfade_seconds(&json!("4")).is_err());
+        assert!(read_crossfade_seconds(&json!(true)).is_err());
+        assert!(read_crossfade_seconds(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn read_optional_video_id_accepts_null_or_valid_id_and_rejects_invalid() {
+        assert_eq!(read_optional_video_id(&Value::Null).ok(), Some(None));
+        assert_eq!(
+            read_optional_video_id(&json!("dQw4w9WgXcQ")).ok(),
+            Some(Some("dQw4w9WgXcQ".to_string()))
+        );
+        assert_eq!(
+            read_optional_video_id(&json!("-tQAPqRoGLc")).ok(),
+            Some(Some("-tQAPqRoGLc".to_string()))
+        );
+        assert!(read_optional_video_id(&json!("")).is_err());
+        assert!(read_optional_video_id(&json!("short")).is_err());
+        assert!(read_optional_video_id(&json!("waytoolongvideoid")).is_err());
+        assert!(read_optional_video_id(&json!("bad!id12345")).is_err());
+        assert!(read_optional_video_id(&json!(12345)).is_err());
+    }
+
+    #[test]
+    fn read_eq_bands_clamps_and_validates_five_finite_bands() {
+        assert_eq!(
+            read_eq_bands(&json!([0, 3.5, -2.5, 18.0, -20.0])).ok(),
+            Some([0.0, 3.5, -2.5, 12.0, -12.0])
+        );
+        assert!(read_eq_bands(&json!([0, 0, 0])).is_err());
+        assert!(read_eq_bands(&json!("flat")).is_err());
+        assert!(read_eq_bands(&json!([0, 0, "bad", 0, 0])).is_err());
+    }
+
+    #[test]
+    fn read_playlist_privacy_parses_values() {
+        assert_eq!(read_playlist_privacy(&json!("public")).ok(), Some(PlaylistPrivacy::Public));
+        assert_eq!(read_playlist_privacy(&json!("UNLISTED")).ok(), Some(PlaylistPrivacy::Unlisted));
+        assert_eq!(read_playlist_privacy(&json!("private")).ok(), Some(PlaylistPrivacy::Private));
+        assert!(read_playlist_privacy(&json!("secret")).is_err());
+    }
+
+    #[test]
+    fn mini_window_ipc_allowlist_restricts_privileged_channels() {
+        assert!(is_mini_allowed_channel("player:play"));
+        assert!(is_mini_allowed_channel("player:seek"));
+        assert!(is_mini_allowed_channel("player:triggerKey"));
+        assert!(is_mini_allowed_channel("player:jumpTo"));
+        assert!(is_mini_allowed_channel("songs:get"));
+        assert!(is_mini_allowed_channel("window:setMiniMode"));
+        assert!(!is_mini_allowed_channel("account:disconnect"));
+        assert!(!is_mini_allowed_channel("library:deletePlaylist"));
+        assert!(!is_mini_allowed_channel("player:load"));
+        assert!(!is_mini_allowed_channel("window:close"));
+    }
+
+    #[test]
+    fn mini_window_command_guard_allows_mini_player_and_mini_queue_labels() {
+        assert!(is_mini_window_label(MINI_WINDOW_LABEL));
+        assert!(is_mini_window_label(MINI_QUEUE_WINDOW_LABEL));
+        assert!(!is_mini_window_label("main"));
+        assert!(!is_mini_window_label("tray-popup"));
+        assert!(!is_mini_window_label("tray-menu"));
+        assert!(!is_mini_window_label(""));
+    }
+
+    #[test]
+    fn mini_ready_and_queue_ready_enforce_exact_window_label_isolation() {
+        assert!(is_mini_ready_label(MINI_WINDOW_LABEL));
+        assert!(!is_mini_ready_label(MINI_QUEUE_WINDOW_LABEL));
+        assert!(!is_mini_ready_label("main"));
+        assert!(!is_mini_ready_label("tray-menu"));
+
+        assert!(is_mini_queue_ready_label(MINI_QUEUE_WINDOW_LABEL));
+        assert!(!is_mini_queue_ready_label(MINI_WINDOW_LABEL));
+        assert!(!is_mini_queue_ready_label("main"));
+        assert!(!is_mini_queue_ready_label("tray-menu"));
+    }
+
+    #[test]
+    fn shift_delta_and_lrclib_id_validation_handle_i64_min_and_non_positive_ids() {
+        assert!(is_valid_shift_delta(1));
+        assert!(is_valid_shift_delta(-1));
+        assert!(is_valid_shift_delta(MAX_SHIFT_MS));
+        assert!(is_valid_shift_delta(-MAX_SHIFT_MS));
+        assert!(!is_valid_shift_delta(0));
+        assert!(!is_valid_shift_delta(MAX_SHIFT_MS + 1));
+        assert!(!is_valid_shift_delta(-MAX_SHIFT_MS - 1));
+        assert!(!is_valid_shift_delta(i64::MIN));
+        assert!(!is_valid_shift_delta(i64::MAX));
+
+        assert!(is_valid_lrclib_id(1));
+        assert!(is_valid_lrclib_id(42_000));
+        assert!(!is_valid_lrclib_id(0));
+        assert!(!is_valid_lrclib_id(-1));
+        assert!(!is_valid_lrclib_id(i64::MIN));
+    }
+
+    #[test]
+    fn direct_ipc_response_preserves_exact_json_wire_format() {
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::ok(IpcData::Null)).unwrap(),
+            r#"{"ok":true,"value":null}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::ok(IpcData::Bool(true))).unwrap(),
+            r#"{"ok":true,"value":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::ok(IpcData::TranslatedCount {
+                translated_count: 12,
+            }))
+            .unwrap(),
+            r#"{"ok":true,"value":{"translatedCount":12}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::ok(IpcData::AccountStatus(AccountStatus {
+                connected: true,
+            })))
+            .unwrap(),
+            r#"{"ok":true,"value":{"connected":true}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::err("bad")).unwrap(),
+            r#"{"ok":false,"error":"bad"}"#
+        );
+    }
+}

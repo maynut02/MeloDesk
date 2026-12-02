@@ -1,0 +1,679 @@
+/*
+ * 미니 플레이어 알약. 바탕은 메뉴와 같은 짜임(--surface, --surface-filter)이고 색은 이 곡의 배경 색을 따른다.
+ * 바탕은 ::before에 칠한다. 알약 자체에 backdrop-filter를 걸면 그 위에 뜨는 음량 막대의 흐림이 뒤 페이지를 보지 못한다.
+ * 안쪽 여백(--pad)과 알약 반지름으로 썸네일을 같은 중심의 원으로 깎는다.
+ * 알약 전체가 펼치기 버튼(.expand)이고, 그 위의 글자·그림은 클릭을 통과시킨다. 조작 버튼(앨범아트 포함)만 따로 눌린다.
+ * 좌우로 끌면 손가락을 조금 따라 밀리고(--swipe, MiniPlayer가 준다), 놓으면 제자리로 튕겨 돌아온다.
+ *
+ * 재생 패널이 접힐 때 바탕은 접기 버튼 크기에서 알약으로 커지고, 다 커질 즈음 내용이 나타난다. 펼칠 때는 거꾸로 버튼 크기로 줄어든다.
+ * 그 모양(--grow, --target-height)과 투명도(--mini-backing, --mini-content)는 재생 패널(NowPlayingSheet.module.css)이 준다.
+ * 물려받지 않는 값이라 쓰는 요소가 저마다 받아 온다(바로 아래 규칙).
+ */
+.mini {
+  --pad: 0.5rem;
+  /* 알약 위에 뜨는 것(재생바, 음량 막대)과 알약 윗변 사이 */
+  --float-gap: 0.375rem;
+
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  height: 100%;
+  padding: var(--pad);
+  padding-right: calc(var(--pad) + 0.25rem);
+  border-radius: 999px;
+  container-type: inline-size;
+  translate: var(--swipe, 0px) 0;
+  transition: translate var(--dur-2xl) cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+
+.mini,
+.mini::before,
+.mini > * {
+  --grow: inherit;
+  --target-height: inherit;
+  --mini-backing: inherit;
+  --mini-content: inherit;
+}
+
+/* 끄는 동안은 손가락을 바로 따라간다. */
+.mini[data-swipe] {
+  transition: none;
+}
+
+/*
+ * 바탕: 아래 가운데 접기 버튼 자리에서 알약으로 커진다. 접기 버튼 위에 겹쳐 나타나므로 같은 바탕이다.
+ * 접기 버튼은 창 가운데에, 알약은 페이지 가운데에 있으므로(옆 패널이 고정되어 있으면 다르다. globals.css의 --page-shift)
+ * 커지는 동안(--grow) 그 차이만큼 옆으로 옮겨 온다. 폭은 이 칸의 실제 폭에서 셈해, 옆 패널이 들어오고 나가 칸이 좁아지고
+ * 넓어지는 동안에도 칸을 그대로 채운다.
+ */
+.mini::before {
+  content: "";
+  position: absolute;
+  inset: calc(100% - var(--target-height)) calc((1 - var(--grow)) * ((100% - var(--button-width)) / 2 + var(--page-shift))) 0
+    calc((1 - var(--grow)) * ((100% - var(--button-width)) / 2 - var(--page-shift)));
+  border-radius: inherit;
+  background-color: var(--surface);
+  -webkit-backdrop-filter: var(--surface-filter);
+  backdrop-filter: var(--surface-filter);
+  opacity: var(--mini-backing);
+}
+
+.mini > :not(.expand) {
+  position: relative;
+  pointer-events: none;
+  opacity: var(--mini-content);
+}
+
+.mini > .expand {
+  opacity: var(--mini-content);
+}
+
+/* 좌우 끌기(곡 넘기기)는 이 버튼이 받고, 위아래 터치 이동은 브라우저에 맡긴다. */
+.expand {
+  position: absolute;
+  inset: 0;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background-color: transparent;
+  cursor: pointer;
+  touch-action: pan-y;
+  transition: background-color var(--dur-sm) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .expand:hover {
+    background-color: rgb(255 255 255 / 0.04);
+  }
+}
+
+/* 알약 전체가 버튼이라 고리는 알약 안쪽으로 두른다. */
+.expand:focus-visible {
+  background-color: var(--glass);
+  outline-offset: -2px;
+}
+
+/*
+ * 앨범아트: 누르면 곡 정보 창이 열린다. 올리면(키보드 초점도) 어두워지며 정보 아이콘이 뜬다.
+ * .mini > :not(.expand)의 클릭 통과를 이기도록 같은 짜임으로 쓴다.
+ */
+.mini > .cover {
+  position: relative;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--fg);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: transform var(--dur-xs) var(--ease-out);
+}
+
+.cover:active {
+  transform: scale(0.965);
+}
+
+.thumb {
+  display: block;
+  width: calc(4rem - 2 * var(--pad));
+  height: calc(4rem - 2 * var(--pad));
+  border-radius: 50%;
+  object-fit: cover;
+  background-color: var(--glass);
+  outline: var(--photo-outline);
+  outline-offset: -1px;
+}
+
+.coverInfo {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background-color: var(--cover-scrim);
+  font-size: var(--icon-md);
+  opacity: 0;
+  transition: opacity var(--dur-sm) ease;
+}
+
+.cover:focus-visible > .coverInfo {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cover:hover > .coverInfo {
+    opacity: 1;
+  }
+}
+
+/* 제목 자리: 남은 폭을 채운다. 위 줄은 제목 또는 지금 가사, 아래 줄은 아티스트 또는 제목·아티스트. */
+.text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.primary,
+.secondary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.primary {
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+
+.secondary {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+}
+
+/* 가사 줄이 바뀌면 살짝 떠오르며 나타난다. */
+.lyric {
+  animation: lyric-in var(--dur-lg) ease both;
+}
+
+@keyframes lyric-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.3em);
+  }
+}
+
+/* 알약 안쪽 높이를 다 채운다. 음량 버튼의 호버 다리(.volumeWrap::before)가 알약 윗변까지 빈틈없이 이어진다. */
+.controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  align-self: stretch;
+  gap: 0.125rem;
+  margin-left: auto;
+}
+
+.controls > * {
+  pointer-events: auto;
+}
+
+/*
+ * 조작 버튼(Button.module.css의 .icon).
+ * 아이콘은 그림마다 틀을 채우는 정도가 달라 같은 크기로 두면 고르지 않다. 눈에 보이는 크기를 음량·이전·다음 곡에 맞춘다:
+ * 재생/일시정지만 크게, 틀을 꽉 채우는 반복과 현재 재생목록은 작게.
+ */
+.button[aria-disabled="true"] {
+  opacity: 0.3;
+}
+
+.play {
+  --button-size: 2.75rem;
+  --button-icon: 2rem;
+}
+
+/* 채운 아이콘이라 같은 크기의 선 아이콘보다 무겁다. 재생/일시정지에 딸린 것으로 보이게 조금 더 줄인다. */
+.previous,
+.next {
+  --button-icon: 1.3rem;
+}
+
+/*
+ * 창을 여는 버튼이라 음량 버튼처럼 재생 조작보다 한 단계 흐리게 둔다(.muted).
+ * 창 옆에 현재 재생목록을 펼쳐 둔 동안(켜진 토글)은 또렷해진다.
+ */
+.queue {
+  --button-icon: var(--icon-sm);
+}
+
+/*
+ * 반복: 재생 화면의 반복 버튼(Transport.module.css의 .toggle)처럼 꺼져 있으면 흐리고, 켜지면 바탕이 깔린다.
+ * 위아래로 긴 그림이라 다른 선 아이콘보다 더 줄여야 높이가 맞는다.
+ */
+.repeat {
+  --button-icon: 1.125rem;
+  opacity: 0.5;
+}
+
+.repeat[aria-pressed="true"] {
+  background-color: var(--glass-active);
+  opacity: 1;
+}
+
+/* 놓으면 곡이 넘어갈 만큼 쓸어 넘겼으면 그쪽 버튼을 밝혀 알린다. */
+.mini[data-swipe="next"] .next,
+.mini[data-swipe="previous"] .previous {
+  background-color: var(--glass-active);
+}
+
+/*
+ * 진행 표시와 모핑 재생바/볼륨바(Progress). 이 칸은 알약을 덮고, 그 안에 바탕의 채움(.fill)과 알약 위로 튀어나오는 막대(.seekTrack)가 있다.
+ * --lift(0 또는 1)는 막대가 올라와 있는지, --vol(0 또는 1)은 재생바가 볼륨 버튼 중심으로 줄어든 볼륨바 모양인지를 뜻한다.
+ * 막대는 알약에 마우스를 올렸을 때(올릴 수 있는 기기에서만), 키보드로 재생 위치·볼륨에 들어왔을 때, 막대를 끄는 동안 올라온다.
+ * 알약을 쓸어 넘기는 동안에는 내려간다.
+ *
+ * 움직임은 --mini-rise(상하 튀어오름)와 --mini-vol(재생바 ↔ 볼륨바 가로 수축) 두 등록 속성이 이끈다.
+ * 막대의 자리·길이·높이·윤곽 자르기(clip-path)가 이 값들로 계산되어, 어떤 상태에서 오가든 한 몸처럼 부드럽게 이어진다.
+ * .mini > :not(.expand)의 relative를 이기도록 같은 짜임으로 쓴다.
+ */
+@property --mini-rise {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@property --mini-vol {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+/*
+ * 다 올라온 막대의 굵기. 재생바와 볼륨바 모두 평소에는 같은 굵기(0.5rem)로 떠 있다가,
+ * 막대 자체를 가리키거나 끄는 동안·키보드 초점이 갔을 때만 똑같이 굵어져(0.75rem) 짚기 쉬워진다.
+ * 길이로 등록해 두어 굵기가 부드럽게 바뀐다.
+ */
+@property --mini-bar {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 8px;
+}
+
+.mini > .progress {
+  --lift: 0;
+  --vol: 0;
+  --mini-rise: var(--lift);
+  --mini-vol: var(--vol);
+  --mini-bar: 0.5rem;
+  --side: calc(var(--pill-height) / 2);
+
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  transition:
+    --mini-rise 240ms var(--ease-out),
+    --mini-vol 240ms var(--ease-out),
+    --mini-bar var(--dur-sm) var(--ease-out);
+}
+
+.mini > .progress[data-volume-mode] {
+  --vol: 1;
+}
+
+.mini > .progress:not([data-volume-mode]):is([data-scrubbing], :has(.seekInput:focus-visible)),
+.mini > .progress[data-volume-mode]:is([data-vol-scrubbing], :has(.volInput:focus-visible)) {
+  --mini-bar: 0.75rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mini > .progress:not([data-volume-mode]):has(.seek:hover),
+  .mini > .progress[data-volume-mode]:has(.volHit:hover) {
+    --mini-bar: 0.75rem;
+  }
+}
+
+@media (hover: hover) {
+  .mini:hover > .progress {
+    --lift: 1;
+  }
+}
+
+.mini > .progress:is(
+  [data-scrubbing],
+  [data-vol-scrubbing],
+  [data-volume-active],
+  :has(.seekInput:focus-visible, .volInput:focus-visible)
+) {
+  --lift: 1;
+}
+
+.mini[data-swipe] > .progress:not([data-scrubbing], [data-vol-scrubbing]) {
+  --lift: 0;
+}
+
+/*
+ * 바탕의 채움: 알약 바탕이 왼쪽부터 재생한 만큼 밝게 차오른다. 알약 모양 그대로 둥근 왼쪽 끝에서 시작하고 오른쪽은 곧게 자른다.
+ * 재생바가 올라오면 채움도 위로 밀려 올라가 알약 밖으로 빠지고(알약 모양으로 잘린다), 그 색이 재생바의 채움으로 이어진다.
+ * 올라가는 동안 양 끝을 재생바의 채움이 있는 자리로 옮겨(왼쪽은 --side만큼 안으로, 오른쪽은 재생바 길이에서의 그 비율 자리로)
+ * 알약에서 빠져나가는 채움과 재생바에 들어오는 채움의 끝이 어긋나지 않게 한다. 내려올 때 지나친 만큼 아래로 처지지는 않게 막는다(clamp).
+ */
+.fill {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  contain: strict;
+  isolation: isolate;
+}
+
+.fillTrack {
+  position: absolute;
+  inset: 0 calc(max(0, var(--mini-rise)) * var(--side));
+  transform: translate3d(0, calc(clamp(0, var(--mini-rise), 1) * -100%), 0);
+}
+
+.fillBar {
+  position: absolute;
+  inset: 0;
+  background-color: var(--glass);
+  transform-origin: left center;
+  transform: scaleX(0);
+}
+
+/*
+ * 재생바 / 모핑 볼륨바: 알약이 그대로 작아지며 위로 떨어져 나온 모양이다. 내려가 있을 때는 알약과 같은 자리에 같은 크기로 알약 뒤에 겹쳐 있고
+ * (층이 알약 아래다, z-index: -1), 올라오면서 알약 윗변에서 --float-gap만큼 뜬 가는 알약이 된다.
+ * 볼륨 버튼에 마우스를 올리면(--mini-vol 0 → 1) 같은 막대가 양쪽에서 볼륨 버튼 중심(--vol-left, --vol-right)으로 부드럽게 줄어든다.
+ *
+ * 알약에 가려지는 부분은 그리지 않는다(clip-path: 알약의 윗변과 양 끝의 둥근 어깨 위쪽만 남긴다).
+ * 좌우 여백(--inset-left, --inset-right)을 따로 반영하므로 볼륨바 모양으로 내려가거나 바로 솟아오를 때도 알약 윤곽 뒤로 정확히 가려진다.
+ */
+.seekTrack {
+  --out: max(0, var(--mini-rise));
+  --vol-t: clamp(0, var(--mini-vol), 1);
+  --inset-left: calc(var(--out) * (var(--side) + var(--vol-t) * (var(--vol-left, var(--side)) - var(--side))));
+  --inset-right: calc(var(--out) * (var(--side) + var(--vol-t) * (var(--vol-right, var(--side)) - var(--side))));
+  /* 알약 윗변에서 막대 윗변까지: 다 올라오면 띄운 간격 + 막대 굵기 */
+  --top: calc(var(--out) * (var(--float-gap) + var(--mini-bar)));
+  --height: calc(var(--pill-height) - clamp(0, var(--mini-rise), 1) * (var(--pill-height) - var(--mini-bar)));
+  --shift: calc(clamp(0, var(--mini-rise), 1) * 100%);
+
+  position: absolute;
+  right: var(--inset-right);
+  bottom: calc(100% + var(--top) - var(--height));
+  left: var(--inset-left);
+  z-index: -1;
+  height: var(--height);
+  overflow: hidden;
+  border-radius: 999px;
+  background-color: color-mix(in oklch, var(--surface), var(--control-off) var(--shift));
+  opacity: calc(0.5 + 0.5 * clamp(0, var(--mini-rise), 1));
+  box-shadow: var(--shadow-md);
+  -webkit-backdrop-filter: var(--surface-filter);
+  backdrop-filter: var(--surface-filter);
+  /* 이 막대의 왼쪽 위를 원점으로 본 알약의 윤곽: 윗변은 --top만큼 아래, 양 끝은 --inset-left / --inset-right만큼 바깥이다. */
+  clip-path: shape(
+    from -3rem -3rem,
+    hline to calc(100% + 3rem),
+    vline to calc(var(--top) + var(--side)),
+    hline to calc(100% + var(--inset-right)),
+    arc to calc(100% + var(--inset-right) - var(--side)) var(--top) of var(--side) ccw,
+    hline to calc(var(--side) - var(--inset-left)),
+    arc to calc(0px - var(--inset-left)) calc(var(--top) + var(--side)) of var(--side) ccw,
+    hline to -3rem,
+    close
+  );
+}
+
+/* shape()를 모르는 브라우저는 가려지는 부분을 잘라내지 못한다. 내려가 있는 동안 알약에 비치지 않게 0에서부터 또렷해진다. */
+@supports not (clip-path: shape(from 0 0, hline to 1px)) {
+  .seekTrack {
+    opacity: clamp(0, var(--mini-rise), 1);
+  }
+}
+
+/*
+ * 재생바의 채움: 알약에서 위로 밀려 나간 채움이 알약 위로 솟는 막대에서 이어지며, 막대의 바탕처럼 올라오는 동안
+ * 알약의 채움 색에서 스위치의 켜진 바탕색으로 바뀐다. 볼륨 모드로 줄어들면 부드럽게 흐려지며 볼륨 채움으로 바뀐다.
+ */
+.seekFill {
+  position: absolute;
+  inset: 0;
+  background-color: color-mix(in oklch, var(--glass), var(--control-on) var(--shift));
+  transform-origin: left center;
+  transform: scaleX(0);
+  opacity: 0.8;
+  transition: opacity var(--dur-sm) ease;
+}
+
+.mini:not([inert]) .progress[data-playing] .fillBar,
+.mini:not([inert]) .progress[data-playing][data-seek-active] .seekFill {
+  will-change: transform;
+}
+
+:root[data-doc-hidden] .mini .progress .fillBar,
+:root[data-doc-hidden] .mini .progress .seekFill {
+  will-change: auto;
+}
+
+.progress:not([data-volume-mode]):is([data-scrubbing], :has(.seekInput:focus-visible)) .seekFill {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .progress:not([data-volume-mode]):has(.seek:hover) .seekFill {
+    opacity: 1;
+  }
+}
+
+.progress[data-volume-mode] .seekFill {
+  opacity: 0;
+}
+
+/*
+ * 볼륨 채움: 재생바(.seekFill)와 완전히 같은 색·투명도로 같은 막대 안에서 교차 전환한다.
+ * 음소거 전환·휠 조절은 짧은 감속으로 부드럽게 움직이고, 포인터로 끄는 동안은 지연 없이 즉시 따른다.
+ */
+.volFill,
+.volGhost {
+  position: absolute;
+  inset: 0;
+  background-color: color-mix(in oklch, var(--glass), var(--control-on) var(--shift));
+  transform-origin: left center;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.volFill {
+  transition:
+    opacity var(--dur-sm) ease,
+    transform 120ms var(--ease-out);
+}
+
+.progress[data-volume-mode] .volFill {
+  opacity: 0.8;
+}
+
+.progress[data-volume-mode]:is([data-vol-scrubbing], :has(.volInput:focus-visible)) .volFill {
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .progress[data-volume-mode]:has(.volHit:hover) .volFill {
+    opacity: 1;
+  }
+}
+
+.progress[data-vol-scrubbing] .volFill {
+  transition: opacity var(--dur-sm) ease;
+}
+
+/* 음소거 중 저장된 음량 위치를 은은하게 비춰, 음소거 해제 시 되돌아갈 지점을 알린다. */
+.volGhost {
+  transition: opacity var(--dur-sm) ease;
+}
+
+.progress[data-volume-mode][data-muted] .volGhost {
+  opacity: 0.24;
+}
+
+/* 실제 입력은 보이지 않으므로 키보드 초점 고리는 막대에 두른다. */
+.progress:not([data-volume-mode]):has(.seekInput:focus-visible) > .seekTrack,
+.progress[data-volume-mode]:has(.volInput:focus-visible) > .seekTrack {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/*
+ * 재생바를 조작하는 칸: 굵어진 막대의 자리를 덮되 위아래로 넉넉해(아래는 알약까지 닿는다), 알약에서 막대로 마우스를 옮기는 사이
+ * 끊기지 않고 가는 막대도 쉽게 짚인다. 내려가 있을 때는 제 높이만큼 내려와 알약 뒤에 숨는다. 층이 알약 아래라(z-index: -1)
+ * 알약에 가려 눌리지 않는다. 보이지 않을 때도 그려 두어 키보드 초점은 받는다.
+ */
+.seek {
+  position: absolute;
+  right: var(--side);
+  bottom: 100%;
+  left: var(--side);
+  z-index: -1;
+  height: 1.75rem;
+  transform: translateY(calc((1 - var(--mini-rise)) * 100%));
+}
+
+.progress[data-volume-mode] .seek,
+.progress[data-volume-mode] .seekInput {
+  pointer-events: none;
+}
+
+/*
+ * 모핑된 볼륨바를 조작하는 칸: 볼륨 버튼 중심으로 줄어든 막대(--vol-left, --vol-right)와 같은 폭으로 알약 위에 놓인다.
+ * 평소 재생바 모드에서는 클릭을 통과시켜 재생바 조작을 방해하지 않고, 볼륨 모드에서만 포인터를 받는다.
+ */
+.volHit {
+  position: absolute;
+  right: var(--vol-right, var(--side));
+  bottom: 100%;
+  left: var(--vol-left, var(--side));
+  z-index: -1;
+  height: 1.75rem;
+  pointer-events: none;
+  transform: translateY(calc((1 - var(--mini-rise)) * 100%));
+}
+
+.progress[data-volume-mode] .volHit {
+  pointer-events: auto;
+}
+
+/*
+ * 조작을 받는 입력: 보이지 않게 막대 칸 전체에 겹친다(재생 화면의 막대, Transport.module.css의 .range와 같은 방식).
+ * 손잡이는 폭을 1px로 줄여 그 중심이 다니는 길이 막대 폭과 같게 한다. 그러면 누른 곳이 곧 값이 된다.
+ */
+.seekInput,
+.volInput {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.seekInput {
+  pointer-events: auto;
+}
+
+.volInput {
+  pointer-events: none;
+}
+
+.progress[data-volume-mode] .volInput {
+  pointer-events: auto;
+}
+
+.seekInput::-webkit-slider-thumb,
+.volInput::-webkit-slider-thumb {
+  width: 1px;
+  height: 100%;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.seekInput::-moz-range-thumb,
+.volInput::-moz-range-thumb {
+  width: 1px;
+  height: 100%;
+  border: 0;
+}
+
+/* 가리키는(끄는 동안은 끌고 있는) 곳의 시간 또는 볼륨%: 막대 위에 작은 알약으로 띄운다. */
+.seekTime {
+  position: absolute;
+  bottom: 100%;
+  left: calc(var(--aim, 0) * 100%);
+  padding: 0.25rem 0.5rem;
+  border-radius: 999px;
+  background-color: var(--surface);
+  box-shadow: var(--shadow-sm);
+  -webkit-backdrop-filter: var(--surface-filter);
+  backdrop-filter: var(--surface-filter);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+/*
+ * 음량 버튼 묶음: 알약 안쪽 높이를 다 채우고, 볼륨 모드일 때만 버튼 바로 위 빈틈(--pad + --float-gap)을
+ * 덮는 투명 호버 다리(::before)를 켜서 버튼에서 볼륨바로 커서를 곧장 올릴 때 모드가 풀리지 않게 한다.
+ * 다리는 버튼 바깥에 있어 눌러도 음소거가 토글되지 않는다.
+ */
+.volumeWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+}
+
+.volumeWrap::before {
+  content: "";
+  position: absolute;
+  top: calc(-1 * var(--pad));
+  right: 0;
+  left: 0;
+  height: calc(var(--pad) + 0.5rem);
+  pointer-events: none;
+}
+
+.mini[data-volume-mode] .volumeWrap::before {
+  pointer-events: auto;
+}
+
+.volumeButton {
+  position: relative;
+  z-index: 1;
+}
+
+/*
+ * 좁은 알약: 제목 자리가 남도록 덜 쓰는 것부터 뺀다. 음량과 반복, 더 좁으면(휴대폰) 이전 곡과 현재 재생목록까지 빼고
+ * 재생/일시정지와 다음 곡만 남긴다. 뺀 것은 재생 화면을 펼치면 모두 있다.
+ */
+@container (max-width: 38rem) {
+  .volumeWrap,
+  .volHit,
+  .repeat {
+    display: none;
+  }
+}
+
+@container (max-width: 24rem) {
+  .previous,
+  .queue {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mini,
+  .mini > .cover,
+  .mini > .progress,
+  .seekTrack,
+  .seekFill,
+  .volFill,
+  .volGhost {
+    transition: none;
+  }
+
+  .cover:active {
+    transform: none;
+  }
+
+  .lyric {
+    animation: none;
+  }
+}

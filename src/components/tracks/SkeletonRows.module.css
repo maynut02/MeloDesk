@@ -1,0 +1,47 @@
+/* 실제 곡 줄과 같은 높이(줄 사이 틈 포함)의 스켈레톤 자리. 여러 페이지에서 SearchResultList 없이 공유한다. */
+.row {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: calc(var(--row-pad) + var(--row-gap)) var(--row-pad) var(--row-pad);
+}
+
+.skeleton {
+  display: block;
+  height: 0.85em;
+  border-radius: var(--skeleton-radius);
+  background-color: var(--skeleton);
+  animation: pulse 1.2s ease-in-out infinite alternate;
+}
+
+.thumb {
+  flex: none;
+  width: 3.5rem;
+  height: 3.5rem;
+  border-radius: var(--thumb-radius);
+}
+
+.text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+@keyframes pulse {
+  to {
+    opacity: 0.4;
+  }
+}
+
+:root[data-doc-hidden] .skeleton,
+:is([inert], [hidden]) .skeleton {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton {
+    animation: none;
+  }
+}

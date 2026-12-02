@@ -1,0 +1,238 @@
+/*
+ * 곡 목록(현재 재생목록, 플레이리스트의 곡). 검색 결과 줄과 같은 짜임이다: 테두리 없이 배경으로만 밝히고,
+ * 썸네일은 줄과 같은 중심으로 둥글게 깎는다. 줄의 안쪽 여백과 모서리는 모든 곡 줄이 같고(globals.css의 --row-pad, --row-radius, --thumb-radius),
+ * 목록마다 다른 것은 썸네일 크기(--thumb)와 썸네일·글자 사이(--gap)뿐이다.
+ */
+/* 목록과 보이지 않는 알림(.announce)을 한 묶음으로 둔다. 알림이 쓰는 쪽 화면의 자리 잡기 규칙에 끼어들지 않는다. */
+.box {
+  position: relative;
+}
+
+.list {
+  --thumb: 3.5rem;
+  --gap: 1rem;
+
+  list-style: none;
+}
+
+/* 패널 안의 작은 줄. 검색칸 패널의 결과 줄(TopBar.module.css의 .result)과 같은 크기다. */
+.compact {
+  --thumb: 3rem;
+  --gap: 0.75rem;
+}
+
+/*
+ * 줄을 잡아 끌어 순서를 바꾸는 목록(useReorder). 누른 채 움직여도 글자가 골라지지 않게 하고,
+ * 터치로 길게 눌렀을 때 브라우저의 길게 누르기 동작(글자 고르기, 미리 보기)이 끼어들지 않게 한다.
+ */
+.list[data-reorder] {
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+.list[data-dragging],
+.list[data-dragging] .main {
+  cursor: grabbing;
+}
+
+/*
+ * 줄 끝의 버튼(.action)을 줄 위에 겹쳐 둘 기준.
+ * 화면에서 벗어난 줄은 배치하지도 그리지도 않는다(content-visibility, Shelf.module.css의 .shelf와 같다). 곡이 백 개가 넘는
+ * 플레이리스트도 보이는 것은 열 줄 남짓이라, 화면을 열 때 보이지 않는 줄의 글자까지 배치하면 그 한 번이 여러 프레임을 잡아먹는다.
+ * 줄 높이는 썸네일과 안쪽 여백으로 정해져 있어, 건너뛴 줄도 같은 높이를 차지하고 스크롤 길이가 달라지지 않는다.
+ *
+ * 줄 사이의 틈(globals.css의 --row-gap)은 위 테두리(투명)로 두고 바탕은 그 안쪽에만 칠한다(padding-box). 몸통(.main)이 그 테두리까지
+ * 덮어 틈을 눌러도 그 줄이 재생된다. content-visibility는 줄 밖에 그린 것을 잘라 내는데, 그 경계를 안쪽 여백 끝에서 테두리 끝으로
+ * 넓혀(overflow-clip-margin) 몸통이 테두리 위에서도 그려지고 눌린다.
+ * 끌어 옮길 때 다른 줄을 끄는 줄의 높이만큼 비켜 놓으므로 줄마다 높이가 같도록 첫 줄 위에도 둔다.
+ */
+.row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-top: var(--row-gap) solid transparent;
+  border-radius: var(--row-radius);
+  background-clip: padding-box;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc(var(--thumb) + 2 * var(--row-pad));
+  overflow-clip-margin: border-box;
+  transition: background-color var(--dur-sm) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .row:hover {
+    background-color: var(--glass);
+  }
+}
+
+.row:has(.main:focus-visible) {
+  background-color: var(--glass-hover);
+}
+
+/* 끄는 줄이 지나가면 다른 줄들이 부드럽게 비켜난다. 끄는 줄 자신은 손가락을 바로 따라간다. */
+.list[data-dragging] .row {
+  will-change: transform;
+  transition: transform var(--dur-md) var(--ease-out);
+}
+
+.list[data-dragging] .row[data-dragged] {
+  z-index: 1;
+  background-color: oklch(from var(--surface) calc(l + 0.08) c h / 1);
+  box-shadow: var(--shadow-md);
+  transition: none;
+}
+
+/*
+ * 줄의 몸통: 누르면 그 곡을 재생한다. 검색 결과 줄처럼 줄 전체를 차지해, 초점 고리가 줄을 통째로 두르고 줄 어디를 눌러도 재생된다.
+ * 버튼 안에 버튼을 넣을 수 없어 끝의 버튼(.action)은 그 위 오른쪽 끝에 겹쳐 두고, 몸통은 그 자리만큼 오른쪽을 비운다.
+ */
+.main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--gap);
+  min-width: 0;
+  /* 줄의 위 틈(.row의 위 테두리)까지 덮는다. 그만큼 위 여백을 늘려 썸네일은 칠한 바탕 안에서 --row-pad만큼 떨어진다. */
+  margin-top: calc(-1 * var(--row-gap));
+  padding: calc(var(--row-pad) + var(--row-gap)) var(--row-pad) var(--row-pad);
+  border: 0;
+  border-radius: var(--row-radius);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.main:not(:only-child) {
+  padding-right: 3.5rem;
+}
+
+/* 줄에 꽉 차 있어 고리는 안쪽으로 두른다. */
+.main:focus-visible {
+  outline-offset: -2px;
+}
+
+/* 차트 목록(Top 100 등)에서 썸네일 왼쪽에 고정 폭으로 놓이는 순위 번호와 변동 표시. 1~100까지 썸네일 세로줄이 흔들리지 않는다. */
+.rank {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  width: 2rem;
+  margin-right: -0.25rem;
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  text-align: center;
+}
+
+.rank[data-top] {
+  color: var(--fg);
+  font-weight: 700;
+}
+
+.row[aria-current="true"] .rank {
+  color: var(--fg);
+}
+
+.rankNum {
+  display: block;
+}
+
+.trend {
+  display: block;
+  flex: none;
+}
+
+.trend[data-trend="up"] {
+  color: oklch(0.78 0.14 152);
+}
+
+.trend[data-trend="down"] {
+  color: var(--danger);
+}
+
+.trend[data-trend="same"] {
+  color: rgb(255 255 255 / 0.35);
+}
+
+/* 썸네일 자리. 지금 곡 표시(PlayingBars)를 썸네일과 같은 모양으로 덮는다. */
+.thumbBox {
+  position: relative;
+  flex: none;
+  border-radius: var(--thumb-radius);
+}
+
+.thumb {
+  display: block;
+  width: var(--thumb);
+  height: var(--thumb);
+  border-radius: inherit;
+  outline: var(--photo-outline);
+  outline-offset: -1px;
+  background-color: var(--glass);
+  object-fit: cover;
+}
+
+.text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+/* 제목은 MarqueeText가 한 줄로 자른다(마우스·초점이 온 줄만 흐른다). */
+.title {
+  font-size: var(--text-title);
+  font-weight: 600;
+}
+
+.meta {
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compact .title {
+  font-size: var(--text-body);
+}
+
+/* 줄 끝의 원형 버튼(메뉴. Button.module.css의 .icon.muted). 바탕 없는 조용한 버튼이라 아이콘은 작은 단계다. */
+.action {
+  --button-icon: var(--icon-sm);
+
+  position: absolute;
+  top: 50%;
+  right: var(--row-pad);
+  translate: 0 -50%;
+}
+
+/*
+ * 화면에는 보이지 않고 화면을 읽는 프로그램만 읽는 알림.
+ * 목록 위에 겹쳐 둔다. 제자리(목록 바로 아래)에 두면 스크롤 칸 안에서 1px이 넘쳐, 곡이 몇 없어도 스크롤 막대가 생긴다.
+ */
+.announce {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .list[data-dragging] .row {
+    transition: none;
+  }
+}

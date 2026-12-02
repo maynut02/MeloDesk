@@ -1,0 +1,70 @@
+/*
+ * 창 옆에 고정하는 패널의 틀: 왼쪽의 메뉴(NavPanel)와 오른쪽의 현재 재생목록(QueuePanel의 QueueDock).
+ * 창이 넓을 때만 있다(lib/sidePanels). 좁은 창에서는 같은 내용이 버튼에서 펼쳐지는 패널로 뜬다.
+ * 펼치는 패널과 같은 바탕·모서리(TopBar.module.css의 .morph)로 위쪽 막대 아래에 떠 있고, 페이지는 이 패널만큼 비켜 있다
+ * (globals.css의 --page-left, --page-right. 폭도 거기에 있다). 펼친 재생 패널(z-index 30)에는 덮인다.
+ * 안에 놓이는 메뉴 항목·곡 줄이 쓰는 값(--pad, --radius, --origin)은 펼치는 패널의 것과 같다.
+ *
+ * 넣고 뺄 때는 창 가장자리 밖에서 밀려 들어오고 그리로 밀려 나간다. 페이지(PageScroll.module.css)가 같은 시간·곡선으로 비키므로
+ * 패널의 안쪽 변이 늘 페이지의 가장자리에 붙어 패널이 페이지를 밀고 당기는 것처럼 보인다. 패널은 자리만 옮기므로(translate)
+ * 다시 그리지 않고 합성 단계에서 움직인다. 뺀 패널(hidden)은 다 나갈 때까지 그려 두었다가 그리지 않는다.
+ */
+.panel {
+  --pad: var(--panel-pad);
+  --radius: calc(var(--control-radius) + var(--pad));
+  --origin: var(--control-size);
+
+  position: fixed;
+  top: var(--page-top);
+  bottom: var(--side-edge);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  padding: var(--pad);
+  border-radius: var(--radius);
+  background-color: var(--surface);
+  -webkit-backdrop-filter: var(--surface-filter);
+  backdrop-filter: var(--surface-filter);
+  transition:
+    translate var(--side-slide) var(--side-ease),
+    display var(--side-slide) allow-discrete;
+}
+
+.nav {
+  left: var(--side-edge);
+  width: var(--nav-width);
+}
+
+.queue {
+  right: var(--side-edge);
+  width: var(--queue-width);
+}
+
+/* 뺀 자리: 창 가장자리 밖. 넣을 때도 여기서 출발한다(@starting-style). */
+.panel[hidden] {
+  display: none;
+}
+
+.nav[hidden] {
+  translate: calc(-1 * (var(--side-edge) + var(--nav-width))) 0;
+}
+
+.queue[hidden] {
+  translate: calc(var(--side-edge) + var(--queue-width)) 0;
+}
+
+@starting-style {
+  .nav:not([hidden]) {
+    translate: calc(-1 * (var(--side-edge) + var(--nav-width))) 0;
+  }
+
+  .queue:not([hidden]) {
+    translate: calc(var(--side-edge) + var(--queue-width)) 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel {
+    transition: none;
+  }
+}
