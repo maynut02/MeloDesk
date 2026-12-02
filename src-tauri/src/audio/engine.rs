@@ -225,7 +225,7 @@ fn map_planar_f32_channels(
             let r = &buf.chan(1)[..frames];
             let start = out.len();
             out.resize(start + frames * 2, 0.0);
-            for ((dst, &sl), &sr) in out[start..].chunks_exact_mut(2).zip(l).zip(r) {
+            for ((dst, &sl), &sr) in out[start..].as_chunks_mut::<2>().0.iter_mut().zip(l).zip(r) {
                 dst[0] = sanitize_sample(sl);
                 dst[1] = sanitize_sample(sr);
             }

@@ -211,7 +211,9 @@ impl NativeOpusDecoder {
                 let left = &mut left_arr[0][..out_frames];
                 let right = &mut right_arr[0][..out_frames];
                 for ((pair, l), r) in src
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .zip(left.iter_mut())
                     .zip(right.iter_mut())
                 {

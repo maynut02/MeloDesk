@@ -47,14 +47,25 @@ struct ResolverSlotGuard {
 #[cfg(windows)]
 impl ResolverSlotGuard {
     fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
-        active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur < MAX_CONCURRENT_RESOLVERS).then_some(cur + 1)
-            })
-            .ok()
-            .map(|_| Self {
-                active: Arc::clone(active),
-            })
+        let mut cur = active.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_RESOLVERS {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 

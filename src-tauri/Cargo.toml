@@ -5,7 +5,6 @@ description = "MeloDesk — Native Windows YouTube Music desktop player (Tauri v
 authors = ["MayNut"]
 license = "MIT"
 repository = "https://github.com/maynut02/MeloDesk"
-homepage = "https://github.com/maynut02/MeloDesk"
 edition = "2021"
 
 [lib]

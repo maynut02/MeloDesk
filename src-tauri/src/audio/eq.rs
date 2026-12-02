@@ -203,9 +203,7 @@ impl GraphicEq {
 
     #[inline]
     pub fn reset_state(&mut self) {
-        for ch in &mut self.state {
-            *ch = [[0.0; 2]; EQ_BAND_COUNT];
-        }
+        self.state.fill([[0.0; 2]; EQ_BAND_COUNT]);
     }
 
     /// Processes a single interleaved frame in-place. Bit-exact bypass when all bands are flat.
@@ -267,7 +265,7 @@ impl GraphicEq {
                     st_r[i] = self.state[1][b];
                 }
 
-                for frame in samples.chunks_exact_mut(2) {
+                for frame in samples.as_chunks_mut::<2>().0 {
                     let mut xl = frame[0];
                     let mut xr = frame[1];
                     for (i, c) in ac.iter().enumerate() {

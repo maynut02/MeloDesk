@@ -293,11 +293,11 @@ fn wait_readable_pair(a: &UdpSocket, b: &UdpSocket, timeout_us: i32) -> (bool, b
     }
     let mut ra = false;
     let mut rb = false;
-    for i in 0..(set.fd_count as usize).min(64) {
-        if set.fd_array[i] == sa {
+    for &fd in set.fd_array.iter().take((set.fd_count as usize).min(64)) {
+        if fd == sa {
             ra = true;
         }
-        if set.fd_array[i] == sb {
+        if fd == sb {
             rb = true;
         }
     }

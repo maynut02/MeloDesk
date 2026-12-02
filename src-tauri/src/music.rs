@@ -1511,13 +1511,12 @@ fn parse_top_result(shelf: &Value) -> Option<MusicTopResult> {
                 rank_trend: None,
             },
         }
-    } else if let Some(ep) = nav.and_then(|n| n.get("browseEndpoint")) {
+    } else {
+        let ep = nav.and_then(|n| n.get("browseEndpoint"))?;
         let kind = link_kind_from_browse(ep)?;
         let id = ep.get("browseId").and_then(Value::as_str);
         let link = link_of(kind, id, title, subtitle.clone(), thumb_node)?;
         MusicCard::from_link(link)
-    } else {
-        return None;
     };
 
     let (mut radio_id, mut radio_params) = (None, None);

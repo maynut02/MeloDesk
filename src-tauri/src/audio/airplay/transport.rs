@@ -368,13 +368,11 @@ pub fn write_ptp_anchor(
 #[inline]
 fn encode_pcm_be_i16(pcm_f32: &[f32], dst_be: &mut [u8]) -> bool {
     let mut non_zero: u16 = 0;
-    for (&sample, dst) in pcm_f32.iter().zip(dst_be.chunks_exact_mut(2)) {
+    for (&sample, dst) in pcm_f32.iter().zip(dst_be.as_chunks_mut::<2>().0) {
         let scaled = sample.clamp(-1.0, 1.0) * 32767.0;
         let s16 = (scaled + 0.5_f32.copysign(scaled)) as i16;
         non_zero |= s16 as u16;
-        let be = s16.to_be_bytes();
-        dst[0] = be[0];
-        dst[1] = be[1];
+        *dst = s16.to_be_bytes();
     }
     non_zero != 0
 }
@@ -759,8 +757,10 @@ mod tests {
         let mut out = [0u8; 14];
         assert!(encode_pcm_be_i16(&samples, &mut out));
         let decoded: Vec<i16> = out
-            .chunks_exact(2)
-            .map(|c| i16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_be_bytes(c))
             .collect();
         assert_eq!(decoded, vec![-32767, -32767, -16384, 0, 16384, 32767, 32767]);
     }
