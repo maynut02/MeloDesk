@@ -3,8 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "description": "MeloDesk — YouTube Music을 가사·번역·AirPlay 2와 함께 감상하는 경량 Windows 데스크톱 플레이어 (Tauri v2 + Native Rust Audio)",
-  "author": "MeloDesk",
+  "author": "MayNut",
   "license": "MIT",
+  "homepage": "https://github.com/maynut02/MeloDesk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/maynut02/MeloDesk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/maynut02/MeloDesk/issues"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (예: v0.1.0, 비워 두면 tauri.conf.json 버전 사용)"
+        required: false
+        type: string
+      draft:
+        description: "초안(Draft) 릴리즈로 생성"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "프리릴리즈(Pre-release)로 표시"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows Installer & Portable Executable
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tauriConf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $pkgJson = Get-Content "package.json" -Raw | ConvertFrom-Json
+          $cargoToml = Get-Content "src-tauri/Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse version from src-tauri/Cargo.toml"
+          }
+          $cargoVer = $Matches[1]
+          $ver = $tauriConf.version
+
+          if ($pkgJson.version -ne $ver -or $cargoVer -ne $ver) {
+            throw "Version mismatch: tauri.conf.json=$ver, package.json=$($pkgJson.version), Cargo.toml=$cargoVer"
+          }
+
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+            if ($tag -ne "v$ver") {
+              throw "Git tag ($tag) does not match app version (v$ver)"
+            }
+          } else {
+            $inputTag = "${{ inputs.tag }}".Trim()
+            $tag = if ($inputTag) { $inputTag } else { "v$ver" }
+          }
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release version=$ver tag=$tag"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Verify frontend and Rust tests
+        run: |
+          npm run typecheck
+          npm run lint
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri release and Windows NSIS installer
+        run: npm run tauri:build
+
+      - name: Collect release assets and SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) {
+            throw "NSIS installer not found under src-tauri/target/release/bundle/nsis/"
+          }
+          Copy-Item $nsis.FullName (Join-Path $outDir $nsis.Name) -Force
+
+          $portableSrc = "src-tauri/target/release/melodesk.exe"
+          if (-not (Test-Path $portableSrc)) {
+            throw "Portable executable not found at $portableSrc"
+          }
+          $portableName = "MeloDesk_${ver}_x64-portable.exe"
+          Copy-Item $portableSrc (Join-Path $outDir $portableName) -Force
+
+          $hashes = Get-ChildItem $outDir -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Value $hashes -Encoding ascii
+
+          Get-ChildItem $outDir | Format-Table Name, Length -AutoSize
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+
+          $notes = @"
+          ## MeloDesk $tag (Windows x64)
+
+          ### 다운로드 안내
+          - **설치 버전 (`MeloDesk_${ver}_x64-setup.exe`)**: 시작 메뉴·바로가기가 함께 등록되는 Windows NSIS 설치 프로그램
+          - **무설치 버전 (`MeloDesk_${ver}_x64-portable.exe`)**: 별도 설치 없이 바로 실행할 수 있는 단일 실행 파일
+          - **무결성 검증 (`SHA256SUMS.txt`)**: 배포 파일의 SHA-256 해시 목록
+
+          ### 요구 사항
+          - Windows 10 / 11 (64-bit)
+          - Microsoft Edge WebView2 Runtime (Windows 11 기본 포함)
+
+          > **Windows SmartScreen 안내**: 이 빌드는 별도의 상용 코드 서명 인증서 없이 GitHub Actions에서 오픈소스 소스 코드로부터 직접 빌드됩니다. 처음 실행 시 "Windows의 PC 보호" 창이 나타나면 **추가 정보 → 실행**을 선택해 주세요.
+          "@
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8
+
+          $assets = (Get-ChildItem "release-assets" -File | Sort-Object Name).FullName
+
+          $exists = $true
+          try {
+            gh release view $tag | Out-Null
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber
+            gh release edit $tag --title "MeloDesk $tag" --notes-file $notesFile
+          } else {
+            $argsList = @(
+              "release", "create", $tag,
+              "--title", "MeloDesk $tag",
+              "--notes-file", $notesFile,
+              "--target", "${{ github.sha }}"
+            )
+            if ("${{ inputs.draft }}" -eq "true") { $argsList += "--draft" }
+            if ("${{ inputs.prerelease }}" -eq "true") { $argsList += "--prerelease" }
+            $argsList += $assets
+            & gh @argsList
+          }

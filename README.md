@@ -1,8 +1,31 @@
 # MeloDesk
 
-> **Release `v0.1.0`** — Windows 10 / 11 (x64)
+[![CI](https://github.com/maynut02/MeloDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/maynut02/MeloDesk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/maynut02/MeloDesk?label=release)](https://github.com/maynut02/MeloDesk/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4.svg)](#요구-사항)
 
 Windows용 경량 YouTube Music 데스크톱 플레이어입니다. Tauri v2와 React 19 기반 UI에 네이티브 Rust 오디오 엔진(Symphonia + `opus-pure` + WASAPI), AirPlay 2 무선 송출 스택, 플로팅 미니 플레이어를 결합해 연결한 YouTube Music 계정의 홈 추천·검색·보관함·플레이리스트·재생 기록을 다루면서 싱크 가사·번역과 함께 감상할 수 있습니다.
+
+## 스크린샷
+
+| 메인 화면 (홈 · 재생목록 · 실시간 가사 바) |
+| :---: |
+| ![MeloDesk 메인 화면](./assets/screenshots/home.png) |
+
+| 확장 재생 & 싱크 가사 화면 | 플로팅 미니 플레이어 & 분리형 재생목록 (`Alt+M`) |
+| :---: | :---: |
+| ![MeloDesk 확장 재생 및 싱크 가사 화면](./assets/screenshots/player-lyrics.png) | ![MeloDesk 플로팅 미니 플레이어 및 분리형 재생목록](./assets/screenshots/mini-player.png) |
+
+## 다운로드 및 설치
+
+[Releases 페이지](https://github.com/maynut02/MeloDesk/releases/latest)에서 GitHub Actions로 자동 빌드된 Windows x64 배포 파일을 받을 수 있습니다.
+
+- **설치 버전 (`MeloDesk_<version>_x64-setup.exe`)**: 시작 메뉴·바로가기가 함께 등록되는 NSIS 설치 프로그램
+- **무설치 버전 (`MeloDesk_<version>_x64-portable.exe`)**: 별도 설치 없이 바로 실행할 수 있는 단일 실행 파일
+- **무결성 검증 (`SHA256SUMS.txt`)**: 각 배포 파일의 SHA-256 체크섬
+
+> **Windows SmartScreen 안내**: 별도의 상용 코드 서명 인증서 없이 GitHub Actions에서 오픈소스 소스 코드로부터 직접 빌드됩니다. 처음 실행 시 "Windows의 PC 보호" 안내가 표시되면 **추가 정보 → 실행**을 선택해 주세요.
 
 ## 주요 기능
 

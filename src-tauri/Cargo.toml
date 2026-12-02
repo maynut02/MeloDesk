@@ -2,8 +2,10 @@
 name = "melodesk"
 version = "0.1.0"
 description = "MeloDesk — Native Windows YouTube Music desktop player (Tauri v2 + Rust Audio + AirPlay 2)"
-authors = ["MeloDesk"]
+authors = ["MayNut"]
 license = "MIT"
+repository = "https://github.com/maynut02/MeloDesk"
+homepage = "https://github.com/maynut02/MeloDesk"
 edition = "2021"
 
 [lib]

@@ -1,0 +1,49 @@
+name: 버그 제보
+description: 앱 오동작, 크래시, UI 깨짐, AirPlay/가사 오류 등을 제보합니다.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        버그를 제보해 주셔서 감사합니다. 아래 항목을 채워 주시면 원인 파악이 빨라집니다.
+        **주의**: `account_cookies.dat` 등 계정 쿠키는 절대 첨부하지 마시고, `airplay.log` 첨부 시 로컬 IP·기기 이름을 가려 주세요.
+  - type: input
+    id: app_version
+    attributes:
+      label: MeloDesk 버전
+      placeholder: 예) v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os_version
+    attributes:
+      label: Windows 버전
+      options:
+        - Windows 11 (24H2 / 25H2)
+        - Windows 11 (23H2 이하)
+        - Windows 10
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 문제 설명
+      description: 어떤 문제가 발생했는지, 원래 기대한 동작은 무엇인지 설명해 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 재현 방법
+      placeholder: |
+        1. '...' 화면으로 이동
+        2. '...' 버튼 클릭
+        3. 오류 발생
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 스크린샷 / 로그 (선택)
+      description: 오류 메시지나 스크린샷이 있다면 첨부해 주세요. (민감 정보 마스킹 필수)
