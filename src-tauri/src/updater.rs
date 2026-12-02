@@ -24,6 +24,7 @@ pub const LATEST_API_URL: &str = "https://api.github.com/repos/maynut02/MeloDesk
 pub const DOWNLOAD_PREFIX: &str = "https://github.com/maynut02/MeloDesk/releases/download/";
 pub const UPDATE_PROGRESS_EVENT: &str = "app:updateProgress";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const RELEASE_ASSET_NAME: &str = "MeloDesk.exe";
 
 const SHA256SUMS_FILENAME: &str = "SHA256SUMS.txt";
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
@@ -37,18 +38,10 @@ const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_MIN_PERCENT_STEP: u8 = 2;
 const EXIT_DELAY_MS: u64 = 150;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InstallKind {
-    Nsis,
-    Portable,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
     pub version: String,
-    pub install_kind: InstallKind,
     pub repository_url: String,
     pub releases_url: String,
 }
@@ -59,7 +52,6 @@ pub struct UpdateCheckResult {
     pub current_version: String,
     pub latest_version: String,
     pub has_update: bool,
-    pub install_kind: InstallKind,
     pub published_at: Option<String>,
     pub release_notes: String,
     pub release_url: String,
@@ -153,8 +145,7 @@ impl UpdateManager {
     }
 
     pub async fn check_update(&self, client: &reqwest::Client) -> AppResult<UpdateCheckResult> {
-        let install_kind = detect_install_kind();
-        let candidate = fetch_latest_candidate(client, CURRENT_VERSION, install_kind).await?;
+        let candidate = fetch_latest_candidate(client, CURRENT_VERSION).await?;
         let result = candidate.result.clone();
         *self.cached.lock().await = Some(candidate);
         Ok(result)
@@ -170,10 +161,8 @@ impl UpdateManager {
             return Err(AppError::user("이미 업데이트를 설치하고 있습니다."));
         };
 
-        let install_kind = detect_install_kind();
-
         // Always re-fetch and re-verify release metadata before downloading/installing.
-        let candidate = match fetch_latest_candidate(client, CURRENT_VERSION, install_kind).await {
+        let candidate = match fetch_latest_candidate(client, CURRENT_VERSION).await {
             Ok(c) => {
                 *self.cached.lock().await = Some(c.clone());
                 c
@@ -208,29 +197,24 @@ impl UpdateManager {
             return Err(AppError::user(msg));
         }
 
-        // For portable installs, verify exe directory writability before spending bandwidth.
-        let current_exe = if install_kind == InstallKind::Portable {
-            let exe = std::env::current_exe().map_err(|e| {
-                let msg = "현재 실행 파일 경로를 확인할 수 없습니다.";
-                emit_error_progress(app, 0, None, msg);
-                log::error!("portable current_exe failed: {e}");
-                AppError::user(msg)
-            })?;
-            let Some(exe_dir) = exe.parent() else {
-                let msg = "현재 실행 폴더를 확인할 수 없습니다.";
-                emit_error_progress(app, 0, None, msg);
-                return Err(AppError::user(msg));
-            };
-            if let Err(err) = ensure_dir_writable(exe_dir) {
-                log::warn!("portable exe directory is not writable: {err}");
-                let msg = "현재 폴더에 쓰기 권한이 없어 포터블 업데이트를 진행할 수 없습니다. 권한을 확인하거나 GitHub에서 직접 다운로드해 주세요.";
-                emit_error_progress(app, 0, None, msg);
-                return Err(AppError::user(msg));
-            }
-            Some(exe)
-        } else {
-            None
+        // Verify exe directory writability before spending bandwidth.
+        let current_exe = std::env::current_exe().map_err(|e| {
+            let msg = "현재 실행 파일 경로를 확인할 수 없습니다.";
+            emit_error_progress(app, 0, None, msg);
+            log::error!("current_exe failed: {e}");
+            AppError::user(msg)
+        })?;
+        let Some(exe_dir) = current_exe.parent() else {
+            let msg = "현재 실행 폴더를 확인할 수 없습니다.";
+            emit_error_progress(app, 0, None, msg);
+            return Err(AppError::user(msg));
         };
+        if let Err(err) = ensure_dir_writable(exe_dir) {
+            log::warn!("exe directory is not writable: {err}");
+            let msg = "현재 폴더에 쓰기 권한이 없어 업데이트를 진행할 수 없습니다. 권한을 확인하거나 GitHub에서 직접 다운로드해 주세요.";
+            emit_error_progress(app, 0, None, msg);
+            return Err(AppError::user(msg));
+        }
 
         let updates_dir = resolve_updates_dir();
         if let Err(err) = fs::create_dir_all(&updates_dir) {
@@ -326,27 +310,10 @@ impl UpdateManager {
             },
         );
 
-        // 5. Apply update cleanly without invoking any shell.
-        match install_kind {
-            InstallKind::Nsis => {
-                if let Err(err) = Command::new(&final_path).spawn() {
-                    log::error!("failed to spawn NSIS installer {}: {err}", final_path.display());
-                    let msg = "설치 프로그램을 실행하지 못했습니다.";
-                    emit_error_progress(app, downloaded_bytes, total_bytes, msg);
-                    return Err(AppError::user(msg));
-                }
-            }
-            InstallKind::Portable => {
-                let exe = current_exe.ok_or_else(|| {
-                    let msg = "현재 실행 파일 경로를 확인할 수 없습니다.";
-                    emit_error_progress(app, downloaded_bytes, total_bytes, msg);
-                    AppError::user(msg)
-                })?;
-                if let Err(err) = apply_portable_update(&exe, &final_path) {
-                    emit_error_progress(app, downloaded_bytes, total_bytes, err.user_message());
-                    return Err(err);
-                }
-            }
+        // 5. Replace current executable atomically and relaunch without invoking any shell.
+        if let Err(err) = apply_self_update(&current_exe, &final_path) {
+            emit_error_progress(app, downloaded_bytes, total_bytes, err.user_message());
+            return Err(err);
         }
 
         // Keep single-flight guard locked while shutting down so no second install can start.
@@ -377,24 +344,8 @@ impl UpdateManager {
 pub fn app_info() -> AppInfo {
     AppInfo {
         version: CURRENT_VERSION.to_string(),
-        install_kind: detect_install_kind(),
         repository_url: REPO_URL.to_string(),
         releases_url: RELEASES_URL.to_string(),
-    }
-}
-
-pub fn detect_install_kind() -> InstallKind {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(detect_install_kind_in_dir))
-        .unwrap_or(InstallKind::Portable)
-}
-
-pub(crate) fn detect_install_kind_in_dir(dir: &Path) -> InstallKind {
-    if dir.join("uninstall.exe").is_file() || dir.join("Uninstall.exe").is_file() {
-        InstallKind::Nsis
-    } else {
-        InstallKind::Portable
     }
 }
 
@@ -462,13 +413,13 @@ fn ensure_dir_writable(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn apply_portable_update(current_exe: &Path, verified_exe: &Path) -> AppResult<()> {
+fn apply_self_update(current_exe: &Path, verified_exe: &Path) -> AppResult<()> {
     let old_exe = old_exe_path(current_exe);
     let _ = fs::remove_file(&old_exe);
 
     fs::rename(current_exe, &old_exe).map_err(|err| {
         log::error!(
-            "failed to rename current portable exe {} -> {}: {err}",
+            "failed to rename current exe {} -> {}: {err}",
             current_exe.display(),
             old_exe.display()
         );
@@ -484,10 +435,10 @@ fn apply_portable_update(current_exe: &Path, verified_exe: &Path) -> AppResult<(
     };
 
     if let Err(err) = replace_result {
-        log::error!("failed to place updated portable exe: {err}");
+        log::error!("failed to place updated exe: {err}");
         let _ = fs::remove_file(current_exe);
         if let Err(rb_err) = fs::rename(&old_exe, current_exe) {
-            log::error!("portable rollback failed: {rb_err}");
+            log::error!("self-update rollback failed: {rb_err}");
         }
         return Err(AppError::user(
             "새 실행 파일로 교체하지 못해 이전 버전으로 복원했습니다.",
@@ -500,10 +451,10 @@ fn apply_portable_update(current_exe: &Path, verified_exe: &Path) -> AppResult<(
         .arg(current_pid.to_string())
         .spawn()
     {
-        log::error!("failed to launch updated portable exe: {err}");
+        log::error!("failed to launch updated exe: {err}");
         let _ = fs::remove_file(current_exe);
         if let Err(rb_err) = fs::rename(&old_exe, current_exe) {
-            log::error!("portable rollback after spawn failure failed: {rb_err}");
+            log::error!("self-update rollback after spawn failure failed: {rb_err}");
         }
         return Err(AppError::user(
             "새 버전을 실행하지 못해 이전 버전으로 복원했습니다.",
@@ -542,7 +493,6 @@ fn emit_error_progress(
 async fn fetch_latest_candidate(
     client: &reqwest::Client,
     current_version: &str,
-    install_kind: InstallKind,
 ) -> AppResult<VerifiedCandidate> {
     let resp = client
         .get(LATEST_API_URL)
@@ -593,16 +543,11 @@ async fn fetch_latest_candidate(
         AppError::user("업데이트 정보를 해석할 수 없습니다.")
     })?;
 
-    Ok(build_candidate_from_release(
-        current_version,
-        install_kind,
-        release,
-    ))
+    Ok(build_candidate_from_release(current_version, release))
 }
 
 fn build_candidate_from_release(
     current_version: &str,
-    install_kind: InstallKind,
     release: GitHubRelease,
 ) -> VerifiedCandidate {
     let latest_version = normalize_version_str(&release.tag_name);
@@ -625,7 +570,7 @@ fn build_candidate_from_release(
         .filter(|u| u.starts_with(REPO_URL))
         .unwrap_or_else(|| RELEASES_URL.to_string());
 
-    let matched_asset = select_release_asset(&release.assets, &latest_version, install_kind);
+    let matched_asset = select_release_asset(&release.assets);
     let sha256_asset = select_sha256_asset(&release.assets);
 
     let can_install = has_update && matched_asset.is_some() && sha256_asset.is_some();
@@ -645,7 +590,6 @@ fn build_candidate_from_release(
             current_version: normalize_version_str(current_version),
             latest_version,
             has_update,
-            install_kind,
             published_at,
             release_notes,
             release_url,
@@ -658,45 +602,18 @@ fn build_candidate_from_release(
     }
 }
 
-fn select_release_asset<'a>(
-    assets: &'a [GitHubAsset],
-    latest_version: &str,
-    install_kind: InstallKind,
-) -> Option<&'a GitHubAsset> {
-    let valid_assets = || {
-        assets.iter().filter(|a| {
-            is_valid_asset_filename(&a.name) && is_valid_download_url(&a.browser_download_url)
-        })
-    };
-
-    match install_kind {
-        InstallKind::Nsis => {
-            let exact = format!("MeloDesk_{latest_version}_x64-setup.exe");
-            valid_assets()
-                .find(|a| a.name == exact)
-                .or_else(|| valid_assets().find(|a| is_valid_nsis_fallback_name(&a.name)))
-        }
-        InstallKind::Portable => {
-            let exact = format!("MeloDesk_{latest_version}_x64-portable.exe");
-            valid_assets().find(|a| a.name == exact)
-        }
-    }
+fn select_release_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    assets.iter().find(|a| {
+        a.name == RELEASE_ASSET_NAME
+            && is_valid_asset_filename(&a.name)
+            && is_valid_download_url(&a.browser_download_url)
+    })
 }
 
 fn select_sha256_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
     assets.iter().find(|a| {
         a.name == SHA256SUMS_FILENAME && is_valid_download_url(&a.browser_download_url)
     })
-}
-
-fn is_valid_nsis_fallback_name(name: &str) -> bool {
-    if !is_valid_asset_filename(name) {
-        return false;
-    }
-    let Some(stem) = name.strip_suffix("-setup.exe") else {
-        return false;
-    };
-    stem.starts_with("MeloDesk_") && stem.len() > "MeloDesk_".len()
 }
 
 async fn fetch_expected_sha256(
@@ -736,7 +653,7 @@ async fn fetch_expected_sha256(
         .map_err(|_| AppError::user("무결성 검증 파일 형식이 올바르지 않습니다."))?;
 
     parse_sha256_sums(text, asset_name)
-        .ok_or_else(|| AppError::user("무결성 검증 파일에서 설치 파일 해시를 찾을 수 없습니다."))
+        .ok_or_else(|| AppError::user("무결성 검증 파일에서 실행 파일 해시를 찾을 수 없습니다."))
 }
 
 async fn stream_download_and_hash(
@@ -1163,58 +1080,52 @@ mod tests {
 
         let sums = format!(
             "\u{feff}# release checksums\n\
-             {other_hex}  MeloDesk_0.2.0_x64-portable.exe\r\n\
-             {valid_hex} *MeloDesk_0.2.0_x64-setup.exe\n\
-             {upper_hex}  ./MeloDesk_0.2.0_extra.exe\n"
+             {other_hex}  Other.exe\r\n\
+             {valid_hex} *MeloDesk.exe\n\
+             {upper_hex}  ./MeloDesk_extra.exe\n"
         );
 
-        let parsed_setup = parse_sha256_sums(&sums, "MeloDesk_0.2.0_x64-setup.exe").unwrap();
-        let expected_setup: [u8; 32] = hex::decode(&valid_hex).unwrap().try_into().unwrap();
-        assert!(constant_time_eq_32(&parsed_setup, &expected_setup));
+        let parsed_exe = parse_sha256_sums(&sums, RELEASE_ASSET_NAME).unwrap();
+        let expected_exe: [u8; 32] = hex::decode(&valid_hex).unwrap().try_into().unwrap();
+        assert!(constant_time_eq_32(&parsed_exe, &expected_exe));
 
-        let parsed_portable = parse_sha256_sums(&sums, "MeloDesk_0.2.0_x64-portable.exe").unwrap();
-        let expected_portable: [u8; 32] = hex::decode(&other_hex).unwrap().try_into().unwrap();
-        assert!(constant_time_eq_32(&parsed_portable, &expected_portable));
-        assert!(!constant_time_eq_32(&parsed_setup, &parsed_portable));
+        let parsed_other = parse_sha256_sums(&sums, "Other.exe").unwrap();
+        let expected_other: [u8; 32] = hex::decode(&other_hex).unwrap().try_into().unwrap();
+        assert!(constant_time_eq_32(&parsed_other, &expected_other));
+        assert!(!constant_time_eq_32(&parsed_exe, &parsed_other));
 
-        let parsed_extra = parse_sha256_sums(&sums, "MeloDesk_0.2.0_extra.exe").unwrap();
+        let parsed_extra = parse_sha256_sums(&sums, "MeloDesk_extra.exe").unwrap();
         let expected_extra: [u8; 32] = hex::decode(&upper_hex).unwrap().try_into().unwrap();
         assert!(constant_time_eq_32(&parsed_extra, &expected_extra));
 
         // Flip one bit -> must fail constant-time equality
-        let mut tampered = expected_setup;
+        let mut tampered = expected_exe;
         tampered[31] ^= 0x01;
-        assert!(!constant_time_eq_32(&parsed_setup, &tampered));
+        assert!(!constant_time_eq_32(&parsed_exe, &tampered));
 
         // Missing file, malformed hash, wrong length, conflicting duplicates -> None
-        assert_eq!(parse_sha256_sums(&sums, "MeloDesk_0.9.9_x64-setup.exe"), None);
+        assert_eq!(parse_sha256_sums(&sums, "Missing.exe"), None);
         assert_eq!(
-            parse_sha256_sums("notahash  MeloDesk_0.2.0_x64-setup.exe\n", "MeloDesk_0.2.0_x64-setup.exe"),
+            parse_sha256_sums("notahash  MeloDesk.exe\n", RELEASE_ASSET_NAME),
             None
         );
         assert_eq!(
             parse_sha256_sums(
-                &format!("{}  MeloDesk_0.2.0_x64-setup.exe\n", "a".repeat(63)),
-                "MeloDesk_0.2.0_x64-setup.exe"
+                &format!("{}  MeloDesk.exe\n", "a".repeat(63)),
+                RELEASE_ASSET_NAME
             ),
             None
         );
-        let conflict = format!(
-            "{valid_hex}  MeloDesk_0.2.0_x64-setup.exe\n{other_hex}  MeloDesk_0.2.0_x64-setup.exe\n"
-        );
-        assert_eq!(
-            parse_sha256_sums(&conflict, "MeloDesk_0.2.0_x64-setup.exe"),
-            None
-        );
+        let conflict = format!("{valid_hex}  MeloDesk.exe\n{other_hex}  MeloDesk.exe\n");
+        assert_eq!(parse_sha256_sums(&conflict, RELEASE_ASSET_NAME), None);
 
         // Path traversal target name rejected
-        assert_eq!(parse_sha256_sums(&sums, "../MeloDesk_0.2.0_x64-setup.exe"), None);
+        assert_eq!(parse_sha256_sums(&sums, "../MeloDesk.exe"), None);
     }
 
     #[test]
     fn url_and_filename_allowlist_rejects_untrusted_sources_and_traversal() {
-        assert!(is_valid_asset_filename("MeloDesk_0.2.0_x64-setup.exe"));
-        assert!(is_valid_asset_filename("MeloDesk_0.2.0_x64-portable.exe"));
+        assert!(is_valid_asset_filename(RELEASE_ASSET_NAME));
         assert!(is_valid_asset_filename("SHA256SUMS.txt"));
 
         assert!(!is_valid_asset_filename(""));
@@ -1228,7 +1139,7 @@ mod tests {
         assert!(!is_valid_asset_filename("bad\0name.exe"));
 
         assert!(is_valid_download_url(
-            "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk_0.2.0_x64-setup.exe"
+            "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk.exe"
         ));
         assert!(is_valid_download_url(
             "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/SHA256SUMS.txt"
@@ -1236,13 +1147,13 @@ mod tests {
 
         // Reject HTTP, wrong repo, traversal, encoded traversal, extra path depth, ports, userinfo
         assert!(!is_valid_download_url(
-            "http://github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk_0.2.0_x64-setup.exe"
+            "http://github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk.exe"
         ));
         assert!(!is_valid_download_url(
-            "https://github.com/other/MeloDesk/releases/download/v0.2.0/MeloDesk_0.2.0_x64-setup.exe"
+            "https://github.com/other/MeloDesk/releases/download/v0.2.0/MeloDesk.exe"
         ));
         assert!(!is_valid_download_url(
-            "https://evil-github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk_0.2.0_x64-setup.exe"
+            "https://evil-github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk.exe"
         ));
         assert!(!is_valid_download_url(
             "https://github.com/maynut02/MeloDesk/releases/download/../../other/repo/evil.exe"
@@ -1254,34 +1165,11 @@ mod tests {
             "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/nested/file.exe"
         ));
         assert!(!is_valid_download_url(
-            "https://github.com:4430/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk_0.2.0_x64-setup.exe"
+            "https://github.com:4430/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk.exe"
         ));
         assert!(!is_valid_download_url(
-            "https://user@github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk_0.2.0_x64-setup.exe"
+            "https://user@github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk.exe"
         ));
-    }
-
-    #[test]
-    fn detect_install_kind_distinguishes_nsis_and_portable() {
-        let unique = format!(
-            "melodesk_install_kind_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let dir = std::env::temp_dir().join(unique);
-        fs::create_dir_all(&dir).unwrap();
-
-        assert_eq!(detect_install_kind_in_dir(&dir), InstallKind::Portable);
-
-        let uninstaller = dir.join("uninstall.exe");
-        fs::write(&uninstaller, b"stub").unwrap();
-        assert_eq!(detect_install_kind_in_dir(&dir), InstallKind::Nsis);
-
-        let _ = fs::remove_file(&uninstaller);
-        let _ = fs::remove_dir(&dir);
     }
 
     #[test]
@@ -1294,33 +1182,36 @@ mod tests {
             html_url: Some("https://github.com/maynut02/MeloDesk/releases/tag/v0.2.0".to_string()),
             assets: vec![
                 GitHubAsset {
-                    name: "MeloDesk_0.2.0_x64-setup.exe".to_string(),
-                    size: Some(12_345_678),
-                    browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk_0.2.0_x64-setup.exe".to_string(),
+                    name: "OtherFile.exe".to_string(),
+                    size: Some(9_999_999),
+                    browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/OtherFile.exe".to_string(),
                 },
                 GitHubAsset {
-                    name: "MeloDesk_0.2.0_x64-portable.exe".to_string(),
-                    size: Some(11_000_000),
-                    browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk_0.2.0_x64-portable.exe".to_string(),
+                    name: RELEASE_ASSET_NAME.to_string(),
+                    size: Some(13_500_000),
+                    browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk.exe".to_string(),
                 },
                 GitHubAsset {
                     name: "SHA256SUMS.txt".to_string(),
-                    size: Some(256),
+                    size: Some(128),
                     browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/SHA256SUMS.txt".to_string(),
                 },
             ],
         };
 
-        let nsis = build_candidate_from_release("0.1.0", InstallKind::Nsis, release);
-        assert!(nsis.result.has_update);
-        assert!(nsis.result.can_install);
-        assert_eq!(nsis.result.latest_version, "0.2.0");
+        let candidate = build_candidate_from_release("0.1.0", release);
+        assert!(candidate.result.has_update);
+        assert!(candidate.result.can_install);
+        assert_eq!(candidate.result.latest_version, "0.2.0");
         assert_eq!(
-            nsis.result.asset_name.as_deref(),
-            Some("MeloDesk_0.2.0_x64-setup.exe")
+            candidate.result.asset_name.as_deref(),
+            Some(RELEASE_ASSET_NAME)
         );
-        assert_eq!(nsis.result.asset_size, Some(12_345_678));
-        assert_eq!(nsis.result.release_notes.chars().count(), MAX_RELEASE_NOTES_CHARS);
+        assert_eq!(candidate.result.asset_size, Some(13_500_000));
+        assert_eq!(
+            candidate.result.release_notes.chars().count(),
+            MAX_RELEASE_NOTES_CHARS
+        );
 
         // Missing SHA256SUMS.txt disables can_install
         let no_sums_release = GitHubRelease {
@@ -1329,16 +1220,40 @@ mod tests {
             body: None,
             html_url: Some("https://evil.example/release".to_string()),
             assets: vec![GitHubAsset {
-                name: "MeloDesk_0.2.0_x64-portable.exe".to_string(),
-                size: Some(11_000_000),
-                browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk_0.2.0_x64-portable.exe".to_string(),
+                name: RELEASE_ASSET_NAME.to_string(),
+                size: Some(13_500_000),
+                browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk.exe".to_string(),
             }],
         };
-        let portable = build_candidate_from_release("0.1.0", InstallKind::Portable, no_sums_release);
-        assert!(portable.result.has_update);
-        assert!(!portable.result.can_install);
+        let no_sums = build_candidate_from_release("0.1.0", no_sums_release);
+        assert!(no_sums.result.has_update);
+        assert!(!no_sums.result.can_install);
         // Untrusted html_url falls back to RELEASES_URL
-        assert_eq!(portable.result.release_url, RELEASES_URL);
+        assert_eq!(no_sums.result.release_url, RELEASES_URL);
+
+        // Unrecognized asset name is ignored and disables can_install
+        let wrong_asset_release = GitHubRelease {
+            tag_name: "v0.2.0".to_string(),
+            published_at: None,
+            body: None,
+            html_url: None,
+            assets: vec![
+                GitHubAsset {
+                    name: "OtherApp.exe".to_string(),
+                    size: Some(10_000_000),
+                    browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/OtherApp.exe".to_string(),
+                },
+                GitHubAsset {
+                    name: "SHA256SUMS.txt".to_string(),
+                    size: Some(128),
+                    browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.2.0/SHA256SUMS.txt".to_string(),
+                },
+            ],
+        };
+        let wrong_asset = build_candidate_from_release("0.1.0", wrong_asset_release);
+        assert!(wrong_asset.result.has_update);
+        assert!(!wrong_asset.result.can_install);
+        assert_eq!(wrong_asset.result.asset_name, None);
     }
 
     #[test]
@@ -1354,15 +1269,15 @@ mod tests {
         let dir = std::env::temp_dir().join(unique);
         fs::create_dir_all(&dir).unwrap();
 
-        let fake_exe = dir.join("melodesk.exe");
+        let fake_exe = dir.join("MeloDesk.exe");
         let old_exe = old_exe_path(&fake_exe);
-        assert_eq!(old_exe, dir.join("melodesk.exe.old"));
+        assert_eq!(old_exe, dir.join("MeloDesk.exe.old"));
         fs::write(&old_exe, b"old").unwrap();
         cleanup_old_exe_for(&fake_exe);
         assert!(!old_exe.exists());
 
-        let part = dir.join("MeloDesk_0.2.0_x64-setup.exe.part");
-        let stale_exe = dir.join("MeloDesk_0.2.0_x64-setup.exe");
+        let part = dir.join("MeloDesk.exe.part");
+        let stale_exe = dir.join("MeloDesk.exe");
         let keep_txt = dir.join("keep.txt");
         fs::write(&part, b"partial").unwrap();
         fs::write(&stale_exe, b"exe").unwrap();
@@ -1381,13 +1296,12 @@ mod tests {
     fn update_progress_and_info_serialize_exact_camel_case_wire_contract() {
         let info = AppInfo {
             version: "0.1.0".to_string(),
-            install_kind: InstallKind::Nsis,
             repository_url: REPO_URL.to_string(),
             releases_url: RELEASES_URL.to_string(),
         };
         let info_json = serde_json::to_value(&info).unwrap();
         assert_eq!(info_json["version"], "0.1.0");
-        assert_eq!(info_json["installKind"], "nsis");
+        assert!(info_json.get("installKind").is_none());
         assert_eq!(info_json["repositoryUrl"], REPO_URL);
         assert_eq!(info_json["releasesUrl"], RELEASES_URL);
 
@@ -1432,15 +1346,5 @@ mod tests {
         }
         // Disarmed before drop -> stays locked during shutdown window
         assert!(InstallFlagGuard::try_acquire(&flag).is_none());
-    }
-
-    #[test]
-    fn nsis_fallback_matcher_accepts_melodesk_setup_and_rejects_untrusted_names() {
-        assert!(is_valid_nsis_fallback_name("MeloDesk_0.2.0_x64-setup.exe"));
-        assert!(is_valid_nsis_fallback_name("MeloDesk_0.2.0_ko-KR-setup.exe"));
-        assert!(!is_valid_nsis_fallback_name("MeloDesk_-setup.exe"));
-        assert!(!is_valid_nsis_fallback_name("OtherApp_0.2.0_x64-setup.exe"));
-        assert!(!is_valid_nsis_fallback_name("MeloDesk_0.2.0_x64-portable.exe"));
-        assert!(!is_valid_nsis_fallback_name("../MeloDesk_0.2.0-setup.exe"));
     }
 }

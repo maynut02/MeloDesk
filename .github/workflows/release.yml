@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Build Windows Installer & Portable Executable
+    name: Build Windows Executable
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -90,28 +90,20 @@ jobs:
       - name: Frontend lint
         run: npm run lint
 
-      - name: Build Tauri release and Windows NSIS installer
+      - name: Build Tauri release executable
         run: npm run tauri:build
 
       - name: Collect release assets and SHA-256 checksums
         shell: pwsh
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
           $outDir = "release-assets"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
-          if (-not $nsis) {
-            throw "NSIS installer not found under src-tauri/target/release/bundle/nsis/"
+          $exeSrc = "src-tauri/target/release/melodesk.exe"
+          if (-not (Test-Path $exeSrc)) {
+            throw "Release executable not found at $exeSrc"
           }
-          Copy-Item $nsis.FullName (Join-Path $outDir $nsis.Name) -Force
-
-          $portableSrc = "src-tauri/target/release/melodesk.exe"
-          if (-not (Test-Path $portableSrc)) {
-            throw "Portable executable not found at $portableSrc"
-          }
-          $portableName = "MeloDesk_${ver}_x64-portable.exe"
-          Copy-Item $portableSrc (Join-Path $outDir $portableName) -Force
+          Copy-Item $exeSrc (Join-Path $outDir "MeloDesk.exe") -Force
 
           $hashes = Get-ChildItem $outDir -File | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
@@ -127,7 +119,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
-          $ver = "${{ steps.meta.outputs.version }}"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
 
           $generatedNotes = ""
@@ -151,8 +142,7 @@ jobs:
           ## MeloDesk $tag (Windows x64)
 
           ### 다운로드 안내
-          - **설치 버전 (`MeloDesk_${ver}_x64-setup.exe`)**: 시작 메뉴·바로가기가 함께 등록되는 Windows NSIS 설치 프로그램 (한국어/영어 지원)
-          - **무설치 버전 (`MeloDesk_${ver}_x64-portable.exe`)**: 별도 설치 없이 바로 실행할 수 있는 단일 실행 파일
+          - **단일 실행 파일 (`MeloDesk.exe`)**: 별도 설치 없이 바로 실행할 수 있으며, 새 버전이 출시되면 앱 안에서 자동으로 감지해 바로 업데이트할 수 있습니다.
           - **무결성 검증 (`SHA256SUMS.txt`)**: 배포 파일의 SHA-256 해시 목록
 
           ### 요구 사항

@@ -1317,7 +1317,6 @@ mod tests {
         let app_info_json = serde_json::to_value(IpcResponse::ok(IpcData::AppInfo(
             updater::AppInfo {
                 version: "0.1.0".to_string(),
-                install_kind: updater::InstallKind::Portable,
                 repository_url: updater::REPO_URL.to_string(),
                 releases_url: updater::RELEASES_URL.to_string(),
             },
@@ -1325,7 +1324,7 @@ mod tests {
         .unwrap();
         assert_eq!(app_info_json["ok"], true);
         assert_eq!(app_info_json["value"]["version"], "0.1.0");
-        assert_eq!(app_info_json["value"]["installKind"], "portable");
+        assert!(app_info_json["value"].get("installKind").is_none());
         assert_eq!(app_info_json["value"]["repositoryUrl"], updater::REPO_URL);
         assert_eq!(app_info_json["value"]["releasesUrl"], updater::RELEASES_URL);
 
@@ -1334,11 +1333,10 @@ mod tests {
                 current_version: "0.1.0".to_string(),
                 latest_version: "0.2.0".to_string(),
                 has_update: true,
-                install_kind: updater::InstallKind::Nsis,
                 published_at: Some("2026-06-01T00:00:00Z".to_string()),
                 release_notes: "notes".to_string(),
                 release_url: updater::RELEASES_URL.to_string(),
-                asset_name: Some("MeloDesk_0.2.0_x64-setup.exe".to_string()),
+                asset_name: Some(updater::RELEASE_ASSET_NAME.to_string()),
                 asset_size: Some(1024),
                 can_install: true,
             },
@@ -1348,13 +1346,13 @@ mod tests {
         assert_eq!(update_json["value"]["currentVersion"], "0.1.0");
         assert_eq!(update_json["value"]["latestVersion"], "0.2.0");
         assert_eq!(update_json["value"]["hasUpdate"], true);
-        assert_eq!(update_json["value"]["installKind"], "nsis");
+        assert!(update_json["value"].get("installKind").is_none());
         assert_eq!(update_json["value"]["publishedAt"], "2026-06-01T00:00:00Z");
         assert_eq!(update_json["value"]["releaseNotes"], "notes");
         assert_eq!(update_json["value"]["releaseUrl"], updater::RELEASES_URL);
         assert_eq!(
             update_json["value"]["assetName"],
-            "MeloDesk_0.2.0_x64-setup.exe"
+            updater::RELEASE_ASSET_NAME
         );
         assert_eq!(update_json["value"]["assetSize"], 1024);
         assert_eq!(update_json["value"]["canInstall"], true);

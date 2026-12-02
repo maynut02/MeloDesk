@@ -85,13 +85,9 @@ export type AirPlayState = {
   error: string | null;
 };
 
-/** 앱 설치 형태 (NSIS 설치 버전 또는 포터블 단일 실행 파일) */
-export type AppInstallKind = "nsis" | "portable";
-
-/** 앱 버전·설치 형태·저장소 링크 */
+/** 앱 버전·저장소 링크 */
 export type AppInfo = {
   version: string;
-  installKind: AppInstallKind;
   repositoryUrl: string;
   releasesUrl: string;
 };
@@ -101,7 +97,6 @@ export type UpdateCheckResult = {
   currentVersion: string;
   latestVersion: string;
   hasUpdate: boolean;
-  installKind: AppInstallKind;
   publishedAt: string | null;
   releaseNotes: string;
   releaseUrl: string;

@@ -723,8 +723,6 @@ function AboutSubView() {
     : updateInfo
       ? `v${updateInfo.currentVersion}`
       : "버전 확인 중";
-  const installKind = appInfo?.installKind ?? updateInfo?.installKind ?? null;
-  const installKindLabel = installKind === "nsis" ? "설치 버전" : installKind === "portable" ? "포터블" : null;
   const repoUrl = appInfo?.repositoryUrl ?? FALLBACK_REPOSITORY_URL;
   const releasesUrl = appInfo?.releasesUrl ?? FALLBACK_RELEASES_URL;
 
@@ -744,7 +742,6 @@ function AboutSubView() {
             <span className={styles.aboutAppName}>MeloDesk</span>
             <span className={styles.aboutVersion}>{versionText}</span>
           </div>
-          {installKindLabel ? <span className={styles.aboutBadge}>{installKindLabel}</span> : null}
         </div>
       </div>
 

@@ -5,7 +5,6 @@ import { showToast } from "./toast";
 
 export type {
   AppInfo,
-  AppInstallKind,
   UpdateCheckResult,
   UpdateProgress,
   UpdateProgressStage,
@@ -76,7 +75,7 @@ function isBusyTransfer(status: UpdaterStatus): boolean {
   return status === "downloading" || status === "verifying" || status === "installing";
 }
 
-/** 앱 버전·설치 형태·저장소 링크를 백엔드에서 한 번만 지연 조회한다(네트워크 요청 없음). */
+/** 앱 버전·저장소 링크를 백엔드에서 한 번만 지연 조회한다(네트워크 요청 없음). */
 export function loadAppInfo(): Promise<AppInfo | null> {
   if (snapshot.appInfo) return Promise.resolve(snapshot.appInfo);
   if (appInfoInFlight) return appInfoInFlight;

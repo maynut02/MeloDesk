@@ -17,13 +17,12 @@ Windows용 경량 YouTube Music 데스크톱 플레이어입니다. Tauri v2와 
 | :---: | :---: |
 | ![MeloDesk 확장 재생 및 싱크 가사 화면](./assets/screenshots/player-lyrics.webp) | ![MeloDesk 플로팅 미니 플레이어 및 분리형 재생목록](./assets/screenshots/mini-player.webp) |
 
-## 다운로드 및 설치
+## 다운로드 및 실행
 
-[Releases 페이지](https://github.com/maynut02/MeloDesk/releases/latest)에서 GitHub Actions로 자동 빌드된 Windows x64 배포 파일을 받을 수 있습니다.
+[Releases 페이지](https://github.com/maynut02/MeloDesk/releases/latest)에서 GitHub Actions로 자동 빌드된 Windows x64 단일 실행 파일을 받을 수 있습니다.
 
-- **설치 버전 (`MeloDesk_<version>_x64-setup.exe`)**: 시작 메뉴·바로가기가 함께 등록되는 NSIS 설치 프로그램 (한국어/영어 지원)
-- **무설치 버전 (`MeloDesk_<version>_x64-portable.exe`)**: 별도 설치 없이 바로 실행할 수 있는 단일 실행 파일
-- **무결성 검증 (`SHA256SUMS.txt`)**: 각 배포 파일의 SHA-256 체크섬
+- **단일 실행 파일 (`MeloDesk.exe`)**: 별도 설치 없이 바로 실행할 수 있으며, 새 버전이 출시되면 앱 안에서 자동으로 감지·무결성 검증(SHA-256) 후 즉시 교체 업데이트할 수 있습니다.
+- **무결성 검증 (`SHA256SUMS.txt`)**: 배포 파일의 SHA-256 체크섬
 
 > **Windows SmartScreen 안내**: 별도의 상용 코드 서명 인증서 없이 GitHub Actions에서 오픈소스 소스 코드로부터 직접 빌드됩니다. 처음 실행 시 "Windows의 PC 보호" 안내가 표시되면 **추가 정보 → 실행**을 선택해 주세요.
 
@@ -51,7 +50,7 @@ Windows용 경량 YouTube Music 데스크톱 플레이어입니다. Tauri v2와 
   - 단일 인스턴스 잠금, 마지막 메인 창 및 미니 플레이어 위치·크기 기억
   - 닫기 시 시스템 트레이 숨김 및 사전 예열(pre-warmed) 커스텀 프레임리스 트레이 팝업 메뉴(`tray.html`)
   - 최소화·트레이 숨김 시 WebView2 `TrySuspend()` 저메모리 모드 전환으로 백그라운드 재생 유지
-  - 계층형 설정 메뉴(`AirPlay 출력`, `재생`(품질·평준화·EQ·크로스페이드·동적 목록), `계정`, `단축키`(`?` 키로 전체 단축키 안내 열기), `정보`) 및 앱 내 업데이트 확인·SHA-256 무결성 검증·자동 설치
+  - 계층형 설정 메뉴(`AirPlay 출력`, `재생`(품질·평준화·EQ·크로스페이드·동적 목록), `Google 계정`, `단축키`(`?` 키로 전체 단축키 안내 열기), `정보`) 및 앱 실행 시 자동 업데이트 감지·SHA-256 무결성 검증·인앱 자동 업데이트
   - 격리된 Google 로그인 WebView2 창 및 Windows DPAPI 암호화 쿠키 영구 저장
 
 ## 요구 사항
@@ -66,13 +65,7 @@ Windows용 경량 YouTube Music 데스크톱 플레이어입니다. Tauri v2와 
 npm install
 npm run tauri:dev      # 개발: Vite HMR + Tauri 실행 (F12로 개발자 도구)
 npm run build          # 타입 검사(tsc) 후 dist/에 프론트엔드 빌드
-npm run tauri:build    # 릴리즈 실행 파일 및 Windows NSIS 설치 프로그램 생성
-```
-
-설치 프로그램 없이 릴리즈 단일 실행 파일만 빌드할 때는 아래 명령을 사용합니다(`src-tauri/target/release/melodesk.exe` 생성).
-
-```bash
-npx tauri build --no-bundle
+npm run tauri:build    # 릴리즈 단일 실행 파일 생성 (src-tauri/target/release/melodesk.exe)
 ```
 
 코드 검증 명령:
@@ -93,7 +86,7 @@ npm run version:bump -- --check       # 5개 파일의 버전 일치 검증
 npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
 ```
 
-버전 변경을 커밋한 뒤 `git tag v<version> && git push origin main --tags`로 태그를 푸시하면 GitHub Actions(`.github/workflows/release.yml`)가 Windows NSIS 설치 버전·무설치 포터블 버전·`SHA256SUMS.txt` 및 자동 생성 변경 사항을 GitHub Releases에 게시합니다.
+버전 변경을 커밋한 뒤 `git tag v<version> && git push origin main --tags`로 태그를 푸시하면 GitHub Actions(`.github/workflows/release.yml`)가 단일 실행 파일(`MeloDesk.exe`)·`SHA256SUMS.txt` 및 자동 생성 변경 사항을 GitHub Releases에 게시합니다.
 
 앱 아이콘의 벡터 원본은 `assets/icon.svg`이며, 실제 앱·트레이 아이콘(`src-tauri/icons/icon.ico`)은 이 파일에서 생성합니다.
 
@@ -103,7 +96,7 @@ npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
 | --- | --- |
 | `src-tauri/src/lib.rs` | Tauri v2 앱 초기화, 단일 인스턴스 잠금, 커스텀 프레임리스 창(`#12141c`, 최소 480×600), HTTP 보안 리다이렉트 정책, 닫기 시 트레이 전환 |
 | `src-tauri/src/ipc.rs` | IPC 디스패처(`ipc_call`) — 곡·가사·YouTube Music·보관함·오디오·AirPlay·계정·업데이트·창 제어 채널의 인자 검증 및 `{ ok, value \| error }` 반환 |
-| `src-tauri/src/updater.rs` | GitHub Releases 최신 버전 확인, `SHA256SUMS.txt` 상수 시간 무결성 검증 및 NSIS/포터블 앱 내 업데이트 설치 |
+| `src-tauri/src/updater.rs` | GitHub Releases 최신 버전 확인, `SHA256SUMS.txt` 상수 시간 무결성 검증 및 단일 실행 파일 인앱 자동 교체 업데이트 |
 | `src-tauri/src/window_mode.rs` | 메인 창 ↔ 플로팅 미니 플레이어(`mini-player`) 전환, 분리형 `mini-queue` 위/아래 자동 배치·동기화, `window_state.json` 메인/미니 창 좌표·크기 저장 |
 | `src-tauri/src/mini_backdrop.rs` | Windows 11 네이티브 `Windows.UI.Composition` + D2D1 Gaussian Blur 배경(미니 플레이어 알약·큐 패널) |
 | `src-tauri/src/account.rs` | 격리된 Google 로그인 WebView2 창, Windows DPAPI 암호화 쿠키 영구 저장(`account_cookies.dat`) 및 로그아웃 세션 정리 |
@@ -134,7 +127,7 @@ MeloDesk 자체의 원격 텔레메트리·분석·크래시 리포팅 서버는
 | **LRCLIB** | `lrclib.net` | 가사 검색 및 조회 시 곡 제목·아티스트·검색어 전송 (`User-Agent: MeloDesk/0.1.0`, Google 계정 쿠키 미전송) |
 | **NetEase Cloud Music** | `music.163.com` | 가사 검색 창에서 검색 시 병렬 조회(검색어 및 곡 ID 전송, Google 계정 쿠키 미전송) |
 | **QQ Music** | `c.y.qq.com` | 가사 검색 창에서 검색 시 병렬 조회(검색어 및 곡 ID 전송, Google 계정 쿠키 미전송) |
-| **GitHub Releases (앱 업데이트)** | `api.github.com`, `github.com`, `*.githubusercontent.com` | 사용자가 설정의 `정보` 메뉴에서 앱 업데이트를 확인하거나 설치할 때만 접속합니다(최신 릴리즈 정보·`SHA256SUMS.txt`·업데이트 파일 다운로드, Google 계정 쿠키 미전송). |
+| **GitHub Releases (앱 업데이트)** | `api.github.com`, `github.com`, `*.githubusercontent.com` | 앱 실행 시 1회 백그라운드 또는 설정의 `정보` 메뉴에서 최신 릴리즈를 확인하고, 사용자가 업데이트를 요청하면 `SHA256SUMS.txt`와 `MeloDesk.exe`를 다운로드합니다(Google 계정 쿠키 미전송). |
 | **선택적 로컬 `yt-dlp` 폴백** | 사용자 PC에 설치된 `yt-dlp` 실행 파일 (선택) | 내장 스트림 해석이 실패하고 PC에 `yt-dlp`가 설치된 경우에만 보조 실행됩니다. 로그인된 쿠키가 필요하면 `%LOCALAPPDATA%\MeloDesk`에 임시 Netscape 쿠키 파일을 생성해 전달하며, 실행 종료 즉시 자동 삭제합니다. |
 | **AirPlay 2 (로컬 LAN)** | 동일 로컬 네트워크(LAN) 내 기기 | mDNS/DNS-SD 탐색, HAP/RTSP, PTP/NTP, 암호화 RTP 오디오 송출, DACP 원격 제어를 로컬 네트워크 내부에서만 수행합니다. |
 
