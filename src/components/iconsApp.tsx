@@ -439,11 +439,34 @@ export function NormalizeIcon(props: IconProps) {
   );
 }
 
-/** 초승달 (outline). 설정의 취침 타이머 항목에 쓴다. */
-export function MoonIcon(props: IconProps) {
+/** 재생 원형 (outline). 설정의 재생 카테고리 항목에 쓴다. */
+export function PlaybackIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <path d="M12.5 9.8 A5.25 5.25 0 1 1 6.2 3.5 A4.1 4.1 0 0 0 12.5 9.8 Z" />
+      <circle cx="8" cy="8" r="6" />
+      <path d="M6.75 5.6 L10.75 8 L6.75 10.4 Z" />
+    </Icon>
+  );
+}
+
+/** 다운로드 (outline). 앱 업데이트 설치 버튼에 쓴다. */
+export function DownloadIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M8 2.5 V10.25" />
+      <path d="M5 7.5 L8 10.5 L11 7.5" />
+      <path d="M2.75 11.25 V12 A1.5 1.5 0 0 0 4.25 13.5 H11.75 A1.5 1.5 0 0 0 13.25 12 V11.25" />
+    </Icon>
+  );
+}
+
+/** 외부 링크 (outline). GitHub 저장소·릴리즈 노트 항목에 쓴다. */
+export function ExternalLinkIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M12.75 8.75 V12 A1.5 1.5 0 0 1 11.25 13.5 H4 A1.5 1.5 0 0 1 2.5 12 V4.75 A1.5 1.5 0 0 1 4 3.25 H7.25" />
+      <path d="M9.75 2.5 H13.5 V6.25" />
+      <line x1="7.5" y1="8.5" x2="13.5" y2="2.5" />
     </Icon>
   );
 }

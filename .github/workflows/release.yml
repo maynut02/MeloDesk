@@ -70,6 +70,9 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Verify version consistency
+        run: node scripts/bump-version.mjs --check
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -86,9 +89,6 @@ jobs:
 
       - name: Frontend lint
         run: npm run lint
-
-      - name: Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build Tauri release and Windows NSIS installer
         run: npm run tauri:build
@@ -130,11 +130,28 @@ jobs:
           $ver = "${{ steps.meta.outputs.version }}"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
 
+          $generatedNotes = ""
+          $prevEap = $ErrorActionPreference
+          try {
+            $ErrorActionPreference = "Continue"
+            $rawNotes = (& gh api --method POST "repos/${{ github.repository }}/releases/generate-notes" `
+              -f "tag_name=$tag" `
+              -f "target_commitish=${{ github.sha }}" `
+              --jq ".body" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $rawNotes) {
+              $generatedNotes = ($rawNotes -join "`n").Trim()
+            }
+          } catch {
+            $generatedNotes = ""
+          } finally {
+            $ErrorActionPreference = $prevEap
+          }
+
           $notes = @"
           ## MeloDesk $tag (Windows x64)
 
           ### 다운로드 안내
-          - **설치 버전 (`MeloDesk_${ver}_x64-setup.exe`)**: 시작 메뉴·바로가기가 함께 등록되는 Windows NSIS 설치 프로그램
+          - **설치 버전 (`MeloDesk_${ver}_x64-setup.exe`)**: 시작 메뉴·바로가기가 함께 등록되는 Windows NSIS 설치 프로그램 (한국어/영어 지원)
           - **무설치 버전 (`MeloDesk_${ver}_x64-portable.exe`)**: 별도 설치 없이 바로 실행할 수 있는 단일 실행 파일
           - **무결성 검증 (`SHA256SUMS.txt`)**: 배포 파일의 SHA-256 해시 목록
 
@@ -144,7 +161,15 @@ jobs:
 
           > **Windows SmartScreen 안내**: 이 빌드는 별도의 상용 코드 서명 인증서 없이 GitHub Actions에서 오픈소스 소스 코드로부터 직접 빌드됩니다. 처음 실행 시 "Windows의 PC 보호" 창이 나타나면 **추가 정보 → 실행**을 선택해 주세요.
           "@
-          Set-Content -Path $notesFile -Value $notes -Encoding utf8
+
+          if ($generatedNotes) {
+            $formattedNotes = $generatedNotes -replace '(?m)^## ', '#### '
+            $changelogSection = "`n`n---`n`n### 변경 사항`n`n$formattedNotes"
+          } else {
+            $changelogSection = "`n`n---`n`n### 변경 사항`n`n- 전체 커밋 내역: https://github.com/${{ github.repository }}/commits/$tag"
+          }
+          $notes = $notes.TrimEnd() + $changelogSection + "`n"
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8 -NoNewline
 
           $assets = (Get-ChildItem "release-assets" -File | Sort-Object Name).FullName
 

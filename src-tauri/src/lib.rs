@@ -21,6 +21,7 @@ mod songs;
 pub mod suspend;
 mod track_info;
 pub mod tray;
+pub mod updater;
 pub mod window_mode;
 
 use account::{AccountManager, ACCOUNT_CHANGED_EVENT};
@@ -41,6 +42,7 @@ use std::sync::{Arc, Mutex};
 use suspend::{configure_main_webview, SuspendController};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 use tray::TrayController;
+use updater::UpdateManager;
 use window_mode::{
     is_window_visible_on_monitors, load_window_state, save_window_state, WindowModeController,
     MINI_QUEUE_WINDOW_LABEL, MINI_WINDOW_LABEL, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
@@ -247,6 +249,8 @@ pub fn run() {
             }
         }))
         .setup(|app| {
+            updater::cleanup_after_update();
+
             let data_dir = resolve_app_data_dir(app);
             std::fs::create_dir_all(&data_dir)?;
 
@@ -267,6 +271,7 @@ pub fn run() {
             let search = Arc::new(SearchService::new(yt.clone()));
             let suspend = SuspendController::new();
             let tray = TrayController::new();
+            let updater = UpdateManager::new();
             let window_state_path = data_dir.join(WINDOW_STATE_FILE);
             let restored_state = load_window_state(&window_state_path);
             let restore_maximized = restored_state.is_some_and(|s| s.maximized);
@@ -564,6 +569,7 @@ pub fn run() {
                 suspend,
                 tray,
                 window_mode,
+                updater,
             });
 
             Ok(())

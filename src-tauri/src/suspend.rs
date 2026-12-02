@@ -6,8 +6,33 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use url::Url;
 
 const EXTERNAL_HOSTS: &[&str] = &["www.youtube.com", "music.youtube.com", "lrclib.net"];
+const GITHUB_HOST: &str = "github.com";
+const GITHUB_REPO_OWNER: &str = "maynut02";
+const GITHUB_REPO_NAME: &str = "MeloDesk";
 
-fn is_safe_external_url(raw: &str) -> Option<String> {
+fn is_allowed_github_repo_path(path: &str) -> bool {
+    let mut segments = path.split('/').skip(1);
+    let Some(owner) = segments.next() else {
+        return false;
+    };
+    let Some(repo) = segments.next() else {
+        return false;
+    };
+    if !owner.eq_ignore_ascii_case(GITHUB_REPO_OWNER)
+        || !repo.eq_ignore_ascii_case(GITHUB_REPO_NAME)
+    {
+        return false;
+    }
+    for seg in segments {
+        let lower = seg.to_ascii_lowercase();
+        if seg == ".." || lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn is_safe_external_url(raw: &str) -> Option<String> {
     if raw.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
@@ -20,7 +45,9 @@ fn is_safe_external_url(raw: &str) -> Option<String> {
         return None;
     }
     let host = url.host_str()?;
-    if !EXTERNAL_HOSTS.contains(&host) {
+    let allowed = EXTERNAL_HOSTS.contains(&host)
+        || (host.eq_ignore_ascii_case(GITHUB_HOST) && is_allowed_github_repo_path(url.path()));
+    if !allowed {
         return None;
     }
     let canonical = url.as_str();
@@ -31,17 +58,17 @@ fn is_safe_external_url(raw: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn open_external_url(url: &str) {
+pub(crate) fn open_external_url(url: &str) -> bool {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows_core::{w, HSTRING};
 
     let Some(canonical) = is_safe_external_url(url) else {
-        return;
+        return false;
     };
     unsafe {
         let wide = HSTRING::from(canonical);
-        ShellExecuteW(
+        let result = ShellExecuteW(
             None,
             w!("open"),
             &wide,
@@ -49,7 +76,28 @@ fn open_external_url(url: &str) {
             None,
             SW_SHOWNORMAL,
         );
+        (result.0 as usize) > 32
     }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn open_external_url(url: &str) -> bool {
+    let Some(canonical) = is_safe_external_url(url) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(&canonical);
+        c
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&canonical);
+        c
+    };
+    cmd.spawn().is_ok()
 }
 
 /// Applies common WebView2 hardening shared by main, login, and tray windows:
@@ -571,5 +619,64 @@ mod tests {
         assert_eq!(is_safe_external_url("http://www.youtube.com/watch"), None);
         assert_eq!(is_safe_external_url("https://user@www.youtube.com/watch"), None);
         assert_eq!(is_safe_external_url("https://evil.example.com/"), None);
+    }
+
+    #[test]
+    fn safe_external_url_allows_melodesk_github_repo_and_rejects_other_github_paths() {
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk").as_deref(),
+            Some("https://github.com/maynut02/MeloDesk")
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk/").as_deref(),
+            Some("https://github.com/maynut02/MeloDesk/")
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk/releases").as_deref(),
+            Some("https://github.com/maynut02/MeloDesk/releases")
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk/releases/tag/v0.2.0")
+                .as_deref(),
+            Some("https://github.com/maynut02/MeloDesk/releases/tag/v0.2.0")
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/melodesk/issues").as_deref(),
+            Some("https://github.com/maynut02/melodesk/issues")
+        );
+
+        // Other GitHub repositories, prefix lookalikes, traversal, and non-HTTPS must be rejected.
+        assert_eq!(is_safe_external_url("https://github.com/"), None);
+        assert_eq!(is_safe_external_url("https://github.com/maynut02"), None);
+        assert_eq!(is_safe_external_url("https://github.com/maynut02/other"), None);
+        assert_eq!(is_safe_external_url("https://github.com/other/MeloDesk"), None);
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk-evil"),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk/../other"),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk/%2e%2e/other"),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk/releases%2f.."),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("http://github.com/maynut02/MeloDesk"),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com:4430/maynut02/MeloDesk"),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("https://evil-github.com/maynut02/MeloDesk"),
+            None
+        );
     }
 }

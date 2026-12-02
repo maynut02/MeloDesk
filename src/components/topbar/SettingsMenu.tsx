@@ -1,6 +1,7 @@
 import { memo, useCallback, useRef, useState, type ComponentType } from "react";
 import button from "@/components/Button.module.css";
 import { SettingsIcon } from "@/components/icons";
+import { loadAppInfo } from "@/lib/updater";
 import { useMorphDuration } from "./morphDuration";
 import type { SettingsMenuViewsProps, SettingsSub } from "./SettingsMenuViews";
 import { useDrilldown } from "./useDrilldown";
@@ -33,7 +34,7 @@ function loadSettingsViews(): Promise<ViewsModule> {
  * 열릴 때는 준비된 뷰를 같은 커밋에 마운트해 드릴다운·모핑 첫 프레임 측정과 정확히 맞춘다.
  */
 export const SettingsMenu = memo(function SettingsMenu() {
-  const [sub, setSub] = useState<SettingsSub>("quality");
+  const [sub, setSub] = useState<SettingsSub>("playback");
   const { open, setOpen, rootRef, buttonRef, menuId, onMenuKeyDown } = useMenu();
   const { viewportRef, onKeyDown, drill } = useDrilldown(open, onMenuKeyDown);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -43,6 +44,7 @@ export const SettingsMenu = memo(function SettingsMenu() {
   const close = useCallback(() => setOpen(false), [setOpen]);
   const prefetch = useCallback(() => {
     void loadSettingsViews().catch(() => {});
+    void loadAppInfo();
   }, []);
 
   const toggle = useCallback(() => {
@@ -50,6 +52,7 @@ export const SettingsMenu = memo(function SettingsMenu() {
       setOpen(false);
       return;
     }
+    void loadAppInfo();
     const loaded = cachedViews;
     if (loaded) {
       setViews((current) => current ?? loaded);

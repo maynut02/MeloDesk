@@ -1,4 +1,4 @@
-import { useEffect, type CSSProperties, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
+import { useEffect, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import button from "@/components/Button.module.css";
 import {
   AirPlayDeviceIcon,
@@ -9,10 +9,13 @@ import {
   ChevronRightIcon,
   ComputerIcon,
   CrossfadeIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  InfoIcon,
   KeyboardIcon,
   MixIcon,
-  MoonIcon,
   NormalizeIcon,
+  PlaybackIcon,
   RefreshIcon,
   SlidersIcon,
   UserIcon,
@@ -51,37 +54,39 @@ import {
   type CrossfadeSeconds,
   type EqBands,
 } from "@/lib/settings";
-import {
-  formatSleepRemaining,
-  setSleepTimer,
-  useSleepTimer,
-  type SleepTimerPreset,
-} from "@/lib/sleepTimer";
 import { showToast } from "@/lib/toast";
+import {
+  checkForUpdates,
+  FALLBACK_RELEASES_URL,
+  FALLBACK_REPOSITORY_URL,
+  formatBytesMb,
+  formatPublishedDate,
+  installAvailableUpdate,
+  openExternalUrl,
+  useUpdaterState,
+} from "@/lib/updater";
 import { revealOrder } from "./reveal";
 import type { Drilldown } from "./useDrilldown";
 import styles from "./TopBar.module.css";
 
-/** 하위 화면에 보일 것 */
-export type SettingsSub = "airplay" | "quality" | "eq" | "crossfade" | "sleep" | "account";
+/** 1단계 하위 화면에 보일 항목 */
+export type SettingsSub = "airplay" | "playback" | "account" | "about";
+
+/** 재생(1단계) 안의 2단계 하위 화면 */
+type PlaybackSub = "quality" | "eq" | "crossfade";
 
 const SUB_TITLES: Record<SettingsSub, string> = {
   airplay: "AirPlay 출력",
+  playback: "재생",
+  account: "YouTube Music 계정",
+  about: "정보",
+};
+
+const PLAYBACK_SUB_TITLES: Record<PlaybackSub, string> = {
   quality: "오디오 품질",
   eq: "이퀄라이저",
   crossfade: "크로스페이드",
-  sleep: "취침 타이머",
-  account: "YouTube Music 계정",
 };
-
-const SLEEP_OPTIONS: readonly { value: SleepTimerPreset; label: string }[] = [
-  { value: "off", label: "끄기" },
-  { value: 15, label: "15분 후" },
-  { value: 30, label: "30분 후" },
-  { value: 45, label: "45분 후" },
-  { value: 60, label: "60분 후" },
-  { value: "track", label: "현재 곡 끝나면 정지" },
-];
 
 function formatDb(value: number): string {
   const sign = value > 0 ? "+" : "";
@@ -122,6 +127,12 @@ function formatCrossfadeLabel(seconds: CrossfadeSeconds): string {
   return seconds === 0 ? "끄기" : `${seconds}초`;
 }
 
+function formatEqSummaryLabel(bands: EqBands): string {
+  const activeEqPreset = matchEqPreset(bands);
+  if (!activeEqPreset) return "사용자 지정";
+  return activeEqPreset.id === "flat" ? "평탄" : activeEqPreset.label;
+}
+
 function AirPlayMenuIcon() {
   const airplay = useAirPlayState();
   if (airplay.status === "connected" && airplay.activeSpeaker) {
@@ -141,6 +152,58 @@ function AirPlaySummary() {
     text = `${airplay.activeSpeaker.name} 연결 중…`;
   }
   return <span className={`${styles.itemDescription} ${styles.airplayMeta}`}>{text}</span>;
+}
+
+function PlaybackSummary() {
+  const audioQuality = useAudioQuality();
+  const eqBands = useEqBands();
+  const crossfadeSeconds = useCrossfadeSeconds();
+  const normalize = useNormalize();
+  const activeEqPreset = matchEqPreset(eqBands);
+  const parts: string[] = [AUDIO_QUALITY_LABELS[audioQuality]];
+  if (!activeEqPreset) {
+    parts.push("EQ 사용자 지정");
+  } else if (activeEqPreset.id !== "flat") {
+    parts.push(activeEqPreset.label);
+  }
+  if (crossfadeSeconds > 0) {
+    parts.push(`크로스페이드 ${crossfadeSeconds}초`);
+  }
+  if (normalize) {
+    parts.push("평준화");
+  }
+  return <span className={`${styles.itemDescription} ${styles.metaNumeric}`}>{parts.join(" · ")}</span>;
+}
+
+function AboutSummary() {
+  const { appInfo, status, updateInfo } = useUpdaterState();
+  const versionLabel = appInfo ? `v${appInfo.version}` : updateInfo ? `v${updateInfo.currentVersion}` : null;
+  let text: string;
+  if (status === "available" && updateInfo) {
+    text = versionLabel
+      ? `${versionLabel} · v${updateInfo.latestVersion} 업데이트 가능`
+      : `v${updateInfo.latestVersion} 업데이트 가능`;
+  } else if (status === "downloading" || status === "verifying" || status === "installing") {
+    text = "업데이트 진행 중…";
+  } else {
+    text = versionLabel ?? "버전 및 업데이트";
+  }
+  return <span className={`${styles.itemDescription} ${styles.metaNumeric}`}>{text}</span>;
+}
+
+function AboutRowEnd() {
+  const { status } = useUpdaterState();
+  const hasNotice =
+    status === "available" || status === "downloading" || status === "verifying" || status === "installing";
+  if (!hasNotice) {
+    return <ChevronRightIcon className={styles.itemEnd} />;
+  }
+  return (
+    <span className={`${styles.itemEnd} ${styles.itemEndGroup}`}>
+      <span className={styles.aboutDot} aria-hidden="true" />
+      <ChevronRightIcon className={styles.itemChevron} />
+    </span>
+  );
 }
 
 function AirPlaySubView() {
@@ -288,10 +351,10 @@ function NormalizeRow() {
     const next = !normalize;
     setNormalize(next);
     api.setNormalize(next).then(
-      () => showToast(next ? "볼륨 평준화가 켜졌습니다" : "볼륨 평준화가 꺼졌습니다"),
+      () => showToast(next ? "음량 평준화가 켜졌습니다" : "음량 평준화가 꺼졌습니다"),
       (error: unknown) => {
         setNormalize(!next);
-        showToast(apiErrorMessage(error, "볼륨 평준화 설정을 변경하지 못했습니다"));
+        showToast(apiErrorMessage(error, "음량 평준화 설정을 변경하지 못했습니다"));
       },
     );
   };
@@ -301,13 +364,12 @@ function NormalizeRow() {
       role="menuitemcheckbox"
       aria-checked={normalize}
       tabIndex={-1}
-      className={`${styles.item} ${styles.reveal}`}
-      style={revealOrder(2)}
+      className={styles.item}
       onClick={toggleNormalize}
     >
       <NormalizeIcon className={styles.itemIcon} />
       <span className={styles.itemText}>
-        <span className={styles.itemLabel}>볼륨 평준화</span>
+        <span className={styles.itemLabel}>음량 평준화</span>
         <span className={styles.itemDescription}>곡마다 다른 음량을 일정하게 맞춥니다.</span>
       </span>
       <span className={`${styles.switch} ${styles.itemEnd}`} aria-hidden="true" />
@@ -317,24 +379,12 @@ function NormalizeRow() {
 
 function EqSummary() {
   const eqBands = useEqBands();
-  const activeEqPreset = matchEqPreset(eqBands);
-  return <span className={styles.itemDescription}>{activeEqPreset ? activeEqPreset.label : "사용자 지정"}</span>;
+  return <span className={styles.itemDescription}>{formatEqSummaryLabel(eqBands)}</span>;
 }
 
 function CrossfadeSummary() {
   const crossfadeSeconds = useCrossfadeSeconds();
-  return <span className={styles.itemDescription}>{formatCrossfadeLabel(crossfadeSeconds)}</span>;
-}
-
-function SleepSummary() {
-  const sleep = useSleepTimer();
-  const summary =
-    sleep.mode === "off"
-      ? "꺼짐"
-      : sleep.mode === "track"
-        ? "현재 곡 끝나면"
-        : `${formatSleepRemaining(sleep.remainingSec)} 남음`;
-  return <span className={styles.itemDescription}>{summary}</span>;
+  return <span className={`${styles.itemDescription} ${styles.metaNumeric}`}>{formatCrossfadeLabel(crossfadeSeconds)}</span>;
 }
 
 function UpNextRow() {
@@ -345,8 +395,7 @@ function UpNextRow() {
       role="menuitemcheckbox"
       aria-checked={upNext}
       tabIndex={-1}
-      className={`${styles.item} ${styles.reveal}`}
-      style={revealOrder(5)}
+      className={styles.item}
       onClick={toggleUpNext}
     >
       <MixIcon className={styles.itemIcon} />
@@ -356,6 +405,67 @@ function UpNextRow() {
       </span>
       <span className={`${styles.switch} ${styles.itemEnd}`} aria-hidden="true" />
     </button>
+  );
+}
+
+function PlaybackSubView({
+  enterPlaybackSub,
+}: {
+  enterPlaybackSub: (which: PlaybackSub) => {
+    onClick: (event: MouseEvent<HTMLElement>) => void;
+    onKeyDown: (event: KeyboardEvent<HTMLElement>) => void;
+  };
+}) {
+  return (
+    <>
+      <button
+        {...enterPlaybackSub("quality")}
+        type="button"
+        role="menuitem"
+        aria-haspopup="menu"
+        tabIndex={-1}
+        className={styles.item}
+      >
+        <AudioWaveIcon className={styles.itemIcon} />
+        <span className={styles.itemText}>
+          <span className={styles.itemLabel}>오디오 품질</span>
+          <QualitySummary />
+        </span>
+        <ChevronRightIcon className={styles.itemEnd} />
+      </button>
+      <NormalizeRow />
+      <button
+        {...enterPlaybackSub("eq")}
+        type="button"
+        role="menuitem"
+        aria-haspopup="menu"
+        tabIndex={-1}
+        className={styles.item}
+      >
+        <SlidersIcon className={styles.itemIcon} />
+        <span className={styles.itemText}>
+          <span className={styles.itemLabel}>이퀄라이저</span>
+          <EqSummary />
+        </span>
+        <ChevronRightIcon className={styles.itemEnd} />
+      </button>
+      <button
+        {...enterPlaybackSub("crossfade")}
+        type="button"
+        role="menuitem"
+        aria-haspopup="menu"
+        tabIndex={-1}
+        className={styles.item}
+      >
+        <CrossfadeIcon className={styles.itemIcon} />
+        <span className={styles.itemText}>
+          <span className={styles.itemLabel}>크로스페이드</span>
+          <CrossfadeSummary />
+        </span>
+        <ChevronRightIcon className={styles.itemEnd} />
+      </button>
+      <UpNextRow />
+    </>
   );
 }
 
@@ -542,41 +652,7 @@ function CrossfadeSubView() {
             onClick={() => selectCrossfade(option)}
           >
             <span className={styles.itemText}>
-              <span className={styles.itemLabel}>{option.label}</span>
-            </span>
-            {selected ? <CheckIcon className={`${styles.itemEnd} ${styles.itemCheck}`} /> : null}
-          </button>
-        );
-      })}
-    </>
-  );
-}
-
-function SleepSubView() {
-  const sleep = useSleepTimer();
-  return (
-    <>
-      <p className={`${styles.itemDescription} ${styles.menuHelper}`}>
-        {sleep.mode === "timer"
-          ? `남은 시간 ${formatSleepRemaining(sleep.remainingSec)} · 시간이 되면 재생을 자동으로 멈춥니다.`
-          : sleep.mode === "track"
-            ? "현재 재생 중인 곡이 끝나면 자동으로 멈춥니다."
-            : "설정한 시간이 지나면 재생을 자동으로 멈춥니다."}
-      </p>
-      {SLEEP_OPTIONS.map((option) => {
-        const selected = sleep.preset === option.value;
-        return (
-          <button
-            key={String(option.value)}
-            type="button"
-            role="menuitemradio"
-            aria-checked={selected}
-            tabIndex={-1}
-            className={styles.item}
-            onClick={() => setSleepTimer(option.value)}
-          >
-            <span className={styles.itemText}>
-              <span className={styles.itemLabel}>{option.label}</span>
+              <span className={`${styles.itemLabel} ${styles.metaNumeric}`}>{option.label}</span>
             </span>
             {selected ? <CheckIcon className={`${styles.itemEnd} ${styles.itemCheck}`} /> : null}
           </button>
@@ -630,6 +706,229 @@ function AccountSubView({ onClose }: { onClose: () => void }) {
   );
 }
 
+function AboutSubView() {
+  const { appInfo, status, updateInfo, progress, error } = useUpdaterState();
+  const versionText = appInfo
+    ? `v${appInfo.version}`
+    : updateInfo
+      ? `v${updateInfo.currentVersion}`
+      : "버전 확인 중";
+  const installKind = appInfo?.installKind ?? updateInfo?.installKind ?? null;
+  const installKindLabel = installKind === "nsis" ? "설치 버전" : installKind === "portable" ? "포터블" : null;
+  const repoUrl = appInfo?.repositoryUrl ?? FALLBACK_REPOSITORY_URL;
+  const releasesUrl = appInfo?.releasesUrl ?? FALLBACK_RELEASES_URL;
+
+  const isChecking = status === "checking";
+  const isTransferring = status === "downloading" || status === "verifying" || status === "installing";
+
+  const transferLabel =
+    status === "verifying"
+      ? "무결성 확인 중…"
+      : status === "installing"
+        ? "업데이트 적용 중…"
+        : "다운로드 중…";
+
+  const rawPercent =
+    status === "verifying" || status === "installing"
+      ? 100
+      : progress?.percent !== null && progress?.percent !== undefined
+        ? Math.max(0, Math.min(100, progress.percent))
+        : progress?.totalBytes && progress.totalBytes > 0
+          ? Math.max(0, Math.min(100, (progress.downloadedBytes / progress.totalBytes) * 100))
+          : null;
+
+  const progressRatio = rawPercent !== null ? rawPercent / 100 : 0.16;
+  const progressCounter =
+    progress?.totalBytes && progress.totalBytes > 0
+      ? `${formatBytesMb(progress.downloadedBytes)} / ${formatBytesMb(progress.totalBytes)} MB · ${Math.round(rawPercent ?? 0)}%`
+      : rawPercent !== null
+        ? `${Math.round(rawPercent)}%`
+        : progress && progress.downloadedBytes > 0
+          ? `${formatBytesMb(progress.downloadedBytes)} MB`
+          : "";
+
+  const releaseDate = updateInfo ? formatPublishedDate(updateInfo.publishedAt) : null;
+  const releaseSize = updateInfo?.assetSize && updateInfo.assetSize > 0 ? `${formatBytesMb(updateInfo.assetSize)} MB` : null;
+  const releaseMetaParts = [releaseDate, releaseSize].filter((part): part is string => part !== null);
+  const releaseNotes = updateInfo?.releaseNotes.replace(/\r\n/g, "\n").trim() ?? "";
+
+  return (
+    <div className={styles.aboutPanel}>
+      <div className={styles.aboutCard}>
+        <div className={styles.aboutHead}>
+          <div className={styles.aboutIdentity}>
+            <span className={styles.aboutAppName}>MeloDesk</span>
+            <span className={styles.aboutVersion}>{versionText}</span>
+          </div>
+          {installKindLabel ? <span className={styles.aboutBadge}>{installKindLabel}</span> : null}
+        </div>
+        <p className={styles.aboutMeta}>YouTube Music 데스크톱 플레이어 · MIT License</p>
+      </div>
+
+      <div className={styles.aboutUpdate}>
+        {isTransferring ? (
+          <>
+            <div className={styles.aboutProgressBlock} aria-live="polite">
+              <div className={styles.aboutProgressHead}>
+                <span className={styles.aboutStatusText}>{transferLabel}</span>
+                {progressCounter ? <span className={styles.aboutProgressMetric}>{progressCounter}</span> : null}
+              </div>
+              <div
+                className={styles.aboutProgressTrack}
+                role="progressbar"
+                aria-label={transferLabel}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={rawPercent !== null ? Math.round(rawPercent) : undefined}
+              >
+                <span
+                  className={styles.aboutProgressFill}
+                  data-indeterminate={rawPercent === null ? "" : undefined}
+                  style={{ "--about-progress": progressRatio } as CSSProperties}
+                />
+              </div>
+            </div>
+            <button type="button" disabled className={`${button.pill} ${button.quiet} ${styles.aboutAction}`}>
+              <span>업데이트 확인</span>
+            </button>
+          </>
+        ) : status === "available" && updateInfo ? (
+          <>
+            <div className={styles.aboutReleaseHead}>
+              <span className={styles.aboutVersionPill}>v{updateInfo.latestVersion}</span>
+              <span className={styles.aboutStatusText}>새 버전이 있습니다</span>
+              {releaseMetaParts.length > 0 ? (
+                <span className={styles.aboutReleaseMeta}>{releaseMetaParts.join(" · ")}</span>
+              ) : null}
+            </div>
+            {releaseNotes ? (
+              <div
+                className={`${styles.aboutNotes} ${scrollFade.fade}`}
+                tabIndex={0}
+                aria-label="릴리즈 노트 미리보기"
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "ArrowDown" ||
+                    event.key === "ArrowUp" ||
+                    event.key === "PageDown" ||
+                    event.key === "PageUp"
+                  ) {
+                    event.stopPropagation();
+                  }
+                }}
+              >
+                <p className={styles.aboutNotesText}>{releaseNotes}</p>
+              </div>
+            ) : null}
+            <div className={styles.aboutActions}>
+              {updateInfo.canInstall ? (
+                <button
+                  type="button"
+                  className={`${button.pill} ${button.primary} ${styles.aboutAction}`}
+                  onClick={() => void installAvailableUpdate()}
+                >
+                  <DownloadIcon />
+                  <span>업데이트 설치</span>
+                </button>
+              ) : (
+                <p className={styles.aboutHint}>자동 설치 파일이 없어 GitHub에서 직접 내려받을 수 있습니다.</p>
+              )}
+              <div className={styles.aboutActionRow}>
+                <button
+                  type="button"
+                  className={`${button.pill} ${updateInfo.canInstall ? button.quiet : button.primary} ${styles.aboutActionCompact}`}
+                  onClick={() => void openExternalUrl(updateInfo.releaseUrl, "릴리즈 페이지를 열지 못했습니다")}
+                >
+                  <ExternalLinkIcon />
+                  <span>GitHub에서 보기</span>
+                </button>
+                <button
+                  type="button"
+                  className={`${button.pill} ${button.quiet} ${styles.aboutActionCompact}`}
+                  onClick={() => void checkForUpdates()}
+                >
+                  <span>업데이트 확인</span>
+                </button>
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
+            {status === "error" ? (
+              <p role="alert" className={styles.aboutError}>
+                {error ?? "업데이트를 확인하지 못했습니다."}
+              </p>
+            ) : status === "up-to-date" ? (
+              <p className={styles.aboutStatusRow} aria-live="polite">
+                <span className={styles.aboutStatusDot} data-status="ok" aria-hidden="true" />
+                <span className={styles.aboutStatusText}>최신 버전을 사용 중입니다</span>
+              </p>
+            ) : isChecking ? (
+              <p className={styles.aboutStatusRow} aria-live="polite">
+                <span className={styles.aboutStatusDot} data-status="busy" aria-hidden="true" />
+                <span className={styles.aboutStatusText}>새 버전을 확인하는 중…</span>
+              </p>
+            ) : (
+              <p className={styles.aboutHint}>GitHub Releases에서 새 버전을 확인합니다.</p>
+            )}
+            <div className={styles.aboutActions}>
+              <button
+                type="button"
+                disabled={isChecking}
+                className={`${button.pill} ${styles.aboutAction}`}
+                onClick={() => void checkForUpdates()}
+              >
+                <span>업데이트 확인</span>
+              </button>
+              {status === "error" && updateInfo?.releaseUrl ? (
+                <button
+                  type="button"
+                  className={`${button.pill} ${button.quiet} ${styles.aboutAction}`}
+                  onClick={() => void openExternalUrl(updateInfo.releaseUrl, "릴리즈 페이지를 열지 못했습니다")}
+                >
+                  <ExternalLinkIcon />
+                  <span>GitHub에서 보기</span>
+                </button>
+              ) : null}
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className={styles.airplayDivider} role="separator" />
+
+      <div className={styles.aboutLinks}>
+        <button
+          type="button"
+          role="menuitem"
+          tabIndex={-1}
+          className={styles.item}
+          onClick={() => void openExternalUrl(repoUrl, "GitHub 저장소를 열지 못했습니다")}
+        >
+          <span className={styles.itemText}>
+            <span className={styles.itemLabel}>GitHub 저장소</span>
+            <span className={styles.itemDescription}>소스 코드 및 이슈 제보</span>
+          </span>
+          <ExternalLinkIcon className={styles.itemEnd} />
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          tabIndex={-1}
+          className={styles.item}
+          onClick={() => void openExternalUrl(releasesUrl, "릴리즈 페이지를 열지 못했습니다")}
+        >
+          <span className={styles.itemText}>
+            <span className={styles.itemLabel}>릴리즈 노트</span>
+            <span className={styles.itemDescription}>전체 버전 변경 내역 보기</span>
+          </span>
+          <ExternalLinkIcon className={styles.itemEnd} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export type SettingsMenuViewsProps = {
   viewportRef: RefObject<HTMLDivElement | null>;
   drill: Drilldown;
@@ -639,15 +938,29 @@ export type SettingsMenuViewsProps = {
 };
 
 export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: SettingsMenuViewsProps) {
-  const enter = drill.enterProps(1);
+  const [playbackSub, setPlaybackSub] = useState<PlaybackSub>("quality");
+  const enter1 = drill.enterProps(1);
+  const enter2 = drill.enterProps(2);
+
   const enterSub = (which: SettingsSub) => ({
     onClick: (event: MouseEvent<HTMLElement>) => {
       setSub(which);
-      enter.onClick(event);
+      enter1.onClick(event);
     },
     onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
       if (event.key === "ArrowRight") setSub(which);
-      enter.onKeyDown(event);
+      enter1.onKeyDown(event);
+    },
+  });
+
+  const enterPlaybackSub = (which: PlaybackSub) => ({
+    onClick: (event: MouseEvent<HTMLElement>) => {
+      setPlaybackSub(which);
+      enter2.onClick(event);
+    },
+    onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+      if (event.key === "ArrowRight") setPlaybackSub(which);
+      enter2.onKeyDown(event);
     },
   });
 
@@ -657,7 +970,7 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
   };
 
   return (
-    /* 두 화면을 같은 자리에 겹쳐 두고, 보이지 않는 쪽은 옆으로 밀어 두고 inert로 막는다(useDrilldown). */
+    /* 세 단계 화면을 같은 자리에 겹쳐 두고, 보이지 않는 쪽은 옆으로 밀어 두고 inert로 막는다(useDrilldown). */
     <div ref={viewportRef} className={styles.menuViewport}>
       <div className={`${styles.menuView} ${scrollFade.fade}`} {...drill.view(0)}>
         <p className={`${styles.menuTitle} ${styles.reveal}`} style={revealOrder(0)} aria-hidden="true">
@@ -680,71 +993,21 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
           <ChevronRightIcon className={styles.itemEnd} />
         </button>
         <button
-          {...enterSub("quality")}
+          {...enterSub("playback")}
           type="button"
           role="menuitem"
           aria-haspopup="menu"
           tabIndex={-1}
           className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(1)}
+          style={revealOrder(2)}
         >
-          <AudioWaveIcon className={styles.itemIcon} />
+          <PlaybackIcon className={styles.itemIcon} />
           <span className={styles.itemText}>
-            <span className={styles.itemLabel}>오디오 품질</span>
-            <QualitySummary />
+            <span className={styles.itemLabel}>재생</span>
+            <PlaybackSummary />
           </span>
           <ChevronRightIcon className={styles.itemEnd} />
         </button>
-        <NormalizeRow />
-        <button
-          {...enterSub("eq")}
-          type="button"
-          role="menuitem"
-          aria-haspopup="menu"
-          tabIndex={-1}
-          className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(3)}
-        >
-          <SlidersIcon className={styles.itemIcon} />
-          <span className={styles.itemText}>
-            <span className={styles.itemLabel}>이퀄라이저</span>
-            <EqSummary />
-          </span>
-          <ChevronRightIcon className={styles.itemEnd} />
-        </button>
-        <button
-          {...enterSub("crossfade")}
-          type="button"
-          role="menuitem"
-          aria-haspopup="menu"
-          tabIndex={-1}
-          className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(4)}
-        >
-          <CrossfadeIcon className={styles.itemIcon} />
-          <span className={styles.itemText}>
-            <span className={styles.itemLabel}>크로스페이드</span>
-            <CrossfadeSummary />
-          </span>
-          <ChevronRightIcon className={styles.itemEnd} />
-        </button>
-        <button
-          {...enterSub("sleep")}
-          type="button"
-          role="menuitem"
-          aria-haspopup="menu"
-          tabIndex={-1}
-          className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(5)}
-        >
-          <MoonIcon className={styles.itemIcon} />
-          <span className={styles.itemText}>
-            <span className={styles.itemLabel}>취침 타이머</span>
-            <SleepSummary />
-          </span>
-          <ChevronRightIcon className={styles.itemEnd} />
-        </button>
-        <UpNextRow />
         <button
           {...enterSub("account")}
           type="button"
@@ -752,7 +1015,7 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
           aria-haspopup="menu"
           tabIndex={-1}
           className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(5)}
+          style={revealOrder(3)}
         >
           <UserIcon className={styles.itemIcon} />
           <span className={styles.itemText}>
@@ -767,7 +1030,7 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
           role="menuitem"
           tabIndex={-1}
           className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(5)}
+          style={revealOrder(4)}
           onClick={openShortcuts}
         >
           <KeyboardIcon className={styles.itemIcon} />
@@ -776,6 +1039,22 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
             <span className={styles.itemDescription}>재생·탐색 단축키 안내 보기</span>
           </span>
           <kbd className={`${styles.enterHint} ${styles.itemEnd}`}>?</kbd>
+        </button>
+        <button
+          {...enterSub("about")}
+          type="button"
+          role="menuitem"
+          aria-haspopup="menu"
+          tabIndex={-1}
+          className={`${styles.item} ${styles.reveal}`}
+          style={revealOrder(5)}
+        >
+          <InfoIcon className={styles.itemIcon} />
+          <span className={styles.itemText}>
+            <span className={styles.itemLabel}>정보</span>
+            <AboutSummary />
+          </span>
+          <AboutRowEnd />
         </button>
       </div>
 
@@ -788,16 +1067,33 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
         </div>
         {sub === "airplay" ? (
           <AirPlaySubView />
-        ) : sub === "quality" ? (
-          <QualitySubView />
-        ) : sub === "eq" ? (
-          <EqSubView />
-        ) : sub === "crossfade" ? (
-          <CrossfadeSubView />
-        ) : sub === "sleep" ? (
-          <SleepSubView />
-        ) : (
+        ) : sub === "playback" ? (
+          <PlaybackSubView enterPlaybackSub={enterPlaybackSub} />
+        ) : sub === "account" ? (
           <AccountSubView onClose={onClose} />
+        ) : (
+          <AboutSubView />
+        )}
+      </div>
+
+      <div
+        role="group"
+        aria-label={PLAYBACK_SUB_TITLES[playbackSub]}
+        className={`${styles.menuView} ${scrollFade.fade}`}
+        {...drill.view(2)}
+      >
+        <div className={styles.menuBackRow}>
+          <button type="button" role="menuitem" tabIndex={-1} className={styles.menuBack} onClick={drill.back}>
+            <ChevronLeftIcon />
+            <span className={styles.menuTitleText}>{PLAYBACK_SUB_TITLES[playbackSub]}</span>
+          </button>
+        </div>
+        {playbackSub === "quality" ? (
+          <QualitySubView />
+        ) : playbackSub === "eq" ? (
+          <EqSubView />
+        ) : (
+          <CrossfadeSubView />
         )}
       </div>
     </div>

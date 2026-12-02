@@ -4,6 +4,7 @@ import {
   type Channel,
   type LyricsSearch,
   type Requests,
+  type UpdateProgress,
 } from "./bridge";
 import "./bridge";
 import type { MoveTarget, MusicCollection, PlaylistPrivacy } from "./music";
@@ -128,4 +129,9 @@ export const api = {
   setWindowMiniMode: (enabled: boolean) => call("window:setMiniMode", enabled),
   windowMiniMode: () => call("window:isMiniMode"),
   onWindowMiniMode: (handler: (mini: boolean) => void) => window.bridge.onWindowMiniMode(handler),
+  appInfo: () => callRead("app:info"),
+  openExternal: (url: string) => call("app:openExternal", url),
+  checkUpdate: () => call("app:checkUpdate"),
+  installUpdate: () => call("app:installUpdate"),
+  onUpdateProgress: (handler: (progress: UpdateProgress) => void) => window.bridge.onUpdateProgress(handler),
 };

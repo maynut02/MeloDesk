@@ -30,8 +30,9 @@ use crate::music::MusicService;
 use crate::music_lyrics::fetch_music_lyrics;
 use crate::search::{SearchService, MAX_RESULTS};
 use crate::songs::{find_song, find_songs, find_songs_with_lyrics};
-use crate::suspend::SuspendController;
+use crate::suspend::{is_safe_external_url, open_external_url, SuspendController};
 use crate::tray::{is_tray_window_label, TrayController};
+use crate::updater::{self, AppInfo, UpdateCheckResult, UpdateManager};
 use crate::window_mode::{
     MiniQueueState, QueueSide, WindowModeController, MINI_QUEUE_WINDOW_LABEL, MINI_WINDOW_LABEL,
 };
@@ -58,6 +59,7 @@ pub struct AppState {
     pub suspend: SuspendController,
     pub tray: TrayController,
     pub window_mode: WindowModeController,
+    pub updater: UpdateManager,
 }
 
 fn arg(args: &[Value], index: usize) -> &Value {
@@ -349,6 +351,8 @@ pub enum IpcData {
     PlayerState(Box<PlayerState>),
     AirPlayState(Box<AirPlayState>),
     AccountStatus(AccountStatus),
+    AppInfo(AppInfo),
+    UpdateCheck(Box<UpdateCheckResult>),
 }
 
 #[derive(Serialize)]
@@ -984,6 +988,27 @@ async fn dispatch(
                 .unwrap_or(false);
             Ok(IpcData::Bool(maximized))
         }
+        "app:info" => Ok(IpcData::AppInfo(updater::app_info())),
+        "app:openExternal" => {
+            let url = arg(args, 0)
+                .as_str()
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            let Some(canonical) = is_safe_external_url(url) else {
+                return Err(AppError::user("허용되지 않은 외부 링크입니다."));
+            };
+            Ok(IpcData::Bool(open_external_url(&canonical)))
+        }
+        "app:checkUpdate" => {
+            let result = state.updater.check_update(state.yt.http()).await?;
+            Ok(IpcData::UpdateCheck(Box::new(result)))
+        }
+        "app:installUpdate" => {
+            let started = state
+                .updater
+                .install_update(app, state, state.yt.http())
+                .await?;
+            Ok(IpcData::Bool(started))
+        }
         _ => Err(AppError::user("허용되지 않은 요청입니다.")),
     }
 }
@@ -1190,6 +1215,10 @@ mod tests {
         assert!(!is_mini_allowed_channel("library:deletePlaylist"));
         assert!(!is_mini_allowed_channel("player:load"));
         assert!(!is_mini_allowed_channel("window:close"));
+        assert!(!is_mini_allowed_channel("app:info"));
+        assert!(!is_mini_allowed_channel("app:openExternal"));
+        assert!(!is_mini_allowed_channel("app:checkUpdate"));
+        assert!(!is_mini_allowed_channel("app:installUpdate"));
     }
 
     #[test]
@@ -1262,5 +1291,50 @@ mod tests {
             serde_json::to_string(&IpcResponse::err("bad")).unwrap(),
             r#"{"ok":false,"error":"bad"}"#
         );
+
+        let app_info_json = serde_json::to_value(IpcResponse::ok(IpcData::AppInfo(
+            updater::AppInfo {
+                version: "0.1.0".to_string(),
+                install_kind: updater::InstallKind::Portable,
+                repository_url: updater::REPO_URL.to_string(),
+                releases_url: updater::RELEASES_URL.to_string(),
+            },
+        )))
+        .unwrap();
+        assert_eq!(app_info_json["ok"], true);
+        assert_eq!(app_info_json["value"]["version"], "0.1.0");
+        assert_eq!(app_info_json["value"]["installKind"], "portable");
+        assert_eq!(app_info_json["value"]["repositoryUrl"], updater::REPO_URL);
+        assert_eq!(app_info_json["value"]["releasesUrl"], updater::RELEASES_URL);
+
+        let update_json = serde_json::to_value(IpcResponse::ok(IpcData::UpdateCheck(Box::new(
+            updater::UpdateCheckResult {
+                current_version: "0.1.0".to_string(),
+                latest_version: "0.2.0".to_string(),
+                has_update: true,
+                install_kind: updater::InstallKind::Nsis,
+                published_at: Some("2026-06-01T00:00:00Z".to_string()),
+                release_notes: "notes".to_string(),
+                release_url: updater::RELEASES_URL.to_string(),
+                asset_name: Some("MeloDesk_0.2.0_x64-setup.exe".to_string()),
+                asset_size: Some(1024),
+                can_install: true,
+            },
+        ))))
+        .unwrap();
+        assert_eq!(update_json["ok"], true);
+        assert_eq!(update_json["value"]["currentVersion"], "0.1.0");
+        assert_eq!(update_json["value"]["latestVersion"], "0.2.0");
+        assert_eq!(update_json["value"]["hasUpdate"], true);
+        assert_eq!(update_json["value"]["installKind"], "nsis");
+        assert_eq!(update_json["value"]["publishedAt"], "2026-06-01T00:00:00Z");
+        assert_eq!(update_json["value"]["releaseNotes"], "notes");
+        assert_eq!(update_json["value"]["releaseUrl"], updater::RELEASES_URL);
+        assert_eq!(
+            update_json["value"]["assetName"],
+            "MeloDesk_0.2.0_x64-setup.exe"
+        );
+        assert_eq!(update_json["value"]["assetSize"], 1024);
+        assert_eq!(update_json["value"]["canInstall"], true);
     }
 }

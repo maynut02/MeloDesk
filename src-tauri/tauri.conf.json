@@ -23,6 +23,12 @@
     "licenseFile": "../LICENSE",
     "shortDescription": "Lightweight YouTube Music desktop player for Windows",
     "copyright": "Copyright (c) 2026 MayNut",
-    "publisher": "MayNut"
+    "publisher": "MayNut",
+    "windows": {
+      "nsis": {
+        "languages": ["Korean", "English"],
+        "displayLanguageSelector": false
+      }
+    }
   }
 }

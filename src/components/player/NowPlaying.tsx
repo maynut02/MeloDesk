@@ -19,7 +19,6 @@ import {
 } from "@/lib/queue";
 import { playHref, playVideoId } from "@/lib/routes";
 import { getAirPlayLatencyMs, getAudioQuality, getCrossfadeSeconds, getEqBands, getNormalize, useUpNext } from "@/lib/settings";
-import { useSleepTimer } from "@/lib/sleepTimer";
 import { playPageTitle, type Song, type Track } from "@/lib/song";
 import { useCoverTitle } from "@/lib/title";
 import { setAddress, usePathname, useRouter } from "@/router";
@@ -560,8 +559,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
 
 /**
  * 자연 종료 시 크로스페이드로 이어질 다음 곡 ID를 계산해 Rust 엔진에 미리 알려 둔다.
- * 한 곡 반복(`repeat === "one"`)이나 "현재 곡 끝나면 정지" 취침 타이머 중에는 크로스페이드하지 않는다.
- * `useSleepTimer()`는 분 단위 타이머 중 1Hz로 갱신되므로 별도 리프 컴포넌트에 격리해 `NowPlayingProvider` 전체가 매초 다시 그려지지 않게 한다.
+ * 한 곡 반복(`repeat === "one"`) 중에는 크로스페이드하지 않는다.
  */
 function NextTrackPreloader({
   queue,
@@ -576,10 +574,8 @@ function NextTrackPreloader({
   upcoming: readonly Track[];
   videoId: string | null;
 }) {
-  const sleep = useSleepTimer();
-  const endOfTrackSleep = sleep.mode === "track";
   const nextVideoId = useMemo(() => {
-    if (repeat === "one" || endOfTrackSleep || queue.index < 0) return null;
+    if (repeat === "one" || queue.index < 0) return null;
     const currentId = queue.tracks[queue.index]?.videoId ?? null;
     let candidate: string | null = null;
     if (queue.tracks[queue.index + 1]) {
@@ -590,7 +586,7 @@ function NextTrackPreloader({
       candidate = upcoming[0].videoId;
     }
     return candidate && candidate !== currentId ? candidate : null;
-  }, [queue, repeat, endOfTrackSleep, upNext, upcoming]);
+  }, [queue, repeat, upNext, upcoming]);
 
   useEffect(() => {
     void api.setNext(nextVideoId).catch(() => {});

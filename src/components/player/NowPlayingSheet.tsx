@@ -2,7 +2,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { api } from "@/lib/api";
 import { toggleSidePanel } from "@/lib/settings";
 import { useDockable } from "@/lib/sidePanels";
-import { consumeEndOfTrackSleep } from "@/lib/sleepTimer";
 import type { Song } from "@/lib/song";
 import { MiniPlayer } from "./MiniPlayer";
 import { publishPlaying, useNowPlaying, useQueue } from "./nowPlayingContext";
@@ -80,10 +79,8 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
   const miniRef = useRef<HTMLDivElement>(null);
   const { tracks, repeat } = useQueue();
   const { skip } = useNowPlaying();
-  // 곡이 끝나면 취침 타이머("현재 곡 끝나면 정지")를 먼저 확인하고, 아니면 현재 재생목록의 다음 곡으로 넘어간다.
-  // useSleepTimer()를 직접 구독하지 않아 분 단위 취침 타이머의 1Hz 틱이 재생 패널 전체를 다시 그리지 않는다(usePlayer가 종료 시점에 isEndOfTrackSleep()을 읽는다).
+  // 곡이 끝나면 현재 재생목록의 다음 곡으로 넘어간다.
   const onEnded = useCallback(() => {
-    if (consumeEndOfTrackSleep()) return;
     skip(1);
   }, [skip]);
   const player = usePlayer(song.videoId, {

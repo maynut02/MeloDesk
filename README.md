@@ -11,17 +11,17 @@ Windows용 경량 YouTube Music 데스크톱 플레이어입니다. Tauri v2와 
 
 | 메인 화면 (홈 · 재생목록 · 실시간 가사 바) |
 | :---: |
-| ![MeloDesk 메인 화면](./assets/screenshots/home.png) |
+| ![MeloDesk 메인 화면](./assets/screenshots/home.webp) |
 
 | 확장 재생 & 싱크 가사 화면 | 플로팅 미니 플레이어 & 분리형 재생목록 (`Alt+M`) |
 | :---: | :---: |
-| ![MeloDesk 확장 재생 및 싱크 가사 화면](./assets/screenshots/player-lyrics.png) | ![MeloDesk 플로팅 미니 플레이어 및 분리형 재생목록](./assets/screenshots/mini-player.png) |
+| ![MeloDesk 확장 재생 및 싱크 가사 화면](./assets/screenshots/player-lyrics.webp) | ![MeloDesk 플로팅 미니 플레이어 및 분리형 재생목록](./assets/screenshots/mini-player.webp) |
 
 ## 다운로드 및 설치
 
 [Releases 페이지](https://github.com/maynut02/MeloDesk/releases/latest)에서 GitHub Actions로 자동 빌드된 Windows x64 배포 파일을 받을 수 있습니다.
 
-- **설치 버전 (`MeloDesk_<version>_x64-setup.exe`)**: 시작 메뉴·바로가기가 함께 등록되는 NSIS 설치 프로그램
+- **설치 버전 (`MeloDesk_<version>_x64-setup.exe`)**: 시작 메뉴·바로가기가 함께 등록되는 NSIS 설치 프로그램 (한국어/영어 지원)
 - **무설치 버전 (`MeloDesk_<version>_x64-portable.exe`)**: 별도 설치 없이 바로 실행할 수 있는 단일 실행 파일
 - **무결성 검증 (`SHA256SUMS.txt`)**: 각 배포 파일의 SHA-256 체크섬
 
@@ -51,7 +51,7 @@ Windows용 경량 YouTube Music 데스크톱 플레이어입니다. Tauri v2와 
   - 단일 인스턴스 잠금, 마지막 메인 창 및 미니 플레이어 위치·크기 기억
   - 닫기 시 시스템 트레이 숨김 및 사전 예열(pre-warmed) 커스텀 프레임리스 트레이 팝업 메뉴(`tray.html`)
   - 최소화·트레이 숨김 시 WebView2 `TrySuspend()` 저메모리 모드 전환으로 백그라운드 재생 유지
-  - 취침 타이머(`현재 곡 끝나면 정지` 및 `15 / 30 / 45 / 60분`) 및 키보드 단축키(`?` 키로 전체 단축키 안내 열기)
+  - 계층형 설정 메뉴(`AirPlay 출력`, `재생`(품질·평준화·EQ·크로스페이드·동적 목록), `계정`, `단축키`(`?` 키로 전체 단축키 안내 열기), `정보`) 및 앱 내 업데이트 확인·SHA-256 무결성 검증·자동 설치
   - 격리된 Google 로그인 WebView2 창 및 Windows DPAPI 암호화 쿠키 영구 저장
 
 ## 요구 사항
@@ -84,6 +84,17 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
 ```
 
+### 새 버전 배포
+
+5개 버전 매니페스트·락파일(`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`)의 버전을 검증하거나 한 번에 갱신할 수 있습니다.
+
+```bash
+npm run version:bump -- --check       # 5개 파일의 버전 일치 검증
+npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
+```
+
+버전 변경을 커밋한 뒤 `git tag v<version> && git push origin main --tags`로 태그를 푸시하면 GitHub Actions(`.github/workflows/release.yml`)가 Windows NSIS 설치 버전·무설치 포터블 버전·`SHA256SUMS.txt` 및 자동 생성 변경 사항을 GitHub Releases에 게시합니다.
+
 앱 아이콘의 벡터 원본은 `assets/icon.svg`이며, 실제 앱·트레이 아이콘(`src-tauri/icons/icon.ico`)은 이 파일에서 생성합니다.
 
 ## 프로젝트 구조
@@ -91,7 +102,8 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
 | 위치 | 하는 일 |
 | --- | --- |
 | `src-tauri/src/lib.rs` | Tauri v2 앱 초기화, 단일 인스턴스 잠금, 커스텀 프레임리스 창(`#12141c`, 최소 480×600), HTTP 보안 리다이렉트 정책, 닫기 시 트레이 전환 |
-| `src-tauri/src/ipc.rs` | IPC 디스패처(`ipc_call`) — 곡·가사·YouTube Music·보관함·오디오·AirPlay·계정·창 제어 채널의 인자 검증 및 `{ ok, value \| error }` 반환 |
+| `src-tauri/src/ipc.rs` | IPC 디스패처(`ipc_call`) — 곡·가사·YouTube Music·보관함·오디오·AirPlay·계정·업데이트·창 제어 채널의 인자 검증 및 `{ ok, value \| error }` 반환 |
+| `src-tauri/src/updater.rs` | GitHub Releases 최신 버전 확인, `SHA256SUMS.txt` 상수 시간 무결성 검증 및 NSIS/포터블 앱 내 업데이트 설치 |
 | `src-tauri/src/window_mode.rs` | 메인 창 ↔ 플로팅 미니 플레이어(`mini-player`) 전환, 분리형 `mini-queue` 위/아래 자동 배치·동기화, `window_state.json` 메인/미니 창 좌표·크기 저장 |
 | `src-tauri/src/mini_backdrop.rs` | Windows 11 네이티브 `Windows.UI.Composition` + D2D1 Gaussian Blur 배경(미니 플레이어 알약·큐 패널) |
 | `src-tauri/src/account.rs` | 격리된 Google 로그인 WebView2 창, Windows DPAPI 암호화 쿠키 영구 저장(`account_cookies.dat`) 및 로그아웃 세션 정리 |
@@ -105,10 +117,10 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
 | `src-tauri/src/lyrics_providers.rs` | 다중 가사 제공자(YouTube Music, LRCLIB, NetEase Cloud Music, QQ Music) 병렬 검색·조회 및 LRC 정규화 |
 | `src-tauri/src/songs.rs` `search.rs` `track_info.rs` `oembed.rs` `lrclib.rs` `music_lyrics.rs` | 곡 검색, 자동 생성 음원 정보(oEmbed + InnerTube), LRCLIB·YouTube Music 가사 조회 |
 | `src-tauri/src/db.rs` `lyrics_store.rs` `lyrics.rs` `cache.rs` | SQLite(`rusqlite` WAL 모드): 가사, 번역, 가사 변경 기록, 7일 조회 캐시 |
-| `src/lib/` | Tauri IPC 브리지(`bridge.ts`), API 래퍼(`api.ts`), 설정·이퀄라이저(`settings.ts`), AirPlay 상태(`airplay.ts`), 취침 타이머(`sleepTimer.ts`), 큐·플레이어 상태 |
+| `src/lib/` | Tauri IPC 브리지(`bridge.ts`), API 래퍼(`api.ts`), 설정·이퀄라이저(`settings.ts`), AirPlay 상태(`airplay.ts`), 앱 업데이트 상태(`updater.ts`), 큐·플레이어 상태 |
 | `src/router.tsx` | History API 기반 단일 문서 라우팅(최근 5개 페이지 상태 유지) 및 재생 패널 경로(`/play/:videoId`) |
 | `src/pages/` | 홈, 둘러보기, 검색, 보관함, 앨범·플레이리스트, 아티스트, 재생 기록, 가사가 있는 곡, 재생 화면 |
-| `src/components/` | 하단 미니 바, 확장 재생 패널(AirPlay 팝오버·다중 가사 검색·싱크/번역 편집기), 상단 바·설정 드릴다운(오디오 품질·크로스페이드·EQ·AirPlay·취침 타이머), 사이드 패널, 컨텍스트 메뉴, 단축키 안내 |
+| `src/components/` | 하단 미니 바, 확장 재생 패널(AirPlay 팝오버·다중 가사 검색·싱크/번역 편집기), 상단 바·설정 드릴다운(`AirPlay 출력`·`재생`[품질·평준화·EQ·크로스페이드·동적 목록]·`계정`·`단축키`·`정보` 및 앱 내 업데이트 확인/설치), 사이드 패널, 컨텍스트 메뉴, 단축키 안내 |
 | `mini.html` `mini-queue.html` `src/mini/` | 플로팅 항상 위 미니 플레이어 및 분리형 위/아래 자동 배치 재생목록 창 |
 | `tray.html` `src/tray/` | 트레이 우클릭 프레임리스 팝업 메뉴 화면 |
 
@@ -122,6 +134,7 @@ MeloDesk 자체의 원격 텔레메트리·분석·크래시 리포팅 서버는
 | **LRCLIB** | `lrclib.net` | 가사 검색 및 조회 시 곡 제목·아티스트·검색어 전송 (`User-Agent: MeloDesk/0.1.0`, Google 계정 쿠키 미전송) |
 | **NetEase Cloud Music** | `music.163.com` | 가사 검색 창에서 검색 시 병렬 조회(검색어 및 곡 ID 전송, Google 계정 쿠키 미전송) |
 | **QQ Music** | `c.y.qq.com` | 가사 검색 창에서 검색 시 병렬 조회(검색어 및 곡 ID 전송, Google 계정 쿠키 미전송) |
+| **GitHub Releases (앱 업데이트)** | `api.github.com`, `github.com`, `*.githubusercontent.com` | 사용자가 설정의 `정보` 메뉴에서 앱 업데이트를 확인하거나 설치할 때만 접속합니다(최신 릴리즈 정보·`SHA256SUMS.txt`·업데이트 파일 다운로드, Google 계정 쿠키 미전송). |
 | **선택적 로컬 `yt-dlp` 폴백** | 사용자 PC에 설치된 `yt-dlp` 실행 파일 (선택) | 내장 스트림 해석이 실패하고 PC에 `yt-dlp`가 설치된 경우에만 보조 실행됩니다. 로그인된 쿠키가 필요하면 `%LOCALAPPDATA%\MeloDesk`에 임시 Netscape 쿠키 파일을 생성해 전달하며, 실행 종료 즉시 자동 삭제합니다. |
 | **AirPlay 2 (로컬 LAN)** | 동일 로컬 네트워크(LAN) 내 기기 | mDNS/DNS-SD 탐색, HAP/RTSP, PTP/NTP, 암호화 RTP 오디오 송출, DACP 원격 제어를 로컬 네트워크 내부에서만 수행합니다. |
 
@@ -136,6 +149,7 @@ MeloDesk 자체의 원격 텔레메트리·분석·크래시 리포팅 서버는
 | Google 로그인 창 격리 WebView2 프로필 | `%APPDATA%\MeloDesk\Partitions\music-account` |
 | AirPlay 2 진단 로그(최대 512 KiB 순환) | `%LOCALAPPDATA%\MeloDesk\airplay.log` 및 `airplay.log.old` |
 | YouTube 플레이어 cipher 스크립트 검증 캐시 (`melodesk-basejs-*.js`) | `%LOCALAPPDATA%\MeloDesk\cache\` |
+| 앱 내 업데이트 다운로드 및 무결성 검증 임시 폴더(적용 후 자동 정리) | `%LOCALAPPDATA%\MeloDesk\updates\` |
 | 검색 기록, 현재 재생목록, 재생 위치, 앱 설정(품질·크로스페이드·EQ·AirPlay 지연), 음량·음소거 | WebView2 `localStorage` (`%LOCALAPPDATA%\com.melodesk.desktop`) |
 | 좋아요, 플레이리스트, 보관함, 재생 기록 | 연결한 YouTube Music 계정 |
 

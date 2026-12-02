@@ -81,6 +81,43 @@ export type AirPlayState = {
   error: string | null;
 };
 
+/** 앱 설치 형태 (NSIS 설치 버전 또는 포터블 단일 실행 파일) */
+export type AppInstallKind = "nsis" | "portable";
+
+/** 앱 버전·설치 형태·저장소 링크 */
+export type AppInfo = {
+  version: string;
+  installKind: AppInstallKind;
+  repositoryUrl: string;
+  releasesUrl: string;
+};
+
+/** GitHub Releases 최신 버전 확인 결과 */
+export type UpdateCheckResult = {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  installKind: AppInstallKind;
+  publishedAt: string | null;
+  releaseNotes: string;
+  releaseUrl: string;
+  assetName: string | null;
+  assetSize: number | null;
+  canInstall: boolean;
+};
+
+/** 앱 업데이트 진행 단계 */
+export type UpdateProgressStage = "downloading" | "verifying" | "installing" | "error";
+
+/** 앱 업데이트 진행 상태 이벤트 페이로드 */
+export type UpdateProgress = {
+  stage: UpdateProgressStage;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  message?: string;
+};
+
 /** 요청 이름 → 인자와 돌려주는 값 */
 export type Requests = {
   /** 곡을 검색해 `offset`번째부터 `limit`개. 가사가 저장된 곡인지 붙여 준다. */
@@ -216,6 +253,14 @@ export type Requests = {
   "window:setMiniMode": (enabled: boolean) => boolean;
   /** 현재 항상-위 미니 플레이어 모드인지 */
   "window:isMiniMode": () => boolean;
+  /** 앱 버전·설치 형태·저장소 링크 */
+  "app:info": () => AppInfo;
+  /** 허용된 외부 링크(GitHub 저장소·릴리즈 등)를 OS 기본 브라우저로 연다. */
+  "app:openExternal": (url: string) => boolean;
+  /** GitHub Releases에서 최신 버전을 확인한다. */
+  "app:checkUpdate": () => UpdateCheckResult;
+  /** 최신 업데이트를 내려받아 SHA-256 검증 후 설치를 시작한다. */
+  "app:installUpdate": () => boolean;
 };
 
 export type Channel = keyof Requests;
@@ -289,6 +334,10 @@ const LISTED: Record<Channel, true> = {
   "window:isMaximized": true,
   "window:setMiniMode": true,
   "window:isMiniMode": true,
+  "app:info": true,
+  "app:openExternal": true,
+  "app:checkUpdate": true,
+  "app:installUpdate": true,
 };
 
 /** 계정 연결 상태가 바뀌면 백엔드가 화면에 알리는 이벤트 */
@@ -307,6 +356,8 @@ const PLAYER_JUMP_TO = "player:jumpTo";
 const PLAYER_CROSSFADED = "player:crossfaded";
 /** AirPlay 장치 목록·연결 상태가 바뀔 때 백엔드가 화면에 알리는 이벤트 */
 const AIRPLAY_STATE = "airplay:changed";
+/** 앱 업데이트 다운로드·검증·설치 진행 상태가 바뀔 때 백엔드가 화면에 알리는 이벤트 */
+const APP_UPDATE_PROGRESS = "app:updateProgress";
 
 /** 화면이 백엔드와 통신하는 브리지(window.bridge) */
 export type Bridge = {
@@ -327,6 +378,8 @@ export type Bridge = {
   onPlayerCrossfaded(handler: (videoId: string) => void): () => void;
   /** AirPlay 장치 목록·연결 상태가 바뀔 때마다 부른다. 돌려주는 함수로 그만 듣는다. */
   onAirPlayState(handler: (state: AirPlayState) => void): () => void;
+  /** 앱 업데이트 진행 상태가 바뀔 때마다 부른다. 돌려주는 함수로 그만 듣는다. */
+  onUpdateProgress(handler: (progress: UpdateProgress) => void): () => void;
 };
 
 declare global {
@@ -408,6 +461,7 @@ function createTauriBridge(): Bridge {
     onPlayerJumpTo: (handler) => subscribe<string>(PLAYER_JUMP_TO, handler),
     onPlayerCrossfaded: (handler) => subscribe<string>(PLAYER_CROSSFADED, handler),
     onAirPlayState: (handler) => subscribe<AirPlayState>(AIRPLAY_STATE, handler),
+    onUpdateProgress: (handler) => subscribe<UpdateProgress>(APP_UPDATE_PROGRESS, handler),
   };
 }
 

@@ -3,7 +3,6 @@ import { isAirPlayVolumeActive } from "@/lib/airplay";
 import { api } from "@/lib/api";
 import { createLocalStore, readJson } from "@/lib/localStore";
 import { IDLE_PLAYER, isPlaying, type PlayerState } from "@/lib/player";
-import { isEndOfTrackSleep } from "@/lib/sleepTimer";
 import { isVideoId } from "@/lib/youtube";
 
 /**
@@ -320,7 +319,7 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
       if (status === "playing" || status === "loading") endHandledRef.current = false;
       if (status !== "ended" || endHandledRef.current) return;
       endHandledRef.current = true;
-      if (loopRef.current && !isEndOfTrackSleep()) {
+      if (loopRef.current) {
         send(api.seek(0));
         send(api.play());
       } else {
