@@ -33,7 +33,7 @@ regex = "1"
 unicode-normalization = "0.1"
 url = "2"
 rand = "0.8"
-symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv", "mp3", "ogg", "vorbis", "flac", "pcm", "wav", "alac"] }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv", "ogg", "vorbis"] }
 opus-pure = "0.2"
 rquickjs = { version = "0.14", default-features = false, features = ["std"] }
 cpal = "0.15"

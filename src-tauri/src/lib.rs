@@ -296,7 +296,7 @@ pub fn run() {
             }
         }))
         .setup(|app| {
-            updater::cleanup_after_update();
+            tauri::async_runtime::spawn_blocking(updater::cleanup_after_update);
 
             let data_dir = resolve_app_data_dir(app);
             std::fs::create_dir_all(&data_dir)?;

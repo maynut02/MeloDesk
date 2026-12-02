@@ -31,7 +31,9 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Resolve version and release tag
         id: meta
@@ -65,7 +67,7 @@ jobs:
           Write-Host "Release version=$ver tag=$tag"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -119,56 +121,80 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
+          $repo = "${{ github.repository }}"
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
 
-          $generatedNotes = ""
-          $prevEap = $ErrorActionPreference
-          try {
-            $ErrorActionPreference = "Continue"
-            $rawNotes = (& gh api --method POST "repos/${{ github.repository }}/releases/generate-notes" `
-              -f "tag_name=$tag" `
-              -f "target_commitish=${{ github.sha }}" `
-              --jq ".body" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $rawNotes) {
-              $generatedNotes = ($rawNotes -join "`n").Trim()
+          $prevTag = (git tag --list "v*" --merged HEAD --sort=-v:refname | Where-Object { $_ -and $_ -ne $tag } | Select-Object -First 1)
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
+          $rawCommits = @(git log $range --no-merges --format="%h%x09%s")
+
+          $groups = [ordered]@{
+            feat     = [System.Collections.Generic.List[string]]::new()
+            fix      = [System.Collections.Generic.List[string]]::new()
+            perf     = [System.Collections.Generic.List[string]]::new()
+            refactor = [System.Collections.Generic.List[string]]::new()
+            other    = [System.Collections.Generic.List[string]]::new()
+          }
+          $titles = @{
+            feat     = "### ✨ 새 기능"
+            fix      = "### 🐛 버그 수정"
+            perf     = "### ⚡ 성능 및 최적화"
+            refactor = "### ♻️ 구조 개선"
+            other    = "### 🔧 기타 변경"
+          }
+
+          foreach ($line in $rawCommits) {
+            if (-not $line) { continue }
+            $parts = $line -split "`t", 2
+            if ($parts.Length -lt 2) { continue }
+            $sha = $parts[0].Trim()
+            $subject = $parts[1].Trim()
+            if ($subject -match '^chore\(release\):') { continue }
+
+            $bucket = "other"
+            $display = $subject
+            if ($subject -match '^(feat|fix|perf|refactor|chore|docs|ci|style|build|test)(?:\(([^)]+)\))?!?:\s*(.+)$') {
+              $type = $Matches[1].ToLowerInvariant()
+              $scope = $Matches[2]
+              $desc = $Matches[3].Trim()
+              if ($groups.Contains($type)) { $bucket = $type }
+              $display = if ($scope) { "**$scope**: $desc" } else { $desc }
             }
-          } catch {
-            $generatedNotes = ""
-          } finally {
-            $ErrorActionPreference = $prevEap
+            $groups[$bucket].Add("- $display ($sha)")
           }
 
-          $notes = @"
-          ## MeloDesk $tag (Windows x64)
+          $sections = [System.Collections.Generic.List[string]]::new()
+          foreach ($key in $groups.Keys) {
+            if ($groups[$key].Count -gt 0) {
+              $sections.Add($titles[$key] + "`n" + ($groups[$key] -join "`n"))
+            }
+          }
 
-          ### 다운로드 안내
-          - **단일 실행 파일 (`MeloDesk.exe`)**: 별도 설치 없이 바로 실행할 수 있으며, 새 버전이 출시되면 앱 안에서 자동으로 감지해 바로 업데이트할 수 있습니다.
-          - **무결성 검증 (`SHA256SUMS.txt`)**: 배포 파일의 SHA-256 해시 목록
-
-          ### 요구 사항
-          - Windows 10 / 11 (64-bit)
-          - Microsoft Edge WebView2 Runtime (Windows 11 기본 포함)
-
-          > **Windows SmartScreen 안내**: 이 빌드는 별도의 상용 코드 서명 인증서 없이 GitHub Actions에서 오픈소스 소스 코드로부터 직접 빌드됩니다. 처음 실행 시 "Windows의 PC 보호" 창이 나타나면 **추가 정보 → 실행**을 선택해 주세요.
-          "@
-
-          if ($generatedNotes) {
-            $formattedNotes = $generatedNotes -replace '(?m)^## ', '#### '
-            $changelogSection = "`n`n---`n`n### 변경 사항`n`n$formattedNotes"
+          $changelogBody = if ($sections.Count -gt 0) {
+            $sections -join "`n`n"
           } else {
-            $changelogSection = "`n`n---`n`n### 변경 사항`n`n- 전체 커밋 내역: https://github.com/${{ github.repository }}/commits/$tag"
+            "- 릴리즈 업데이트"
           }
-          $notes = $notes.TrimEnd() + $changelogSection + "`n"
+
+          $footer = if ($prevTag) {
+            "**전체 변경 내역**: https://github.com/$repo/compare/$prevTag...$tag"
+          } else {
+            "**전체 커밋**: https://github.com/$repo/commits/$tag"
+          }
+
+          $notes = "$changelogBody`n`n---`n$footer`n"
           Set-Content -Path $notesFile -Value $notes -Encoding utf8 -NoNewline
 
           $assets = (Get-ChildItem "release-assets" -File | Sort-Object Name).FullName
 
-          gh release view $tag *> $null
+          $existingBody = (gh release view $tag --json body --jq ".body" 2>$null)
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title "MeloDesk $tag" --notes-file $notesFile
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ([string]::IsNullOrWhiteSpace(($existingBody -join "`n"))) {
+              gh release edit $tag --title "MeloDesk $tag" --notes-file $notesFile
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
           } else {
             $argsList = @(
               "release", "create", $tag,

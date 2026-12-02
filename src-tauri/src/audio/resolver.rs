@@ -150,21 +150,10 @@ impl ResolvedAudio {
             {
                 return Some("webm");
             }
-            if contains_ascii_ignore_case(mime, "mpeg")
-                || contains_ascii_ignore_case(mime, "mp3")
-            {
-                return Some("mp3");
-            }
             if contains_ascii_ignore_case(mime, "ogg")
                 || contains_ascii_ignore_case(mime, "vorbis")
             {
                 return Some("ogg");
-            }
-            if contains_ascii_ignore_case(mime, "flac") {
-                return Some("flac");
-            }
-            if contains_ascii_ignore_case(mime, "wav") {
-                return Some("wav");
             }
         }
         match self.itag {
@@ -215,7 +204,7 @@ struct CandidateFormat {
 }
 
 /// Returns whether a format can be decoded by our Symphonia + native pure-Rust Opus engine
-/// (Opus/WebM, AAC/M4A, MP3, Vorbis, FLAC, WAV, PCM, ALAC).
+/// (Opus/WebM, AAC/M4A, Vorbis/Ogg).
 fn is_symphonia_decodable_audio(
     itag: Option<u32>,
     mime_type: &str,
@@ -237,20 +226,11 @@ fn is_symphonia_decodable_audio(
     let has_supported_codec = contains_ascii_ignore_case(codec, "opus")
         || starts_with_ascii_ignore_case(codec, "mp4a")
         || contains_ascii_ignore_case(codec, "aac")
-        || contains_ascii_ignore_case(codec, "mp3")
         || contains_ascii_ignore_case(codec, "vorbis")
-        || contains_ascii_ignore_case(codec, "flac")
-        || contains_ascii_ignore_case(codec, "alac")
-        || contains_ascii_ignore_case(codec, "pcm")
         || contains_ascii_ignore_case(mime_type, "opus")
         || contains_ascii_ignore_case(mime_type, "mp4a")
         || contains_ascii_ignore_case(mime_type, "aac")
-        || contains_ascii_ignore_case(mime_type, "mpeg")
-        || contains_ascii_ignore_case(mime_type, "mp3")
-        || contains_ascii_ignore_case(mime_type, "vorbis")
-        || contains_ascii_ignore_case(mime_type, "flac")
-        || contains_ascii_ignore_case(mime_type, "wav")
-        || contains_ascii_ignore_case(mime_type, "alac");
+        || contains_ascii_ignore_case(mime_type, "vorbis");
 
     if starts_with_ascii_ignore_case(mime_type, "audio/") {
         return has_supported_codec
@@ -2454,8 +2434,6 @@ fn mime_from_ext_and_codec(
         } else {
             format!("{prefix}; codecs=\"{}\"", acodec.to_ascii_lowercase())
         }
-    } else if ext.eq_ignore_ascii_case("mp3") {
-        "audio/mpeg".to_string()
     } else if ext.eq_ignore_ascii_case("ogg") {
         "audio/ogg; codecs=\"vorbis\"".to_string()
     } else if ext.eq_ignore_ascii_case("webm") {
@@ -2464,10 +2442,6 @@ fn mime_from_ext_and_codec(
         } else {
             format!("audio/webm; codecs=\"{}\"", acodec.to_ascii_lowercase())
         }
-    } else if ext.eq_ignore_ascii_case("flac") {
-        "audio/flac".to_string()
-    } else if ext.eq_ignore_ascii_case("wav") {
-        "audio/wav".to_string()
     } else if starts_with_ascii_ignore_case(acodec, "mp4a")
         || contains_ascii_ignore_case(acodec, "aac")
     {
