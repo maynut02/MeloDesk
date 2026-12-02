@@ -91,6 +91,28 @@ pub(crate) fn is_allowed_app_page_navigation(uri: &str, expected_path: &str) -> 
     url::Url::parse(uri).is_ok_and(|url| is_allowed_app_page_url(&url, expected_path))
 }
 
+#[cfg(any(windows, test))]
+fn merge_webview_browser_args(existing: Option<&str>) -> String {
+    // Prevent Chromium Viz / DirectComposition partial-swap scissor rects from
+    // clipping underneath CSS `backdrop-filter: blur(...)` surfaces (which
+    // otherwise sample stale previous-frame foreground pixels across
+    // `PageScroll`/`SidePanel` RenderPass boundaries).
+    const FLAG: &str = "--ui-disable-partial-swap";
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(trimmed) if trimmed.split_whitespace().any(|tok| tok == FLAG) => trimmed.to_string(),
+        Some(trimmed) => format!("{trimmed} {FLAG}"),
+        None => FLAG.to_string(),
+    }
+}
+
+/// Shared WebView2 browser arguments for all app windows using the default user data folder.
+/// Every window sharing the same WebView2 environment MUST pass identical arguments.
+#[cfg(windows)]
+pub(crate) fn shared_webview_browser_args() -> String {
+    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
+    merge_webview_browser_args(existing.as_deref())
+}
+
 fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let octets = ip.octets();
     ip.is_loopback()
@@ -218,6 +240,31 @@ pub(crate) async fn invalidate_session_caches(yt: &InnerTube, music: &MusicServi
     music.clear_cache();
     crate::audio::cipher::invalidate_web_remix_session().await;
     crate::audio::cipher::invalidate_session_po_token();
+}
+
+pub(crate) fn spawn_account_profile_refresh(
+    app: tauri::AppHandle,
+    suspend: SuspendController,
+    account: AccountManager,
+    yt: Arc<InnerTube>,
+) {
+    if !account.is_connected() || account.cached_profile().is_some() {
+        return;
+    }
+    let Some(guard) = account.try_begin_profile_fetch() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let _fetch_guard = guard;
+        let gen = account.session_generation();
+        let (email, name) = yt.fetch_google_account_info().await;
+        if (email.is_some() || name.is_some()) && account.set_cached_profile(gen, email, name) {
+            let status = account.status();
+            suspend.deliver_to_main(&app, move |h| {
+                let _ = h.emit_to("main", ACCOUNT_CHANGED_EVENT, status);
+            });
+        }
+    });
 }
 
 fn resolve_app_data_dir(app: &tauri::App) -> PathBuf {
@@ -380,26 +427,52 @@ pub fn run() {
             let player_acc = player.clone();
             let app_acc = app.handle().clone();
             let suspend_acc = suspend.clone();
+            let account_acc = account.clone();
+            let yt_acc = yt.clone();
             let player_closed = player.clone();
             let yt_closed = yt.clone();
             let music_closed = music.clone();
+            let account_closed = account.clone();
+            let app_closed = app.handle().clone();
+            let suspend_closed = suspend.clone();
             account.set_callbacks(
                 Arc::new(move |status| {
-                    if !status.connected {
+                    let connected = status.connected;
+                    let missing_profile = connected && status.email.is_none() && status.name.is_none();
+                    if !connected {
                         player_acc.dispose();
                     }
                     suspend_acc.deliver_to_main(&app_acc, move |h| {
                         let _ = h.emit_to("main", ACCOUNT_CHANGED_EVENT, status);
                     });
+                    if missing_profile {
+                        spawn_account_profile_refresh(
+                            app_acc.clone(),
+                            suspend_acc.clone(),
+                            account_acc.clone(),
+                            yt_acc.clone(),
+                        );
+                    }
                 }),
                 Arc::new(move || {
                     player_closed.dispose();
                     let yt_c = yt_closed.clone();
                     let music_c = music_closed.clone();
+                    let acc_c = account_closed.clone();
+                    let app_c = app_closed.clone();
+                    let sus_c = suspend_closed.clone();
                     tauri::async_runtime::spawn(async move {
                         invalidate_session_caches(&yt_c, &music_c).await;
+                        spawn_account_profile_refresh(app_c, sus_c, acc_c, yt_c);
                     });
                 }),
+            );
+
+            spawn_account_profile_refresh(
+                app.handle().clone(),
+                suspend.clone(),
+                account.clone(),
+                yt.clone(),
             );
 
             // Create main window (custom frameless titlebar, #12141c background, min 480x600)
@@ -435,6 +508,12 @@ pub fn run() {
             });
             if let Some(icon) = app.default_window_icon().cloned() {
                 main_builder = main_builder.icon(icon)?;
+            }
+            #[cfg(windows)]
+            let main_browser_args = shared_webview_browser_args();
+            #[cfg(windows)]
+            {
+                main_builder = main_builder.additional_browser_args(&main_browser_args);
             }
             let main_win = main_builder.build()?;
 
@@ -813,5 +892,25 @@ mod tests {
         assert!(read_bounded_bytes(big_resp, 20).await.is_err());
 
         let _ = server.await;
+    }
+
+    #[test]
+    fn shared_webview_browser_args_merges_partial_swap_flag_without_duplication() {
+        assert_eq!(
+            merge_webview_browser_args(None),
+            "--ui-disable-partial-swap"
+        );
+        assert_eq!(
+            merge_webview_browser_args(Some("   ")),
+            "--ui-disable-partial-swap"
+        );
+        assert_eq!(
+            merge_webview_browser_args(Some("--remote-debugging-port=9222")),
+            "--remote-debugging-port=9222 --ui-disable-partial-swap"
+        );
+        assert_eq!(
+            merge_webview_browser_args(Some("--ui-disable-partial-swap --foo")),
+            "--ui-disable-partial-swap --foo"
+        );
     }
 }

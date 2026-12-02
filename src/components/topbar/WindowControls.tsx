@@ -4,6 +4,7 @@ import { CloseIcon, MaximizeIcon, MinimizeIcon, MiniPlayerIcon, RestoreIcon } fr
 import { IconSwap } from "@/components/IconSwap";
 import { api } from "@/lib/api";
 import { setMiniMode } from "@/lib/miniMode";
+import { UpdateMenu } from "./UpdateMenu";
 import styles from "./TopBar.module.css";
 
 /** 창이 화면에 꽉 차 있는지. Rust 백엔드가 알려 주는 대로 바뀐다(막대를 두 번 누르거나 화면 가장자리로 끌어도 바뀐다). */
@@ -48,6 +49,7 @@ export const WindowControls = memo(function WindowControls() {
   const maximized = useWindowMaximized();
   return (
     <div className={styles.windowControls}>
+      <UpdateMenu />
       <button
         type="button"
         className={`${button.icon} ${button.filled} ${button.muted} ${styles.menuButton}`}

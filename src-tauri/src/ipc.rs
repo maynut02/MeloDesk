@@ -930,7 +930,18 @@ async fn dispatch(
             state.player.airplay_set_latency(ms as u32);
             Ok(IpcData::Null)
         }
-        "account:status" => Ok(IpcData::AccountStatus(state.account.status())),
+        "account:status" => {
+            let status = state.account.status();
+            if status.connected && state.account.cached_profile().is_none() {
+                crate::spawn_account_profile_refresh(
+                    app.clone(),
+                    state.suspend.clone(),
+                    state.account.clone(),
+                    state.yt.clone(),
+                );
+            }
+            Ok(IpcData::AccountStatus(status))
+        }
         "account:login" => {
             state.account.open_login(app)?;
             Ok(IpcData::Null)
@@ -1283,9 +1294,20 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&IpcResponse::ok(IpcData::AccountStatus(AccountStatus {
                 connected: true,
+                email: None,
+                name: None,
             })))
             .unwrap(),
             r#"{"ok":true,"value":{"connected":true}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::ok(IpcData::AccountStatus(AccountStatus {
+                connected: true,
+                email: Some("demo@gmail.com".to_string()),
+                name: Some("MayNut".to_string()),
+            })))
+            .unwrap(),
+            r#"{"ok":true,"value":{"connected":true,"email":"demo@gmail.com","name":"MayNut"}}"#
         );
         assert_eq!(
             serde_json::to_string(&IpcResponse::err("bad")).unwrap(),

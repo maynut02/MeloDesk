@@ -454,6 +454,62 @@ impl InnerTube {
             Err(_) => (false, Value::Null),
         }
     }
+
+    pub(crate) async fn fetch_google_account_info(&self) -> (Option<String>, Option<String>) {
+        if !self.is_logged_in() {
+            return (None, None);
+        }
+        let Ok(data) = self
+            .execute(ClientKind::YtMusic, "/account/accounts_list", json!({}))
+            .await
+        else {
+            return (None, None);
+        };
+        parse_google_account_info(&data)
+    }
+}
+
+fn clean_account_field(raw: &str, max_chars: usize) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let out: String = trimmed.chars().take(max_chars).collect();
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn clean_account_email(raw: &str) -> Option<String> {
+    let candidate = clean_account_field(raw, 254)?;
+    let (local, domain) = candidate.split_once('@')?;
+    if local.is_empty()
+        || domain.is_empty()
+        || !domain.contains('.')
+        || candidate.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+pub(crate) fn parse_google_account_info(data: &Value) -> (Option<String>, Option<String>) {
+    if let Some(hdr) = find_first(data, "googleAccountHeaderRenderer") {
+        let email = clean_account_email(&runs_text_cow(hdr.get("email")));
+        let name = clean_account_field(&runs_text_cow(hdr.get("name")), 120);
+        if email.is_some() || name.is_some() {
+            return (email, name);
+        }
+    }
+    if let Some(hdr) = find_first(data, "activeAccountHeaderRenderer") {
+        let email = clean_account_email(&runs_text_cow(hdr.get("email")));
+        let name = clean_account_field(&runs_text_cow(hdr.get("accountName")), 120);
+        if email.is_some() || name.is_some() {
+            return (email, name);
+        }
+    }
+    (None, None)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -879,5 +935,55 @@ mod tests {
         assert!(!is_trusted_cookie_origin(&parse("https://youtube.com.evil.com/")));
         assert!(!is_trusted_cookie_origin(&parse("https://lrclib.net/")));
         assert!(!is_trusted_cookie_origin(&parse("https://user@music.youtube.com/")));
+    }
+
+    #[test]
+    fn parses_google_account_email_and_name_from_accounts_list() {
+        let payload = json!({
+            "actions": [{
+                "getMultiPageMenuAction": {
+                    "menu": {
+                        "multiPageMenuRenderer": {
+                            "sections": [{
+                                "accountSectionListRenderer": {
+                                    "header": {
+                                        "googleAccountHeaderRenderer": {
+                                            "name": { "simpleText": "MayNut" },
+                                            "email": { "simpleText": "user.demo@gmail.com" }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }]
+        });
+        assert_eq!(
+            parse_google_account_info(&payload),
+            (
+                Some("user.demo@gmail.com".to_string()),
+                Some("MayNut".to_string())
+            )
+        );
+
+        let fallback = json!({
+            "activeAccountHeaderRenderer": {
+                "accountName": { "runs": [{ "text": "Fallback Name" }] },
+                "email": { "runs": [{ "text": "not-an-email" }] }
+            }
+        });
+        assert_eq!(
+            parse_google_account_info(&fallback),
+            (None, Some("Fallback Name".to_string()))
+        );
+
+        let injected = json!({
+            "googleAccountHeaderRenderer": {
+                "name": { "simpleText": "Bad\nName" },
+                "email": { "simpleText": "evil@gmail.com\r\n" }
+            }
+        });
+        assert_eq!(parse_google_account_info(&injected), (None, None));
     }
 }

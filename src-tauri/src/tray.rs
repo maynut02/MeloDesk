@@ -480,7 +480,7 @@ impl TrayController {
         let scale = scale_factor_for(app, anchor);
         let initial = compute_placement(anchor, DEFAULT_WIDTH, DEFAULT_HEIGHT, scale);
 
-        let popup = match WebviewWindowBuilder::new(
+        let mut popup_builder = WebviewWindowBuilder::new(
             app,
             &label,
             WebviewUrl::App("tray.html".into()),
@@ -500,8 +500,16 @@ impl TrayController {
         .visible(false)
         .disable_drag_drop_handler()
         .devtools(cfg!(debug_assertions))
-        .on_navigation(|url| crate::is_allowed_app_page_url(url, "/tray.html"))
-        .build()
+        .on_navigation(|url| crate::is_allowed_app_page_url(url, "/tray.html"));
+
+        #[cfg(windows)]
+        let tray_browser_args = crate::shared_webview_browser_args();
+        #[cfg(windows)]
+        {
+            popup_builder = popup_builder.additional_browser_args(&tray_browser_args);
+        }
+
+        let popup = match popup_builder.build()
         {
             Ok(w) => w,
             Err(err) => {

@@ -51,7 +51,7 @@ export function LibraryPage() {
             {connected ? <NewPlaylist /> : null}
           </div>
           {account?.connected === false ? (
-            <ConnectNotice>YouTube Music 계정을 연결하면 내 플레이리스트와 좋아요 표시한 음악이 표시됩니다.</ConnectNotice>
+            <ConnectNotice>Google 계정을 연결하면 내 플레이리스트와 좋아요 표시한 음악이 표시됩니다.</ConnectNotice>
           ) : connected ? (
             <Contents />
           ) : (

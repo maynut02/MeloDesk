@@ -41,7 +41,7 @@ export function HomePage() {
         <main className={page.main}>
           {account?.connected === false ? (
             <ConnectNotice>
-              YouTube Music 계정을 연결하면 추천 음악과 보관함이 표시되고 음악을 재생할 수 있습니다.
+              Google 계정을 연결하면 추천 음악과 보관함이 표시되고 음악을 재생할 수 있습니다.
             </ConnectNotice>
           ) : (
             <Feed connected={account?.connected === true} />

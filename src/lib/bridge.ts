@@ -42,8 +42,12 @@ export type LyricsSearch = ({ track: string; artist: string } | { q: string }) &
   videoId?: string;
 };
 
-/** YouTube Music 계정 연결 상태. 앱 전용 로그인 세션이 있는지만 말한다(구독 여부는 모른다). */
-export type AccountStatus = { connected: boolean };
+/** Google 계정 연결 상태. 연결된 경우 Google 이메일과 표시 이름도 함께 담는다. */
+export type AccountStatus = {
+  connected: boolean;
+  email?: string;
+  name?: string;
+};
 
 /** AirPlay 출력 연결 상태 */
 export type AirPlayStatus = "disconnected" | "connecting" | "connected" | "reconnecting" | "error";

@@ -65,6 +65,11 @@
   pointer-events: auto;
 }
 
+/* 업데이트 알림 버튼이 나타난 동안은 오른쪽 묶음 폭을 5칸으로 넓혀 가운데 검색칸과 겹치지 않게 한다. */
+.bar:has([data-update-control]) {
+  --window-controls: calc(2.5rem * 5 + var(--gap) * 4);
+}
+
 .search,
 .menuAnchor,
 .morph,
@@ -88,13 +93,76 @@
   }
 }
 
-/* 창 버튼: 최소화, 최대화(또는 이전 크기로), 닫기. 메뉴 버튼과 같은 원(.menuButton)이고 가운데 묶음과 같은 줄에 놓인다. */
+/* 창 버튼: (업데이트 감지 시 알림 버튼·)미니 플레이어, 최소화, 최대화(또는 이전 크기로), 닫기. */
 .windowControls {
   position: absolute;
   top: 1rem;
   right: var(--edge);
   display: flex;
   gap: var(--gap);
+}
+
+/* 업데이트 패널이 펼쳐진 동안은 가운데 검색칸·설정 메뉴보다 위에 쌓인다. */
+.windowControls:has(.morph:not([hidden])) {
+  z-index: 3;
+}
+
+/* 상단 바 업데이트 알림 버튼 및 펼침 패널(UpdateMenu) */
+.updateAnchor {
+  transition:
+    opacity var(--dur-md) var(--ease-out),
+    transform var(--dur-md) var(--ease-out);
+}
+
+@starting-style {
+  .updateAnchor {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+}
+
+.updateButton {
+  color: #93c5fd;
+}
+
+.updateButton[aria-expanded="true"],
+.updateButton:focus-visible {
+  color: #bfdbfe;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .updateButton:hover:not(:disabled) {
+    color: #bfdbfe;
+  }
+}
+
+.updateButtonDot {
+  position: absolute;
+  top: 0.4375rem;
+  right: 0.4375rem;
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 50%;
+  background-color: #60a5fa;
+  box-shadow: 0 0 0 2px oklch(from var(--surface) l c h / 0.85);
+  pointer-events: none;
+}
+
+.updateButtonDot[data-busy] {
+  background-color: #fbbf24;
+  animation: skeleton-pulse 0.9s ease-in-out infinite alternate;
+}
+
+.updateMenu {
+  width: min(var(--menu-width, 19rem), calc(100vw - 14rem));
+}
+
+.updateBody {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  margin-top: 0.375rem;
+  padding: 0 0.25rem 0.125rem;
 }
 
 /*
@@ -167,6 +235,12 @@
   background-color: var(--glass-active);
   box-shadow: var(--focus-inset);
   outline: none;
+}
+
+/* 펼침 결과 패널(.searchPanel)이 이미 뒤에서 배경을 흐리므로, 열린 동안에는 입력칸의 중첩 backdrop-filter 렌더 패스를 끈다. */
+.search:has(.searchPanel:not([hidden])) .input {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 /* 검색어 지우기 버튼 자리만큼 오른쪽 여백을 늘려 글자가 버튼 밑으로 들어가지 않게 한다. */
@@ -276,6 +350,12 @@
   z-index: 1;
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
+}
+
+/* 펼침 패널(.morph)이 버튼 바로 뒤를 이미 흐리므로, 열린 동안에는 중첩 backdrop-filter 렌더 패스를 생략한다. */
+.menuButton[aria-expanded="true"] {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 /*
@@ -1078,6 +1158,10 @@
   cursor: pointer;
 }
 
+.item:not(:has(.itemDescription)) {
+  align-items: center;
+}
+
 /* 맞붙은 항목 사이의 틈(globals.css의 --row-gap): 아래 항목의 위 테두리다. 첫 항목·끝 항목의 바깥쪽은 패널 여백 그대로다. */
 .item + .item {
   border-top-width: var(--row-gap);
@@ -1559,6 +1643,7 @@ svg.itemCheck {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+  margin-top: 0.375rem;
   padding-bottom: 0.375rem;
 }
 
@@ -1843,12 +1928,56 @@ svg.itemCheck {
   line-height: 1.3;
 }
 
-.aboutMeta {
+/* Google 계정 연결 요약 및 프로필 카드 */
+.accountSummary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.accountCard {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 0.375rem 0 0.25rem;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid rgb(255 255 255 / 0.07);
+  border-radius: calc(var(--radius) - var(--pad));
+  background-color: rgb(255 255 255 / 0.05);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06);
+}
+
+.accountName {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg);
+  font-size: var(--text-meta);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.accountBadge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.3125rem;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  background-color: var(--glass);
   color: var(--fg-muted);
   font-size: var(--text-caption);
-  line-height: 1.4;
-  word-break: keep-all;
-  text-wrap: pretty;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.accountEmail {
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .aboutUpdate {
@@ -1900,10 +2029,30 @@ svg.itemCheck {
 
 .aboutReleaseHead {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.375rem 0.5rem;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.3125rem;
   padding-inline: 0.375rem;
+}
+
+.aboutReleaseVersions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.aboutVersionCurrent {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+
+.aboutVersionArrow {
+  color: var(--fg-placeholder);
+  font-size: var(--text-caption);
+  line-height: 1;
 }
 
 .aboutVersionPill {
@@ -1919,7 +2068,6 @@ svg.itemCheck {
 }
 
 .aboutReleaseMeta {
-  flex-basis: 100%;
   color: var(--fg-muted);
   font-size: var(--text-caption);
   font-variant-numeric: tabular-nums;
@@ -2002,8 +2150,8 @@ svg.itemCheck {
   animation: skeleton-pulse 0.9s ease-in-out infinite alternate;
 }
 
-:root[data-doc-hidden] :is(.aboutStatusDot[data-status="busy"], .aboutProgressFill[data-indeterminate]),
-:is([inert], [hidden]) :is(.aboutStatusDot[data-status="busy"], .aboutProgressFill[data-indeterminate]) {
+:root[data-doc-hidden] :is(.aboutStatusDot[data-status="busy"], .aboutProgressFill[data-indeterminate], .updateButtonDot[data-busy]),
+:is([inert], [hidden]) :is(.aboutStatusDot[data-status="busy"], .aboutProgressFill[data-indeterminate], .updateButtonDot[data-busy]) {
   animation-play-state: paused;
 }
 
@@ -2079,13 +2227,15 @@ svg.itemCheck {
   .eqFill,
   .eqValue,
   .aboutProgressFill,
+  .updateAnchor,
   .switch,
   .switch::after {
     transition-duration: 0ms;
   }
 
   .aboutStatusDot[data-status="busy"],
-  .aboutProgressFill[data-indeterminate] {
+  .aboutProgressFill[data-indeterminate],
+  .updateButtonDot[data-busy] {
     animation: none;
   }
 

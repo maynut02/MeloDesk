@@ -1228,7 +1228,10 @@ impl WindowModeController {
         .on_navigation(|url| crate::is_allowed_app_page_url(url, "/mini-queue.html"));
 
         #[cfg(windows)]
+        let mini_queue_browser_args = crate::shared_webview_browser_args();
+        #[cfg(windows)]
         {
+            builder = builder.additional_browser_args(&mini_queue_browser_args);
             builder = builder.no_redirection_bitmap(true);
             builder = builder.owner(&mini_win)?;
         }
@@ -1814,7 +1817,10 @@ impl WindowModeController {
         .on_navigation(|url| crate::is_allowed_app_page_url(url, "/mini.html"));
 
         #[cfg(windows)]
+        let mini_browser_args = crate::shared_webview_browser_args();
+        #[cfg(windows)]
         {
+            builder = builder.additional_browser_args(&mini_browser_args);
             // WS_EX_NOREDIRECTIONBITMAP is required by Windows.UI.Composition HostBackdropBrush
             // so DWM composites the rounded Gaussian blur visuals underneath WebView2 cleanly.
             builder = builder.no_redirection_bitmap(true);

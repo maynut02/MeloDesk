@@ -45,6 +45,10 @@ let appInfoInFlight: Promise<AppInfo | null> | null = null;
 let checkInFlight: Promise<UpdateCheckResult | null> | null = null;
 let installInFlight: Promise<boolean> | null = null;
 let progressUnlisten: (() => void) | null = null;
+let startupCheckScheduled = false;
+
+/** 콜드 스타트·홈 피드 로딩을 방해하지 않도록 앱 시작 후 여유를 두고 백그라운드 확인한다. */
+const STARTUP_CHECK_DELAY_MS = 2500;
 
 function setSnapshot(patch: Partial<UpdaterSnapshot>): void {
   const next: UpdaterSnapshot = { ...snapshot, ...patch };
@@ -94,18 +98,28 @@ export function loadAppInfo(): Promise<AppInfo | null> {
   return request;
 }
 
-/** GitHub Releases에서 최신 버전을 확인한다. 사용자가 명시적으로 요청할 때만 호출한다. */
-export function checkForUpdates(): Promise<UpdateCheckResult | null> {
+/**
+ * GitHub Releases에서 최신 버전을 확인한다.
+ * `silent: true`는 앱 시작 시 자동 확인용으로, 진행 표시·실패 오류 없이 새 버전이 있을 때만 상태를 갱신한다.
+ */
+export function checkForUpdates(options?: { silent?: boolean }): Promise<UpdateCheckResult | null> {
+  const silent = options?.silent === true;
   if (isBusyTransfer(snapshot.status)) return Promise.resolve(snapshot.updateInfo);
+  if (silent && (snapshot.status !== "idle" || checkInFlight)) {
+    return Promise.resolve(snapshot.updateInfo);
+  }
   if (checkInFlight) return checkInFlight;
 
   void loadAppInfo();
-  setSnapshot({ status: "checking", error: null, progress: null });
+  if (!silent) {
+    setSnapshot({ status: "checking", error: null, progress: null });
+  }
 
   const request = api
     .checkUpdate()
     .then(
       (result) => {
+        if (isBusyTransfer(snapshot.status)) return result;
         setSnapshot({
           status: result.hasUpdate ? "available" : "up-to-date",
           updateInfo: result,
@@ -115,6 +129,7 @@ export function checkForUpdates(): Promise<UpdateCheckResult | null> {
         return result;
       },
       (error: unknown) => {
+        if (silent) return null;
         const message = apiErrorMessage(error, "업데이트를 확인하지 못했습니다. 네트워크 연결을 확인해 주세요.");
         setSnapshot({
           status: "error",
@@ -130,6 +145,15 @@ export function checkForUpdates(): Promise<UpdateCheckResult | null> {
 
   checkInFlight = request;
   return request;
+}
+
+/** 앱 실행 직후 1회만 백그라운드로 새 버전을 조용히 감지한다. */
+export function scheduleStartupUpdateCheck(): void {
+  if (startupCheckScheduled || typeof window === "undefined" || !window.bridge) return;
+  startupCheckScheduled = true;
+  window.setTimeout(() => {
+    void checkForUpdates({ silent: true });
+  }, STARTUP_CHECK_DELAY_MS);
 }
 
 /** 확인된 최신 업데이트를 내려받아 SHA-256 무결성 검증 후 설치를 시작한다. */
@@ -234,6 +258,67 @@ export function formatPublishedDate(iso: string | null): string | null {
   const m = String(parsed.getMonth() + 1).padStart(2, "0");
   const d = String(parsed.getDate()).padStart(2, "0");
   return `${y}. ${m}. ${d}.`;
+}
+
+/** GitHub 릴리즈 본문의 마크다운 기호(`##`, `- `, `**`, `` ` ``)를 읽기 좋은 일반 텍스트로 정리한다. */
+export function formatReleaseNotes(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s{0,3}#{1,6}\s+/, "")
+        .replace(/^\s*[-*]\s+/, "• ")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/__([^_]+)__/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .trimEnd(),
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+export type TransferDisplay = {
+  isTransferring: boolean;
+  label: string;
+  rawPercent: number | null;
+  progressRatio: number;
+  counter: string;
+};
+
+/** 다운로드·무결성 검증·설치 진행률 표시 값을 한 곳에서 계산한다. */
+export function getTransferDisplay(status: UpdaterStatus, progress: UpdateProgress | null): TransferDisplay {
+  const isTransferring = isBusyTransfer(status);
+  const label =
+    status === "verifying"
+      ? "무결성 확인 중…"
+      : status === "installing"
+        ? "업데이트 적용 중…"
+        : "다운로드 중…";
+
+  const rawPercent =
+    status === "verifying" || status === "installing"
+      ? 100
+      : progress?.percent !== null && progress?.percent !== undefined
+        ? Math.max(0, Math.min(100, progress.percent))
+        : progress?.totalBytes && progress.totalBytes > 0
+          ? Math.max(0, Math.min(100, (progress.downloadedBytes / progress.totalBytes) * 100))
+          : null;
+
+  const progressRatio = rawPercent !== null ? rawPercent / 100 : 0.16;
+  const counter =
+    progress?.totalBytes && progress.totalBytes > 0
+      ? `${formatBytesMb(progress.downloadedBytes)} / ${formatBytesMb(progress.totalBytes)} MB · ${Math.round(rawPercent ?? 0)}%`
+      : rawPercent !== null
+        ? `${Math.round(rawPercent)}%`
+        : progress && progress.downloadedBytes > 0
+          ? `${formatBytesMb(progress.downloadedBytes)} MB`
+          : "";
+
+  return { isTransferring, label, rawPercent, progressRatio, counter };
 }
 
 function subscribe(listener: () => void): () => void {

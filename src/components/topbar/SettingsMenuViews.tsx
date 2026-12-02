@@ -61,6 +61,8 @@ import {
   FALLBACK_REPOSITORY_URL,
   formatBytesMb,
   formatPublishedDate,
+  formatReleaseNotes,
+  getTransferDisplay,
   installAvailableUpdate,
   openExternalUrl,
   useUpdaterState,
@@ -78,7 +80,7 @@ type PlaybackSub = "quality" | "eq" | "crossfade";
 const SUB_TITLES: Record<SettingsSub, string> = {
   airplay: "AirPlay 출력",
   playback: "재생",
-  account: "YouTube Music 계정",
+  account: "Google 계정",
   about: "정보",
 };
 
@@ -471,11 +473,9 @@ function PlaybackSubView({
 
 function AccountSummary() {
   const account = useAccountStatus();
-  return (
-    <span className={styles.itemDescription}>
-      {account === null ? "확인 중" : account.connected ? "연결됨" : "연결되지 않음"}
-    </span>
-  );
+  const text =
+    account === null ? "확인 중" : account.connected ? (account.email ?? "연결됨") : "연결되지 않음";
+  return <span className={`${styles.itemDescription} ${styles.accountSummary}`}>{text}</span>;
 }
 
 function QualitySubView() {
@@ -534,7 +534,6 @@ function EqSubView() {
   };
   return (
     <div className={styles.eqPanel}>
-      <p className={`${styles.itemDescription} ${styles.menuHelper}`}>5개 대역의 음색을 실시간으로 조절합니다.</p>
       <div className={styles.eqPresets}>
         {EQ_PRESETS.map((preset) => {
           const active = activeEqPreset?.id === preset.id;
@@ -678,14 +677,26 @@ function AccountSubView({ onClose }: { onClose: () => void }) {
   };
   return (
     <>
+      {account?.connected ? (
+        <div className={styles.accountCard}>
+          <div className={styles.aboutHead}>
+            <span className={styles.accountName}>{account.name ?? "Google 계정"}</span>
+            <span className={styles.accountBadge}>
+              <span className={styles.aboutStatusDot} data-status="ok" aria-hidden="true" />
+              <span>연결됨</span>
+            </span>
+          </div>
+          {account.email ? <p className={styles.accountEmail}>{account.email}</p> : null}
+        </div>
+      ) : null}
       <button type="button" role="menuitem" tabIndex={-1} className={styles.item} onClick={openLogin}>
         <span className={styles.itemText}>
           <span className={styles.itemLabel}>{account?.connected ? "계정 창 열기" : "Google 계정으로 로그인"}</span>
-          <span className={styles.itemDescription}>
-            {account?.connected
-              ? "연결된 계정을 확인하거나 다른 계정으로 바꿉니다."
-              : "로그인 창이 열립니다. 비밀번호는 Google에만 입력됩니다."}
-          </span>
+          {!account?.connected ? (
+            <span className={styles.itemDescription}>
+              로그인 창이 열립니다. 비밀번호는 Google에만 입력됩니다.
+            </span>
+          ) : null}
         </span>
       </button>
       {account?.connected ? (
@@ -697,8 +708,7 @@ function AccountSubView({ onClose }: { onClose: () => void }) {
           onClick={disconnect}
         >
           <span className={styles.itemText}>
-            <span className={styles.itemLabel}>연결 해제</span>
-            <span className={styles.itemDescription}>이 앱에 저장된 로그인 정보를 삭제합니다.</span>
+            <span className={styles.itemLabel}>계정 연결 해제</span>
           </span>
         </button>
       ) : null}
@@ -719,38 +729,12 @@ function AboutSubView() {
   const releasesUrl = appInfo?.releasesUrl ?? FALLBACK_RELEASES_URL;
 
   const isChecking = status === "checking";
-  const isTransferring = status === "downloading" || status === "verifying" || status === "installing";
-
-  const transferLabel =
-    status === "verifying"
-      ? "무결성 확인 중…"
-      : status === "installing"
-        ? "업데이트 적용 중…"
-        : "다운로드 중…";
-
-  const rawPercent =
-    status === "verifying" || status === "installing"
-      ? 100
-      : progress?.percent !== null && progress?.percent !== undefined
-        ? Math.max(0, Math.min(100, progress.percent))
-        : progress?.totalBytes && progress.totalBytes > 0
-          ? Math.max(0, Math.min(100, (progress.downloadedBytes / progress.totalBytes) * 100))
-          : null;
-
-  const progressRatio = rawPercent !== null ? rawPercent / 100 : 0.16;
-  const progressCounter =
-    progress?.totalBytes && progress.totalBytes > 0
-      ? `${formatBytesMb(progress.downloadedBytes)} / ${formatBytesMb(progress.totalBytes)} MB · ${Math.round(rawPercent ?? 0)}%`
-      : rawPercent !== null
-        ? `${Math.round(rawPercent)}%`
-        : progress && progress.downloadedBytes > 0
-          ? `${formatBytesMb(progress.downloadedBytes)} MB`
-          : "";
+  const transfer = getTransferDisplay(status, progress);
 
   const releaseDate = updateInfo ? formatPublishedDate(updateInfo.publishedAt) : null;
   const releaseSize = updateInfo?.assetSize && updateInfo.assetSize > 0 ? `${formatBytesMb(updateInfo.assetSize)} MB` : null;
   const releaseMetaParts = [releaseDate, releaseSize].filter((part): part is string => part !== null);
-  const releaseNotes = updateInfo?.releaseNotes.replace(/\r\n/g, "\n").trim() ?? "";
+  const releaseNotes = formatReleaseNotes(updateInfo?.releaseNotes);
 
   return (
     <div className={styles.aboutPanel}>
@@ -762,29 +746,28 @@ function AboutSubView() {
           </div>
           {installKindLabel ? <span className={styles.aboutBadge}>{installKindLabel}</span> : null}
         </div>
-        <p className={styles.aboutMeta}>YouTube Music 데스크톱 플레이어 · MIT License</p>
       </div>
 
       <div className={styles.aboutUpdate}>
-        {isTransferring ? (
+        {transfer.isTransferring ? (
           <>
             <div className={styles.aboutProgressBlock} aria-live="polite">
               <div className={styles.aboutProgressHead}>
-                <span className={styles.aboutStatusText}>{transferLabel}</span>
-                {progressCounter ? <span className={styles.aboutProgressMetric}>{progressCounter}</span> : null}
+                <span className={styles.aboutStatusText}>{transfer.label}</span>
+                {transfer.counter ? <span className={styles.aboutProgressMetric}>{transfer.counter}</span> : null}
               </div>
               <div
                 className={styles.aboutProgressTrack}
                 role="progressbar"
-                aria-label={transferLabel}
+                aria-label={transfer.label}
                 aria-valuemin={0}
                 aria-valuemax={100}
-                aria-valuenow={rawPercent !== null ? Math.round(rawPercent) : undefined}
+                aria-valuenow={transfer.rawPercent !== null ? Math.round(transfer.rawPercent) : undefined}
               >
                 <span
                   className={styles.aboutProgressFill}
-                  data-indeterminate={rawPercent === null ? "" : undefined}
-                  style={{ "--about-progress": progressRatio } as CSSProperties}
+                  data-indeterminate={transfer.rawPercent === null ? "" : undefined}
+                  style={{ "--about-progress": transfer.progressRatio } as CSSProperties}
                 />
               </div>
             </div>
@@ -795,8 +778,13 @@ function AboutSubView() {
         ) : status === "available" && updateInfo ? (
           <>
             <div className={styles.aboutReleaseHead}>
-              <span className={styles.aboutVersionPill}>v{updateInfo.latestVersion}</span>
-              <span className={styles.aboutStatusText}>새 버전이 있습니다</span>
+              <span className={styles.aboutReleaseVersions}>
+                <span className={styles.aboutVersionCurrent}>v{appInfo?.version ?? updateInfo.currentVersion}</span>
+                <span className={styles.aboutVersionArrow} aria-hidden="true">
+                  →
+                </span>
+                <span className={styles.aboutVersionPill}>v{updateInfo.latestVersion}</span>
+              </span>
               {releaseMetaParts.length > 0 ? (
                 <span className={styles.aboutReleaseMeta}>{releaseMetaParts.join(" · ")}</span>
               ) : null}
@@ -868,9 +856,7 @@ function AboutSubView() {
                 <span className={styles.aboutStatusDot} data-status="busy" aria-hidden="true" />
                 <span className={styles.aboutStatusText}>새 버전을 확인하는 중…</span>
               </p>
-            ) : (
-              <p className={styles.aboutHint}>GitHub Releases에서 새 버전을 확인합니다.</p>
-            )}
+            ) : null}
             <div className={styles.aboutActions}>
               <button
                 type="button"
@@ -907,7 +893,6 @@ function AboutSubView() {
         >
           <span className={styles.itemText}>
             <span className={styles.itemLabel}>GitHub 저장소</span>
-            <span className={styles.itemDescription}>소스 코드 및 이슈 제보</span>
           </span>
           <ExternalLinkIcon className={styles.itemEnd} />
         </button>
@@ -920,7 +905,6 @@ function AboutSubView() {
         >
           <span className={styles.itemText}>
             <span className={styles.itemLabel}>릴리즈 노트</span>
-            <span className={styles.itemDescription}>전체 버전 변경 내역 보기</span>
           </span>
           <ExternalLinkIcon className={styles.itemEnd} />
         </button>
@@ -1019,7 +1003,7 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
         >
           <UserIcon className={styles.itemIcon} />
           <span className={styles.itemText}>
-            <span className={styles.itemLabel}>YouTube Music 계정</span>
+            <span className={styles.itemLabel}>Google 계정</span>
             <AccountSummary />
           </span>
           <ChevronRightIcon className={styles.itemEnd} />
@@ -1036,7 +1020,6 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
           <KeyboardIcon className={styles.itemIcon} />
           <span className={styles.itemText}>
             <span className={styles.itemLabel}>키보드 단축키</span>
-            <span className={styles.itemDescription}>재생·탐색 단축키 안내 보기</span>
           </span>
           <kbd className={`${styles.enterHint} ${styles.itemEnd}`}>?</kbd>
         </button>

@@ -9,7 +9,14 @@ let inFlight = false;
 let notified = false;
 
 function setStatus(next: AccountStatus): void {
-  if (current !== null && current.connected === next.connected) return;
+  if (
+    current !== null &&
+    current.connected === next.connected &&
+    current.email === next.email &&
+    current.name === next.name
+  ) {
+    return;
+  }
   current = next;
   for (const listener of listeners) listener();
 }

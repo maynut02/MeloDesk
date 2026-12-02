@@ -30,7 +30,7 @@ export function HistoryView() {
         <h1 className={page.heading}>재생 기록</h1>
       </div>
       {account?.connected === false ? (
-        <ConnectNotice>YouTube Music 계정을 연결하면 재생 기록이 표시됩니다.</ConnectNotice>
+        <ConnectNotice>Google 계정을 연결하면 재생 기록이 표시됩니다.</ConnectNotice>
       ) : account?.connected ? (
         <Sections key={epoch} />
       ) : (

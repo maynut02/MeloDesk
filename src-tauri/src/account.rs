@@ -131,6 +131,23 @@ impl CookieStore {
 type StatusChangeCallback = Arc<dyn Fn(AccountStatus) + Send + Sync>;
 type LoginClosedCallback = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Debug, Clone, Default)]
+struct CachedAccountProfile {
+    session_gen: u64,
+    email: Option<String>,
+    name: Option<String>,
+}
+
+pub(crate) struct ProfileFetchGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for ProfileFetchGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub struct AccountManager {
     data_dir: PathBuf,
@@ -139,6 +156,8 @@ pub struct AccountManager {
     disconnecting: Arc<AtomicBool>,
     persist_lock: Arc<Mutex<()>>,
     session_gen: Arc<AtomicU64>,
+    profile: Arc<RwLock<Option<CachedAccountProfile>>>,
+    profile_fetching: Arc<AtomicBool>,
     last_connected: Arc<Mutex<Option<bool>>>,
     on_status_change: Arc<RwLock<Option<StatusChangeCallback>>>,
     on_login_closed: Arc<RwLock<Option<LoginClosedCallback>>>,
@@ -157,6 +176,8 @@ impl AccountManager {
             disconnecting: Arc::new(AtomicBool::new(false)),
             persist_lock: Arc::new(Mutex::new(())),
             session_gen: Arc::new(AtomicU64::new(1)),
+            profile: Arc::new(RwLock::new(None)),
+            profile_fetching: Arc::new(AtomicBool::new(false)),
             last_connected: Arc::new(Mutex::new(None)),
             on_status_change: Arc::new(RwLock::new(None)),
             on_login_closed: Arc::new(RwLock::new(None)),
@@ -258,9 +279,68 @@ impl AccountManager {
             .to_string()
     }
 
+    pub(crate) fn session_generation(&self) -> u64 {
+        self.session_gen.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn cached_profile(&self) -> Option<(Option<String>, Option<String>)> {
+        if !self.is_connected() {
+            return None;
+        }
+        let current_gen = self.session_generation();
+        let guard = self.profile.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|p| p.session_gen == current_gen)
+            .map(|p| (p.email.clone(), p.name.clone()))
+    }
+
+    pub(crate) fn set_cached_profile(
+        &self,
+        expected_gen: u64,
+        email: Option<String>,
+        name: Option<String>,
+    ) -> bool {
+        if !self.is_connected() || self.session_generation() != expected_gen {
+            return false;
+        }
+        let mut guard = self.profile.write().unwrap_or_else(|e| e.into_inner());
+        if !self.is_connected() || self.session_generation() != expected_gen {
+            return false;
+        }
+        *guard = Some(CachedAccountProfile {
+            session_gen: expected_gen,
+            email,
+            name,
+        });
+        true
+    }
+
+    pub(crate) fn clear_cached_profile(&self) {
+        let mut guard = self.profile.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    pub(crate) fn try_begin_profile_fetch(&self) -> Option<ProfileFetchGuard> {
+        self.profile_fetching
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| ProfileFetchGuard {
+                flag: Arc::clone(&self.profile_fetching),
+            })
+    }
+
     pub(crate) fn status(&self) -> AccountStatus {
+        let connected = self.is_connected();
+        let (email, name) = if connected {
+            self.cached_profile().unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
         AccountStatus {
-            connected: self.is_connected(),
+            connected,
+            email,
+            name,
         }
     }
 
@@ -317,16 +397,24 @@ impl AccountManager {
             if self.disconnecting.load(Ordering::SeqCst) || guard.map == next_cookies {
                 None
             } else {
-                let gen = self.session_gen.load(Ordering::SeqCst);
+                let sapisid_changed = guard.map.get("SAPISID") != next_cookies.get("SAPISID");
+                let gen = if sapisid_changed {
+                    self.session_gen.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    self.session_gen.load(Ordering::SeqCst)
+                };
                 guard.map = next_cookies;
                 guard.rebuild_cached();
                 self.has_sapisid.store(guard.has_sapisid, Ordering::Release);
-                Some((gen, guard.map.clone()))
+                Some((gen, sapisid_changed, guard.map.clone()))
             }
         };
-        if let Some((gen, map)) = snapshot {
+        if let Some((gen, sapisid_changed, map)) = snapshot {
+            if sapisid_changed {
+                self.clear_cached_profile();
+            }
             self.persist_if_generation(gen, &map);
-            self.publish(false);
+            self.publish(sapisid_changed);
         }
     }
 
@@ -447,6 +535,7 @@ impl AccountManager {
         }
         // Invalidate any in-flight cookie persistence snapshot captured before disconnect.
         self.session_gen.fetch_add(1, Ordering::SeqCst);
+        self.clear_cached_profile();
 
         // Clear cookies in login window if open and wait for DeleteAllCookies before destroying it.
         if let Some(win) = app.get_webview_window("google-login") {
