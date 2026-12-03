@@ -1,0 +1,186 @@
+# MeloDesk Design System (`DESIGN.md`)
+
+MeloDesk의 UI/UX 설계 원칙과 구현 계약을 정의하는 기준 문서입니다. 모든 신규 화면·컴포넌트·모션·접근성 작업은 이 문서의 토큰과 규칙을 따르며, 의도적인 예외가 필요할 때는 코드 주석에 이유를 남깁니다.
+
+---
+
+## 1. 핵심 철학
+
+- **경량 네이티브 감각**: 외부 UI 프레임워크 없이 순수 CSS Modules + 네이티브 `<dialog>` / `popover="manual"` / `<input type="range">` / Web Animations API(WAAPI)로 구축합니다.
+- **테두리 없는 유리(Borderless Glass) + 고대비 경계 분리**: 일반 다크 화면에서는 1px 테두리 대신 OKLCH 반투명 표면과 하향 그림자로 층위를 표현하고, `prefers-contrast: more` 및 Windows 고대비(`forced-colors: active`)에서만 명시적 경계와 시스템 색상을 세웁니다.
+- **감각적 미디어 모션 + 키보드 즉각성**: 음악 플레이어 특유의 생동감 있는 공간 모션(스프링 펼침 메뉴 `.morph`, 블러-포커스 `.reveal`, `IconSwap` 모핑, 미니 플레이어 `shape()` 시크바/음량바 모핑, 가사 깊이감 블러 및 상시 간주 `...`, 시트 펼침/접힘, FLIP 재배치)을 살리되, 키보드 목록 탐색(`aria-selected="true"`)과 `<Activity>` 캐시 라우트 전환은 `0ms` 즉각 응답으로 마찰을 없앱니다.
+
+---
+
+## 2. 동심원 반지름 & 기하 규칙 (Concentric Radii)
+
+둥근 요소 안에 또 다른 둥근 요소가 중첩될 때는 모서리 간격이 일정하게 유지되도록 **항상 동심원 공식**을 적용합니다.
+
+```text
+R_outer = R_inner + padding
+```
+
+| 토큰 / 규칙 | 값 | 용도 |
+|---|---|---|
+| `--control-size` | `2.5rem` (40px) | 원형 버튼, 알약 버튼, 검색칸, 입력칸 표준 높이 |
+| `--control-radius` | `calc(var(--control-size) / 2)` (`1.25rem`) | 조작 요소 기본 반지름 |
+| `--panel-pad` | `0.375rem` (6px) | 펼침 메뉴·검색 패널·옆 패널 내부 여백 (패널 반지름 = `--control-radius + --panel-pad`) |
+| `--thumb-radius` | `0.75rem` (12px) | 썸네일·대화상자 내부 카드 반지름 |
+| `--row-pad` | `0.5rem` (8px) | 트랙 줄 안쪽 여백 |
+| `--row-radius` | `calc(var(--thumb-radius) + var(--row-pad))` (`1.25rem`) | 트랙 줄 반지름 (`--control-radius`와 일치) |
+| `Dialog` 반지름 | `calc(var(--inner-radius) + var(--pad))` | `--inner-radius: var(--thumb-radius)`, `--pad: 1rem` |
+
+- **`ButtonGroup` 모서리 규칙 (`ButtonGroup.module.css`)**: 이어진 버튼 묶음의 바깥 모서리는 `999px` 대신 실제 값 `--outer: var(--control-radius)`를, 맞닿는 안쪽 모서리는 `--inner: calc(var(--outer) / 3)`를 명시합니다. (`999px`을 섞으면 브라우저 반지름 축소 비율 계산으로 안쪽 모서리가 `0`에 가깝게 뭉개집니다.)
+- **1px 줄 간격 DPI 규칙 (`--row-gap: 1px`)**: 인접한 목록 줄·메뉴 항목 사이는 아래 줄의 투명 상단 테두리(`border-top: var(--row-gap) solid transparent`) + `background-clip: padding-box`로 벌립니다. 125%·150% Windows 배율에서도 균일한 1 물리 픽셀을 유지하며, 포인터가 줄 사이를 지날 때 호버가 끊기지 않습니다.
+
+---
+
+## 3. 4px 간격 격자, 타이포그래피 & 아이콘
+
+### 간격 격자 (`globals.css`)
+- 기본 단위는 **`0.25rem` (4px) 배수**: `0.25`, `0.5`, `0.75`, `1`, `1.25`, `1.5`, `2`, `2.5rem`.
+- `1rem` 미만의 밀집 구간에 한해 **2px 보조 단계**(`0.125`, `0.375`, `0.625rem`)를 허용합니다. `1rem` 이상에는 사용하지 않습니다.
+- 동심원 모서리를 이루는 컨테이너의 바깥 여백은 상하·좌우를 동일하게 맞춥니다.
+
+### 6단계 글자 크기 (`globals.css`)
+임의의 중간 크기(`14px`, `17px` 등)를 섞지 않고 아래 6단계만 사용합니다. 같은 묶음 안의 위계는 `font-weight`와 `--fg-muted`로 구분합니다. (가사 본문만 창 폭에 비례하는 자체 크기 허용)
+
+| 토큰 | 크기 | 용도 |
+|---|---:|---|
+| `--text-caption` | `0.75rem` (12px) | 시각·단축키 배지·섹션 소제목 |
+| `--text-meta` | `0.8125rem` (13px) | 트랙 부제·설명·안내 문구·토스트·툴팁 |
+| `--text-body` | `0.9375rem` (15px) | 메뉴 항목·버튼·입력칸·사이드 패널 트랙 제목 |
+| `--text-title` | `1rem` (16px) | 곡 줄 제목·패널/대화상자 제목 |
+| `--text-heading` | `1.25rem` (20px) | 화면 제목 |
+| `--text-display` | `1.5rem` (24px) | 플레이리스트/아티스트 주인공 제목·재생 화면 곡 제목 |
+
+- **숫자 정렬**: 재생 시간, 남은 시간, 트랙 번호, 카운터에는 반드시 `font-variant-numeric: tabular-nums`를 적용합니다.
+- **시각 포맷 가드 (`src/lib/lyrics.ts`)**:
+  - `formatTime(ms)`: `NaN`·`Infinity`·음수는 `"0:00"`으로 방어하고, `≥ 3600s`는 `h:mm:ss`, 미만은 `m:ss`로 표시합니다.
+  - `formatStamp(ms)`: `NaN`·`Infinity`·음수는 `"0:00.00"`으로 방어하고, LRC 왕복 호환성(`formatLrc` ↔ `parseLrc`)을 위해 `m:ss.xx` 형식을 유지합니다.
+- **호버/선택 시 굵기 고정**: `:hover`·`:active`·`[aria-selected="true"]`에서 `font-weight`를 바꾸지 않습니다(가로 글자 폭 점프 방지).
+
+### 아이콘 규칙 (`src/components/icons*.tsx`)
+- 모든 SVG는 **16단위 격자**(`viewBox="0 0 16 16"`)를 사용합니다.
+- 크기 토큰: `--icon-sm: 1.25rem` (목록·메뉴·알약 내부), `--icon-md: 1.5rem` (원형 버튼 내부).
+- 선 아이콘(`svg[data-outline] > *`)은 `stroke-width: var(--icon-stroke, 1.75px)` + `vector-effect: non-scaling-stroke`로 크기가 달라도 동일한 시각 굵기를 유지합니다.
+- 반투명 흐림이 필요한 아이콘 버튼(`.muted`)은 SVG 색에 알파를 직접 주지 않고, 불투명 `--fg`를 유지한 채 자식 SVG/IconSwap의 `opacity`만 낮춰 `fill`+`stroke` 이중 합성을 방지합니다.
+
+---
+
+## 4. OKLCH 표면 시스템 & 동적 앨범 팔레트
+
+- **색상 추출 (`src/lib/palette.ts`)**: 앨범아트 중앙 정사각형(`48×48` 캔버스)에서 우세 색상을 추출해 OKLCH 공간으로 변환하고, 흰 텍스트 가독성과 비형광 톤을 위해 밝기·채도를 제한합니다(`BASE_L: 0.22`, `SURFACE_LIFT: 0.12`, `SURFACE_ALPHA: 0.82`, `MAX_C: 0.14`, `SURFACE_MAX_C: 0.05`).
+- **파생 표면 토큰 (`:root, [data-surface]`)**: `--surface`로부터 상대 색 문법(`oklch(from var(--surface) ...)`)으로 `--control-off`, `--control-on`, `--control-hole`, `--divider`, `--surface-raised`, `--focus-ring`, 색조를 맞춘 다층 `--shadow-sm`~`--shadow-xl`을 계산합니다.
+  - 자체 `--surface`를 지정하는 영역(`NowPlayingSheet`, `TooltipLayer` 등)은 반드시 `data-surface=""` 속성을 함께 부여해 파생 토큰이 해당 바탕색에서 다시 계산되도록 합니다.
+- **중첩 `backdrop-filter` 금지**: `backdrop-filter`가 걸린 부모 안에 또 다른 블러 오버레이(메뉴·되묻기 패널·음량바)가 들어가면 Chromium 합성기에서 안쪽 블러가 뒤 배경을 보지 못합니다. 바탕과 `--surface-filter`는 본체가 아닌 `::before` 의사 요소에 분리해 칠합니다(`Dialog.module.css`, `MiniPlayer.module.css`).
+- **상속 변수 전환 범위 분리**: `:root`의 `--page-left`·`--page-right`와 `:root[data-player-expanded]`의 `--surface`는 문서 전체 스타일 재계산을 막기 위해 즉시 전환(`--surface`는 `0s step-end var(--player-expand)`)하고, 영향을 받는 요소가 각자 GPU 속성(`translate`, `transform`, `opacity`)만 `--side-slide` / `--side-ease`로 동기화합니다. 반면 `NowPlayingSheet` 내부(`.root`)의 `--surface`는 곡이 바뀔 때 `Backdrop`과 함께 색이 자연스럽게 녹아들도록 `transition: --surface var(--ambient-surface-dur) ease`(`1.4s`, `prefers-reduced-motion: reduce`에서는 `0ms`)를 유지해 접기 알약·메뉴·대화상자의 색을 매끄럽게 전환합니다.
+- **투명도 축소 대응 (`prefers-reduced-transparency: reduce`)**: `--surface-filter`·`--glass-blur`를 `none`으로 끄고 불투명 `--surface` / `--surface-raised`로 전환합니다.
+
+---
+
+## 5. 0Hz 적응형 재생 시계 & GPU 성능 예산
+
+- **0Hz 재생 시계 (`src/components/player/usePlaybackClock.ts`)**:
+  - 진행 막대는 단일 WAAPI `scaleX` 애니메이션으로 GPU 합성기에 위임하여 평소 **JS 0Hz**를 유지합니다.
+  - 시간 텍스트는 정수 초 경계에만 깨어나는 `subscribeSecond`(1Hz), 싱크 가사는 다음 줄 경계에만 깨어나는 `subscribeCue`, 프레임 단위 보간이 꼭 필요할 때만 `subscribeFrame`(활성 구독자 0명이면 rAF 즉시 정지)을 사용합니다.
+- **비유전 `@property`**: 매 프레임 바뀌는 애니메이션 변수(`--fold`, `--sheet-fold`, `--grow` 등)는 반드시 `inherits: false`로 등록해 하위 수백 개 노드의 스타일 재계산을 차단합니다.
+- **비활성 시 애니메이션 정지**: `:root[data-doc-hidden]`, `:is([inert], [hidden])`, 또는 일시정지 상태에서는 모든 연속 애니메이션(스피너, 배경 블롭, 재생 막대, 간주 호흡, 마키)을 `animation-play-state: paused`로 정지합니다.
+- **합성기 전용 속성 원칙**:
+  - `transition: all` **금지**.
+  - 고빈도 인터랙션에서 `width`·`height`·`top`·`left`·`right`·`bottom`·`margin`·`padding` 전환을 피하고 `transform`·`translate`·`opacity`·`clip-path`를 사용합니다.
+  - 가사 비활성 줄의 피사계 심도 블러(`filter: blur(calc(var(--distance) * 0.55px))`)는 호버 배경 박스 번짐을 막기 위해 버튼 전체가 아닌 글자 요소(`:is(.text, .translation)`)에만 한정합니다.
+  - 간주 슬롯(`.interlude`, `LyricsView.module.css`)은 `ResizeObserver` 스래싱을 막기 위해 고정 높이(`1.2em`)를 유지하되, 비활성 상태에서도 빈 구멍으로 숨기지 않고 은은한 `...` 마커를 거리 기반 블러와 함께 상시 표시하며, 활성(`data-open`) 시 선명하게 밝아지며 호흡·진행률 채움을 재생합니다. `[data-browsing]`, `prefers-reduced-motion`, `forced-colors: active`에서는 블러를 즉시 해제합니다.
+- **미니 플레이어 `shape()` 시크바/음량바 모핑 (`MiniPlayer.module.css`, `MiniPill.module.css`)**:
+  - 등록 `@property` (`--mini-rise`, `--mini-vol`, `--mini-bar`, `inherits: true`)와 `clip-path: shape(...)` 윤곽선 오려내기, `color-mix(in oklch, ...)` 색 혼합으로 알약 위로 부드럽게 솟아오르고 두께(`0.5rem ↔ 0.75rem`)가 변하는 시그니처 모핑을 유지합니다. 터치/거친 포인터(`hover: none`, `pointer: coarse`) 조작과 `pointercancel` / 비정상 `lostpointercapture` 시 `seek` 미확정 복구, `forced-colors`·`reduced-motion` 가드를 함께 보장합니다.
+- **차분한 단색 펄스 스켈레톤 (`Skeleton.module.css`, `globals.css`)**:
+  - 모든 로딩 스켈레톤은 과한 유리 광택이나 빛줄기 쉬머 없이 공용 `Skeleton.module.css`의 차분한 단색 `opacity` 펄스(`1.5s ease-in-out infinite alternate`, `opacity: 0.55`)와 낮은 명도의 2단 톤(`--skeleton: rgb(255 255 255 / 0.07)`, `--skeleton-subtle: rgb(255 255 255 / 0.045)`)을 공유합니다.
+  - 실제 콘텐츠의 헤더·칩·버튼·2줄 카드 텍스트 기하 구조에 정확히 맞춰 CLS 0을 유지하며, 숨김/비활성(`:root[data-doc-hidden]`, `:is([inert], [hidden])`)에서는 정지하고 `prefers-reduced-motion`·`forced-colors: active`에서는 애니메이션 없이 정적 표시(`1px solid GrayText`)로 전환합니다.
+
+---
+
+## 6. 모션 예산 & 이징 규칙
+
+### 지속 시간 토큰 (`globals.css`)
+| 토큰 | 시간 | 용도 |
+|---|---:|---|
+| `--dur-xs` | `100ms` | `:active` 눌림 피드백, 말풍선 페이드 |
+| `--dur-sm` | `150ms` | 호버·초점 색/투명도, 빠른 닫힘 |
+| `--dur-md` | `200ms` | 목록/메뉴 배경, 오버레이 페이드 |
+| `--dur-lg` | `250ms` | 스포트라이트 검색·대화상자 닫힘·토스트 진입 |
+| `--dur-xl` | `300ms` | 메뉴 펼침(`--morph-open-dur`), 드릴다운 이동, `IconSwap` 모핑 |
+| `--dur-2xl` | `400ms` | 대화상자 열림, 검색 결과 캐스케이드 등장 |
+| `--dur-3xl` | `500ms` | 재생 서랍·가사 탭 슬라이드 전환 |
+| `--side-slide` | `420ms` | 고정 옆 패널·페이지·미니 플레이어·토스트 동기 수평 이동 |
+| `--player-expand` / `--player-collapse` | `500ms` / `620ms` | 전체 화면 재생 시트 펼침(`cubic-bezier(0.3, 0, 0, 1)`)·접힘(`cubic-bezier(0.4, 0, 0.2, 1)`), 드래그 릴리즈 시에도 `--fold`를 자연스럽게 보간 |
+
+### 이징 곡선
+- **기본 진입·상호작용·퇴장**: `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)` (Emil Kowalski 강감속 커브).
+- **탄성 스냅 & 스프링 펼침**: `--ease-spring: cubic-bezier(0.2, 0, 0, 1)` 및 상단 메뉴 `.morph`의 CSS `linear(...)` 오버슈트 스프링(`TopBar.module.css`). 우클릭 컨텍스트 메뉴(`.floating[data-side]`)는 커서 원점에서 과도한 바운스 없이 `--ease-out`으로 경쾌하게 엽니다.
+- **`ease-in` 금지**: 인터랙티브 UI 시작이 굼뜨게 느껴지므로 사용하지 않습니다.
+- **`linear` 제한**: 마키, 진행 막대 등 등속 진행 요소에만 사용합니다.
+
+### 인터랙션 규약
+- **키보드 탐색 즉각성 (`0ms`)**: 검색 자동완성 `aria-selected="true"` 이동과 `<Activity>` 캐시 기반 라우트 전환은 지연 없이 즉시 반영합니다.
+- **Warm-Window 말풍선 (`Tooltip.tsx`)**: 최초 호버 `500ms` 지연 후 표시, 닫힌 뒤 `400ms` 이내 연속 호버는 `0ms`(`data-instant`)로 즉시 스냅합니다. 텍스트는 `max-width` 내 단일 줄 말줄임(`ellipsis`)하고, 가로·세로 모두 뷰포트 `8px` 안전 여백 안으로 뒤집기 및 클램핑합니다.
+- **아이콘 전환 (`IconSwap`)**: `scale(0.25)` + `blur(4px)` + `opacity`, `240~300ms var(--ease-spring)` 교차 모핑(`prefers-reduced-motion`에서는 무블러 `120ms` 페이드).
+- **드릴다운 순차 크로스페이드**: `300ms` 수평 이동 중 나가는 뷰(`100ms`)와 들어오는 뷰(`60ms` 지연 + `180ms`)를 분리해 텍스트 겹침을 방지합니다.
+- **촉각 `:active` 피드백**: 버튼(`.pill`, `.icon`), 링크 알약(`.link`), 비활성 탭(`.tab`), 카드·트랙 줄에 미세 축소(`scale(0.965)`~`scale(0.985)`, `--dur-xs var(--ease-out)`)를 적용합니다.
+- **호버 가드 & 제스처 취소 안전**: 모든 `:hover` 규칙은 `@media (hover: hover) and (pointer: fine)` 안에 두고, 터치/조작 불가 환경용 대안을 보장합니다. 스크럽·드래그는 `pointercancel` 또는 비정상 `lostpointercapture` 시 절대 `seek`·파괴적 동작을 확정하지 않고 원상 복구합니다.
+- **저장 중 피드백**: 대화상자 저장 버튼은 `aria-busy="true"`와 함께 글자 물결(`save-letter`)로 상태를 전달하며, 비활성 탭·`prefers-reduced-motion`에서는 자동 정지합니다.
+
+---
+
+## 7. 접근성 계약 (`forced-colors`, `reduced-motion`, Live Regions)
+
+### Windows 고대비 (`@media (forced-colors: active)`)
+배경색·투명도·그림자만으로는 고대비 테마에서 요소가 완전히 사라집니다. 모든 UI 모듈은 아래 계약을 지킵니다.
+1. **경계 명시**: 대화상자·메뉴·팝오버·토스트·툴팁은 `Canvas` 바탕 + `CanvasText` 1px 외곽선(또는 오류 2px `Highlight`), 버튼·입력칸·탭 컨테이너는 `ButtonBorder` 경계를 가집니다.
+2. **선택/활성 상태**: 활성 탭(`[aria-selected="true"]`), 주 버튼(`.primary`), 눌린 토글(`[aria-pressed="true"]`, `[aria-expanded="true"]`), 슬라이더 채움 바, EQ 막대는 `forced-color-adjust: none`과 함께 **`Highlight` 바탕 + `HighlightText` 글자** 쌍을 명시합니다.
+3. **비활성 상태**: `opacity` 축소 대신 `opacity: 1` + `GrayText` 글자/테두리를 사용합니다.
+4. **링크 & 포커스**: `PillLink`는 `LinkText` + 밑줄을 활성화하고, 모든 `:focus-visible`은 `2px solid Highlight` 고리를 유지합니다(이미 `Highlight`로 칠해진 활성 탭 내부 포커스는 `CanvasText` 고리로 대비 확보).
+5. **사진 외곽선**: `--photo-outline`이 `1px solid CanvasText`로 자동 활성화되어 어두운 앨범아트 경계가 배경에 묻히지 않습니다.
+
+### 움직임 줄이기 (`@media (prefers-reduced-motion: reduce)`)
+- 모든 이동(`translate`)·확대/축소(`scale`)·회전·스태거를 제거하고, `opacity` 페이드(`≤ 150ms`) 또는 즉시 전환(`transition: none`)만 남깁니다.
+- `globals.css`에서 `--side-slide: 0s`, `--player-expand: 0ms`, `--player-collapse: 0ms`로 일괄 무력화합니다.
+- `ToastLayer` 재진입 WAAPI 펄스 등 JS 애니메이션도 `matchMedia("(prefers-reduced-motion: reduce)")`를 확인합니다.
+
+### 토스트·라이브 영역 (`Toast.tsx`, `src/lib/toast.ts`)
+- **간결한 텍스트 전용 알약**: 불필요한 아이콘과 닫기 버튼 없이 대칭 여백(`0.625rem 1rem`)의 텍스트 전용 알약으로 표시합니다. 오류 알림(`data-tone="error"`)은 절제된 붉은 테두리(`rgb(255 104 92 / 0.32)`), 더 긴 노출 시간(`5000ms`), `assertive` 라이브 영역으로 구분하며 `showToast(message, options?)`는 기존 단일 문자열 호출과 100% 호환됩니다(`tone`, `durationMs`, `dismissible` 지원).
+- `display: none`에서 막 열린 `popover`는 스크린리더가 놓칠 수 있으므로, 항상 마운트된 `.srOnly` 라이브 영역(`role="status" aria-live="polite"` 및 `role="alert" aria-live="assertive"`)을 별도로 유지합니다.
+- 도킹 상태에서도 토스트 최대 너비를 `min(34rem, calc(100vw - var(--toast-inset-x) - 2rem))`로 제한해 좌우 클램핑을 보장하며, 가로 이동(`translate`)은 `--side-slide`/`--side-ease`와 동기화합니다.
+- 연속 알림 시 `200ms` WAAPI 재진입 펄스(`prefers-reduced-motion` 가드), 포인터 호버 일시정지, 아래로 스와이프 닫기를 제공합니다.
+
+---
+
+## 8. 앨범아트·커버 폴백 & 미디어 무결성
+
+- **목록·카드 커버 (`src/components/music/Cover.tsx`)**:
+  - `loading="lazy"`, `decoding="async"`, `referrerPolicy="no-referrer"`, `draggable={false}`를 기본 적용합니다.
+  - URL이 없거나 로드 실패 시 아티스트 원형(`round`)은 `UserIcon`, 앨범/플레이리스트 사각형은 `PlaylistIcon`으로 즉시 대체합니다.
+- **재생 화면 커버 (`src/components/player/PlayerCover.tsx`, `src/lib/youtube.ts`)**:
+  - `maxresdefault.jpg` → `hqdefault.jpg` 순서로 폴백하며, YouTube 404 대체 회색 이미지(`naturalWidth === 120`)는 실패로 간주하고 다음 후보로 넘어갑니다.
+  - `hqdefault`(4:3 레터박스) 비율을 감지해 `data-letterboxed`로 상하 검은 띠를 제거하고, `artTrack` 여부가 확정될 때까지 이미지를 드러내지 않아 16:9↔1:1 깜빡임을 막습니다.
+  - 곡 전환 시 이전 커버를 최대 `300ms`(`HOLD_MS`) 유지한 뒤 스켈레톤으로 전환해 빠른 캐시 히트에서 번쩍임 없는 크로스페이드를 제공합니다.
+
+---
+
+## 9. Windows Tauri v2 데스크톱 인체공학
+
+- **커스텀 타이틀바 Pointer Events 드래그 (`src/lib/bridge.ts`)**:
+  - `mousedown` 대신 `pointerdown` / `pointermove` / `pointerup` / `pointercancel`을 `window` 캡처 단계에서 처리해 마우스·Windows 2-in-1 터치스크린·스타일러스를 모두 지원합니다.
+  - `4px` 이동 임계값 이후에 `plugin:window|start_dragging`을 호출해 더블클릭·더블탭 최대화(`450ms`, 마우스 `6px` / 터치 `24px` 허용 오차)가 Win32 모달 드래그 루프에 삼켜지지 않게 합니다.
+  - `NO_DRAG_SELECTOR`에 대화형 요소·팝오버·재정렬 핸들(`[data-reorder]`)·`[data-no-window-drag]`를 포함해 시트 드래그 및 컨트롤 조작과 경합하지 않습니다.
+- **스크롤바 정책**: 모든 스크롤 컨테이너는 `scrollbar-width: none`으로 숨기고, 스크롤 가능 여부는 가장자리 페이드 마스크(`ScrollFade.module.css`)와 `overscroll-behavior: contain`으로 전달합니다.
+- **최상위 층 스택**: 모달은 `<dialog>.showModal()`, 메뉴·말풍선·알림은 `popover="manual"`로 브라우저 Top Layer를 사용해 `z-index` 전쟁을 피합니다. `Escape`를 소비한 최상위 오버레이는 반드시 `event.preventDefault()`로 하위 레이어 동시 닫힘을 차단합니다.
+- **도킹 및 레이아웃 안정성(CLS 0)**: 좌우 고정 패널(`min-width: 76rem`)과 초기 큐 상태는 첫 페인트 전에 동기화해 기동 직후 밀림을 막고, 검색 상위 결과·홈 칩 바·좁은 헤더 스켈레톤은 실제 콘텐츠와 동일한 높이를 예약합니다.
+
+---
+
+## 10. UI 변경 전 검증 체크리스트
+
+1. **정적 검사**: `npm run typecheck`, `npm run lint`, `npm run build` 통과.
+2. **UI 크래프트 감사**: `audit_ui_craft.py` 실행 시 에러 0건(`transition: all`, `ease-in`, 무가드 `outline: none`, `prefers-reduced-motion` 누락, `< 28px` 히트 영역 등).
+3. **고대비 & 축소 모션 확인**: Edge DevTools / CDP `forced-colors: active` 및 `prefers-reduced-motion: reduce` 에뮬레이션에서 모든 활성 상태·슬라이더·탭·오버레이 가독성 검증.
+4. **경계 뷰포트 확인**: `1216×800`(우측 `QueueDock` 단독 도킹 시 토스트/미니플레이어), 긴 제목 툴팁(넘침·세로 클램프), `480×860`·`480×600` 좁은 창 레이아웃 검증.
