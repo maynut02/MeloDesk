@@ -241,10 +241,10 @@
     visibility 0s linear var(--player-expand);
 }
 
-/* 키가 낮은 창(가로로 든 휴대폰 등)에서는 내용을 세로로 스크롤해야 하므로 터치 세로 이동을 브라우저에 맡긴다. 접기는 버튼으로 한다. */
-@media (max-height: 600px) {
-  .scroll {
-    touch-action: auto;
+/* 키가 낮은 창(600px 등)에서는 접기 버튼 하단 여백을 살짝 줄여 플레이어·가사 영역을 넓힌다. */
+@media (max-height: 680px) {
+  .root {
+    --pill-bottom: 0.75rem;
   }
 }
 

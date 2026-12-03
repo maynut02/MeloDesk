@@ -1,15 +1,29 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import button from "@/components/Button.module.css";
-import { ChevronDownIcon, PauseIcon, PlayIcon, QueueIcon, RefreshIcon } from "@/components/icons";
+import { ChevronDownIcon, LyricsIcon, PauseIcon, PlayIcon, QueueIcon, RefreshIcon } from "@/components/icons";
 import { Shelf, ShelvesSkeleton } from "@/components/music/Shelf";
 import scrollFade from "@/components/ScrollFade.module.css";
 import { SegmentedTabs, type TabOption } from "@/components/SegmentedTabs";
 import topbar from "@/components/topbar/TopBar.module.css";
 import { LikeButton } from "@/components/tracks/LikeButton";
 import { api } from "@/lib/api";
+import { locate, nextLyricCueMs } from "@/lib/lyrics";
 import { markLyricsSaved } from "@/lib/lyricsPresence";
 import type { BackdropColors } from "@/lib/palette";
-import type { Song } from "@/lib/song";
+import { useNarrowPlayer } from "@/lib/sidePanels";
+import type { LyricLine, Song } from "@/lib/song";
 import { showToast } from "@/lib/toast";
 import { useLoaded } from "@/lib/useLoaded";
 import { AirPlayButton } from "./AirPlayButton";
@@ -106,7 +120,26 @@ type FlipSnapshot = {
   meta: DOMRect | null;
   progress: DOMRect | null;
   buttons: DOMRect | null;
+  teaser: DOMRect | null;
+  teaserText: DOMRect | null;
+  activeLyricText: DOMRect | null;
 };
+
+function findAnchorLyricEl(container: HTMLElement | null): HTMLElement | null {
+  if (!container) return null;
+  return (
+    container.querySelector<HTMLElement>("[data-active]") ??
+    container.querySelector<HTMLElement>("ol > li[data-open] + li > button") ??
+    container.querySelector<HTMLElement>("ol > li > button") ??
+    container.querySelector<HTMLElement>("ol > li")
+  );
+}
+
+function findAnchorLyricTextEl(container: HTMLElement | null): HTMLElement | null {
+  const row = findAnchorLyricEl(container);
+  if (!row) return null;
+  return row.querySelector<HTMLElement>("span") ?? row;
+}
 
 /**
  * YouTube Music이 주는 가사 끝에 붙는 칸: 가사의 출처와, 그 가사를 이 곡의 가사로 저장하는 버튼.
@@ -185,9 +218,119 @@ function areSongPlayerPropsEqual(prev: Props, next: Props): boolean {
   );
 }
 
+const EMPTY_LINES: readonly LyricLine[] = [];
+
+type TeaserPosition = { index: number; live: boolean; interludeBefore: number | null };
+const INITIAL_TEASER_POS: TeaserPosition = { index: -1, live: false, interludeBefore: null };
+
 /**
- * 펼친 재생 패널의 내용: 왼쪽에 플레이어(서랍을 열면 앨범아트·제목·탐색 막대·재생 버튼이 함께 상단으로 밀려 올라가고
- * 아래에 현재 재생목록·관련 항목이 카드 구분 없이 배경 위에 바로 펼쳐진다), 오른쪽에는 온전히 가사만 배치한다.
+ * 좁은 창(≤ 860px) 기본 플레이어 뷰 하단의 1줄 네이티브 가사.
+ * 별도 상자 없이 LyricsView와 같은 타이포그래피로 현재 줄(또는 간주 직후 다가올 줄)을 한 줄만 보여 주고,
+ * 누르면 그 줄을 기준점으로 전체 가사가 자연스럽게 펼쳐진다. 가사가 없으면 가사 추가 창을 연다.
+ */
+const NarrowLyricTeaser = memo(function NarrowLyricTeaser({
+  teaserRef,
+  lines,
+  synced,
+  clock,
+  active,
+  onOpenLyrics,
+  onAddLyrics,
+}: {
+  teaserRef: RefObject<HTMLButtonElement | null>;
+  lines: readonly LyricLine[];
+  synced: boolean;
+  clock: Clock;
+  active: boolean;
+  onOpenLyrics: () => void;
+  onAddLyrics: () => void;
+}) {
+  const [pos, setPos] = useState<TeaserPosition>(() => {
+    if (!synced || lines.length === 0) return INITIAL_TEASER_POS;
+    const next = locate(lines, clock.readMs());
+    return { index: next.index, live: next.live, interludeBefore: next.interludeBefore };
+  });
+  const posRef = useRef<TeaserPosition>(pos);
+
+  useEffect(() => {
+    if (!active || !synced || lines.length === 0) return;
+    return clock.subscribeCue(
+      (ms) => nextLyricCueMs(lines, ms),
+      (ms) => {
+        const next = locate(lines, ms);
+        const prev = posRef.current;
+        if (prev.index !== next.index || prev.live !== next.live || prev.interludeBefore !== next.interludeBefore) {
+          posRef.current = { index: next.index, live: next.live, interludeBefore: next.interludeBefore };
+          setPos(posRef.current);
+        }
+      },
+    );
+  }, [active, clock, lines, synced]);
+
+  const firstLine = useMemo(() => lines.find((line) => line.text.trim() !== "")?.text ?? null, [lines]);
+  const hasLyrics = lines.length > 0;
+  let displayText = "등록된 가사가 없습니다";
+  let displayKey = "empty";
+  let isLive = false;
+  let isPlain = false;
+
+  if (hasLyrics && synced) {
+    const liveText = pos.live ? lines[pos.index]?.text : undefined;
+    const upcomingText = pos.interludeBefore !== null ? lines[pos.interludeBefore]?.text : undefined;
+    const recentText = pos.index >= 0 ? lines[pos.index]?.text : undefined;
+    if (liveText) {
+      displayText = liveText;
+      displayKey = `s:${pos.index}`;
+      isLive = true;
+    } else if (upcomingText) {
+      displayText = upcomingText;
+      displayKey = `s:${pos.interludeBefore}`;
+    } else if (recentText) {
+      displayText = recentText;
+      displayKey = `s:${pos.index}`;
+    } else if (firstLine) {
+      displayText = firstLine;
+      displayKey = "s:0";
+    }
+  } else if (hasLyrics && firstLine) {
+    displayText = firstLine;
+    displayKey = `p:${firstLine}`;
+    isPlain = true;
+  }
+
+  const [swapState, setSwapState] = useState({ key: displayKey, count: 0 });
+  if (swapState.key !== displayKey) {
+    setSwapState({ key: displayKey, count: active ? swapState.count + 1 : 0 });
+  }
+
+  return (
+    <button
+      ref={teaserRef}
+      type="button"
+      className={styles.lyricTeaser}
+      aria-label={hasLyrics ? `가사 펼치기: ${displayText}` : "등록된 가사가 없습니다 · 가사 추가"}
+      data-empty={!hasLyrics || undefined}
+      data-live={isLive || undefined}
+      data-plain={isPlain || undefined}
+      data-no-sheet-drag=""
+      onClick={hasLyrics ? onOpenLyrics : onAddLyrics}
+    >
+      <span
+        key={swapState.count}
+        className={styles.lyricTeaserText}
+        data-swapped={swapState.count > 0 || undefined}
+      >
+        {displayText}
+      </span>
+    </button>
+  );
+});
+
+/**
+ * 펼친 재생 패널의 내용:
+ * - 넓은 창(> 860px): 왼쪽 플레이어(서랍 개폐 시 GPU FLIP), 오른쪽 전체 가사 2단 배치.
+ * - 좁은 창(≤ 860px): 100dvh 단일 화면 고정. 기본은 플레이어 + 1줄 가사 티저, 가사/재생목록 버튼 클릭 시
+ *   같은 GPU FLIP으로 상단 컨트롤러를 축소하고 아래 남은 전체 높이에 가사 또는 재생목록·관련 항목을 펼친다.
  */
 export const SongPlayer = memo(function SongPlayer({
   song,
@@ -201,6 +344,13 @@ export const SongPlayer = memo(function SongPlayer({
   onToggleQueue,
 }: Props) {
   const tabsId = useId();
+  const narrow = useNarrowPlayer();
+  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [lyricsFadeIn, setLyricsFadeIn] = useState(false);
+  if ((!active || !narrow || drawerOpen) && lyricsOpen) {
+    setLyricsOpen(false);
+  }
+  const compact = drawerOpen || (narrow && lyricsOpen);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("queue");
   const [drawerEnter, setDrawerEnter] = useState<"forward" | "back">();
   const [seenRelated, setSeenRelated] = useState(false);
@@ -234,11 +384,15 @@ export const SongPlayer = memo(function SongPlayer({
   const track = useSongTrack(song);
 
   // 상단 4요소 GPU FLIP: 앨범아트·제목/아티스트·진행 막대·재생 버튼이 한 몸처럼 함께 이동·모핑한다.
+  // 좁은 창에서 1줄 가사를 여닫을 때는 현재 가사 줄도 같은 타이밍으로 이어서 펼치거나 되돌린다.
   // 하단 음량·재생목록 줄(.extras)은 그리드 변형 및 FLIP 합성층에서 완전히 분리해 WebView2에서도 절대 가려지거나 사라지지 않게 둔다.
   const artRef = useRef<HTMLDivElement>(null);
   const metaRef = useRef<HTMLDivElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
   const buttonsRef = useRef<HTMLDivElement>(null);
+  const teaserRef = useRef<HTMLButtonElement>(null);
+  const lyricsDrawerRef = useRef<HTMLElement>(null);
+  const lyricsInnerRef = useRef<HTMLDivElement>(null);
   const flipRefs = useMemo<TransportFlipRefs>(
     () => ({ meta: metaRef, progress: progressRef, buttons: buttonsRef }),
     [],
@@ -246,21 +400,72 @@ export const SongPlayer = memo(function SongPlayer({
   const prevRectsRef = useRef<FlipSnapshot | null>(null);
   const animsRef = useRef<Animation[]>([]);
 
-  const toggleDrawer = useCallback(() => {
-    if (!active) {
-      onToggleQueue();
-      return;
-    }
+  const captureFlip = useCallback(() => {
     const artNode = artRef.current;
+    const teaserNode = teaserRef.current;
+    const lyricsDrawerNode = lyricsDrawerRef.current;
+    const activeLyricTextNode = findAnchorLyricTextEl(lyricsDrawerNode);
+    const activeLyricTextRect = activeLyricTextNode?.getBoundingClientRect() ?? null;
+    const drawerRect = lyricsDrawerNode?.getBoundingClientRect() ?? null;
+    const visibleActiveLyricText =
+      activeLyricTextRect &&
+      drawerRect &&
+      activeLyricTextRect.bottom > drawerRect.top &&
+      activeLyricTextRect.top < drawerRect.bottom
+        ? activeLyricTextRect
+        : null;
     prevRectsRef.current = {
       art: artNode?.getBoundingClientRect() ?? null,
       artRadius: artNode ? parseFloat(getComputedStyle(artNode).borderTopLeftRadius) || 0 : 0,
       meta: metaRef.current?.getBoundingClientRect() ?? null,
       progress: progressRef.current?.getBoundingClientRect() ?? null,
       buttons: buttonsRef.current?.getBoundingClientRect() ?? null,
+      teaser: teaserNode?.getBoundingClientRect() ?? null,
+      teaserText: teaserNode?.firstElementChild?.getBoundingClientRect() ?? null,
+      activeLyricText: visibleActiveLyricText,
     };
+  }, []);
+
+  const toggleDrawer = useCallback(() => {
+    if (!active) {
+      onToggleQueue();
+      return;
+    }
+    if (narrow && lyricsOpen) {
+      // 가사 → 재생목록 전환: 상단 컴팩트 바가 유지되므로 FLIP 없이 내용만 교체한다.
+      setLyricsFadeIn(false);
+      setLyricsOpen(false);
+      onToggleDrawer();
+      return;
+    }
+    captureFlip();
     onToggleDrawer();
-  }, [active, onToggleDrawer, onToggleQueue]);
+  }, [active, narrow, lyricsOpen, captureFlip, onToggleDrawer, onToggleQueue]);
+
+  const toggleLyrics = useCallback(() => {
+    if (!active || !narrow) return;
+    if (drawerOpen) {
+      // 재생목록 → 가사 전환: 상단 컴팩트 바가 유지되므로 FLIP 없이 부드러운 페이드로 교체한다.
+      setLyricsFadeIn(true);
+      onToggleDrawer();
+      setLyricsOpen(true);
+      return;
+    }
+    setLyricsFadeIn(false);
+    captureFlip();
+    setLyricsOpen((value) => !value);
+  }, [active, narrow, drawerOpen, captureFlip, onToggleDrawer]);
+
+  const closeCompact = useCallback(() => {
+    if (drawerOpen) {
+      captureFlip();
+      onToggleDrawer();
+    } else if (narrow && lyricsOpen) {
+      setLyricsFadeIn(false);
+      captureFlip();
+      setLyricsOpen(false);
+    }
+  }, [drawerOpen, narrow, lyricsOpen, captureFlip, onToggleDrawer]);
 
   useLayoutEffect(() => {
     const snap = prevRectsRef.current;
@@ -321,8 +526,44 @@ export const SongPlayer = memo(function SongPlayer({
     run(progressRef.current, snap.progress, "translate");
     run(buttonsRef.current, snap.buttons, "centerScale");
 
-    // 서랍을 닫아 전체 플레이어로 돌아올 때, 보조 요소(좋아요·메뉴·시간·번역·반복)는 이동 중반에 자연스럽게 떠오른다.
-    if (!drawerOpen) {
+    // 좁은 창 1~2줄 가사 → 전체 가사 펼침: 실제 가사 글자 좌표를 맞춘 뒤 위아래로 자연스럽게 펼쳐 낸다.
+    if (compact && snap.teaser && lyricsDrawerRef.current && lyricsInnerRef.current) {
+      const drawerEl = lyricsDrawerRef.current;
+      const innerEl = lyricsInnerRef.current;
+      const targetTextEl = findAnchorLyricTextEl(drawerEl);
+      const drawerRect = drawerEl.getBoundingClientRect();
+      const targetTextRect = targetTextEl?.getBoundingClientRect() ?? null;
+      const anchorFromTop = snap.teaserText?.top ?? snap.teaser.top;
+      if (drawerRect.height > 0 && targetTextRect && targetTextRect.height > 0) {
+        const dy = anchorFromTop - targetTextRect.top;
+        const clipTop = Math.max(0, Math.min(drawerRect.height - 1, snap.teaser.top - drawerRect.top));
+        const clipBottom = Math.max(0, Math.min(drawerRect.height - clipTop - 1, drawerRect.bottom - snap.teaser.bottom));
+        const clipAnim = drawerEl.animate(
+          [{ clipPath: `inset(${clipTop}px 0px ${clipBottom}px 0px)` }, { clipPath: "inset(0px 0px 0px 0px)" }],
+          { duration: FLIP_DURATION_MS, easing: FLIP_EASING },
+        );
+        clipAnim.onfinish = () => clipAnim.cancel();
+        animsRef.current.push(clipAnim);
+
+        if (Math.abs(dy) >= 1) {
+          const slideAnim = innerEl.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }], {
+            duration: FLIP_DURATION_MS,
+            easing: FLIP_EASING,
+          });
+          slideAnim.onfinish = () => slideAnim.cancel();
+          animsRef.current.push(slideAnim);
+        }
+      }
+    }
+
+    // 전체 가사 → 1~2줄 가사 접힘: 보고 있던 현재 줄의 글자가 아래 미리보기 글자 자리로 부드럽게 내려앉는다.
+    if (!compact && snap.activeLyricText && teaserRef.current) {
+      const teaserTextEl = teaserRef.current.firstElementChild as HTMLElement | null;
+      run(teaserTextEl ?? teaserRef.current, snap.activeLyricText, "translate");
+    }
+
+    // 서랍·가사 모드를 닫아 전체 플레이어로 돌아올 때, 보조 요소(좋아요·메뉴·시간·번역·반복)는 이동 중반에 자연스럽게 떠오른다.
+    if (!compact) {
       const containers = [metaRef.current, progressRef.current, buttonsRef.current];
       for (const container of containers) {
         if (!container) continue;
@@ -339,7 +580,7 @@ export const SongPlayer = memo(function SongPlayer({
         }
       }
     }
-  }, [drawerOpen, active]);
+  }, [compact, active]);
 
   useEffect(
     () => () => {
@@ -348,15 +589,15 @@ export const SongPlayer = memo(function SongPlayer({
     [],
   );
 
-  // 서랍이 열려 있을 때 Esc 또는 Q(서랍 안 버튼·탭에 초점이 있을 때 포함)로 닫는다.
+  // 서랍 또는 좁은 창 가사 뷰가 열려 있을 때 Esc로 플레이어로 돌아가고, Q로 재생목록을 토글한다.
   useEffect(() => {
-    if (!active || !drawerOpen) return;
+    if (!active || !compact) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       if (document.querySelector("dialog[open], :popover-open")) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        toggleDrawer();
+        closeCompact();
         return;
       }
       if (
@@ -373,7 +614,7 @@ export const SongPlayer = memo(function SongPlayer({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, drawerOpen, toggleDrawer]);
+  }, [active, compact, closeCompact, toggleDrawer]);
 
   const statusNotice = useMemo(
     () =>
@@ -418,6 +659,52 @@ export const SongPlayer = memo(function SongPlayer({
     [song.videoId, musicLyricsCredit, musicLyricsSynced],
   );
 
+  const activeLines = song.lines.length > 0 ? song.lines : (song.musicLyrics?.lines ?? EMPTY_LINES);
+  const activeSynced = song.lines.length > 0 ? song.lyricsSynced : Boolean(song.musicLyrics?.synced);
+
+  const lyricsContent =
+    song.lines.length > 0 ? (
+      song.lyricsSynced ? (
+        <LyricsView
+          lines={song.lines}
+          clock={clock}
+          showTranslation={showTranslation && hasTranslation}
+          onSeek={player.seek}
+          active={active}
+        />
+      ) : (
+        // 곡이 바뀌면 맨 위부터 다시 보인다.
+        <PlainLyricsView key={song.videoId} lines={song.lines} showTranslation={showTranslation && hasTranslation} />
+      )
+    ) : song.musicLyrics ? (
+      song.musicLyrics.synced ? (
+        <LyricsView
+          key={song.videoId}
+          lines={song.musicLyrics.lines}
+          clock={clock}
+          showTranslation={false}
+          onSeek={player.seek}
+          active={active}
+          note={musicLyricsNote}
+        />
+      ) : (
+        // 저장된 가사가 없으면 YouTube Music이 주는 가사를 보인다. 저장하면 같은 자리에서 저장된 가사로 바뀐다(보던 곳이 그대로다).
+        <PlainLyricsView
+          key={song.videoId}
+          lines={song.musicLyrics.lines}
+          showTranslation={false}
+          note={musicLyricsNote}
+        />
+      )
+    ) : (
+      <div className={styles.empty}>
+        <p className={styles.emptyTitle}>등록된 가사가 없습니다</p>
+        <button type="button" className={`${button.pill} ${button.quiet} ${styles.addLyrics}`} onClick={openLyricsDialog}>
+          가사 추가
+        </button>
+      </div>
+    );
+
   return (
     <div className={styles.root}>
       <Backdrop colors={colors} animated={active && player.advancing} />
@@ -426,18 +713,18 @@ export const SongPlayer = memo(function SongPlayer({
         <ChevronDownIcon />
       </button>
       <main className={styles.layout}>
-        <section className={styles.side} data-drawer-open={drawerOpen || undefined} aria-label="플레이어">
+        <section className={styles.side} data-compact={compact || undefined} aria-label="플레이어">
           <div className={styles.top}>
             <div className={styles.artSlot}>
               <div ref={artRef} className={styles.art}>
                 <PlayerCover
                   videoId={song.videoId}
                   artTrack={song.artTrack}
-                  ariaLabel={drawerOpen ? "플레이어로 돌아가기" : "재생 또는 일시정지"}
-                  tooltip={drawerOpen ? "플레이어로 돌아가기" : undefined}
-                  onToggle={drawerOpen ? toggleDrawer : player.togglePlay}
+                  ariaLabel={compact ? "플레이어로 돌아가기" : "재생 또는 일시정지"}
+                  tooltip={compact ? "플레이어로 돌아가기" : undefined}
+                  onToggle={compact ? closeCompact : player.togglePlay}
                 />
-                {!drawerOpen && player.flash ? (
+                {!compact && player.flash ? (
                   <span
                     key={player.flash.id}
                     className={styles.flash}
@@ -455,7 +742,7 @@ export const SongPlayer = memo(function SongPlayer({
               player={player}
               clock={clock}
               active={active}
-              compact={drawerOpen}
+              compact={compact}
               flipRefs={flipRefs}
               notice={statusNotice}
               onToggleQueue={toggleDrawer}
@@ -465,6 +752,19 @@ export const SongPlayer = memo(function SongPlayer({
               actions={transportActions}
             />
           </div>
+
+          {narrow && !compact ? (
+            <NarrowLyricTeaser
+              key={song.videoId}
+              teaserRef={teaserRef}
+              lines={activeLines}
+              synced={activeSynced}
+              clock={clock}
+              active={active}
+              onOpenLyrics={toggleLyrics}
+              onAddLyrics={openLyricsDialog}
+            />
+          ) : null}
 
           {drawerOpen ? (
             <div className={styles.drawer} data-touch-scroll="" data-no-sheet-drag="">
@@ -502,11 +802,35 @@ export const SongPlayer = memo(function SongPlayer({
                 </div>
               </div>
             </div>
+          ) : narrow && lyricsOpen ? (
+            <section
+              ref={lyricsDrawerRef}
+              className={styles.lyricsDrawer}
+              aria-label="가사"
+              data-touch-scroll=""
+              data-no-sheet-drag=""
+            >
+              <div ref={lyricsInnerRef} className={styles.lyricsDrawerInner} data-fade-in={lyricsFadeIn || undefined}>
+                {lyricsContent}
+              </div>
+            </section>
           ) : null}
 
           <div className={styles.extras} data-no-sheet-drag="">
             <AirPlayButton className={styles.airplay} />
             <VolumeControl player={player} className={styles.volume} />
+            {narrow ? (
+              <button
+                type="button"
+                className={`${button.icon} ${button.muted} ${styles.lyricsToggle}`}
+                aria-label={lyricsOpen ? "가사 닫기" : "가사"}
+                aria-pressed={lyricsOpen}
+                data-tooltip=""
+                onClick={toggleLyrics}
+              >
+                <LyricsIcon />
+              </button>
+            ) : null}
             <button
               type="button"
               className={`${button.icon} ${button.muted} ${styles.queue}`}
@@ -522,50 +846,12 @@ export const SongPlayer = memo(function SongPlayer({
           </div>
         </section>
 
-        {/* 가사는 터치로 끌어 넘겨 보므로, 터치로는 여기서 재생 패널을 끌어내리지 않는다(마우스는 된다). */}
-        <section className={styles.lyrics} aria-label="가사" data-touch-scroll="">
-          {song.lines.length > 0 ? (
-            song.lyricsSynced ? (
-              <LyricsView
-                lines={song.lines}
-                clock={clock}
-                showTranslation={showTranslation && hasTranslation}
-                onSeek={player.seek}
-                active={active}
-              />
-            ) : (
-              // 곡이 바뀌면 맨 위부터 다시 보인다.
-              <PlainLyricsView key={song.videoId} lines={song.lines} showTranslation={showTranslation && hasTranslation} />
-            )
-          ) : song.musicLyrics ? (
-            song.musicLyrics.synced ? (
-              <LyricsView
-                key={song.videoId}
-                lines={song.musicLyrics.lines}
-                clock={clock}
-                showTranslation={false}
-                onSeek={player.seek}
-                active={active}
-                note={musicLyricsNote}
-              />
-            ) : (
-              // 저장된 가사가 없으면 YouTube Music이 주는 가사를 보인다. 저장하면 같은 자리에서 저장된 가사로 바뀐다(보던 곳이 그대로다).
-              <PlainLyricsView
-                key={song.videoId}
-                lines={song.musicLyrics.lines}
-                showTranslation={false}
-                note={musicLyricsNote}
-              />
-            )
-          ) : (
-            <div className={styles.empty}>
-              <p className={styles.emptyTitle}>등록된 가사가 없습니다</p>
-              <button type="button" className={`${button.pill} ${button.quiet} ${styles.addLyrics}`} onClick={openLyricsDialog}>
-                가사 추가
-              </button>
-            </div>
-          )}
-        </section>
+        {/* 넓은 창(> 860px): 오른쪽 칸에 가사를 상시 배치한다. */}
+        {!narrow ? (
+          <section className={styles.lyrics} aria-label="가사" data-touch-scroll="">
+            {lyricsContent}
+          </section>
+        ) : null}
       </main>
       {lyricsMounted ? (
         <Suspense fallback={null}>

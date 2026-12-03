@@ -59,13 +59,17 @@ export const LyricsView = memo(function LyricsView({ lines, clock, showTranslati
   const listRef = useRef<HTMLOListElement>(null);
   const lineRefs = useRef(new Map<number, HTMLLIElement>());
   const interludeRefs = useRef(new Map<number, HTMLLIElement>());
-  const positionRef = useRef(INITIAL_POSITION);
+  const [position, setPosition] = useState<Position>(() => {
+    if (lines.length === 0) return INITIAL_POSITION;
+    const next = locate(lines, clock.readMs());
+    return { index: next.index, live: next.live, interludeBefore: next.interludeBefore };
+  });
+  const positionRef = useRef<Position>(position);
   const anchorRef = useRef<{ index: number; interlude: boolean }>({ index: 0, interlude: false });
   const offsetRef = useRef(0);
   const browsingRef = useRef(false);
   const browseTimerRef = useRef<number | undefined>(undefined);
   const dragRef = useRef<Drag | null>(null);
-  const [position, setPosition] = useState(INITIAL_POSITION);
   const [browsing, setBrowsing] = useState(false);
 
   const anchor = position.interludeBefore ?? Math.max(position.index, 0);

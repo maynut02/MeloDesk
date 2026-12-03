@@ -254,6 +254,13 @@
   padding: 0 0.5em;
 }
 
+@media (max-width: 860px) {
+  .list,
+  .plainNote {
+    font-size: clamp(1.1875rem, 4vw, 1.5rem);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .list[data-motion="follow"],
   .line,
