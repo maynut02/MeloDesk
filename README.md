@@ -1,63 +1,29 @@
 <div align="center">
 
-<a href="https://github.com/maynut02/MeloDesk/releases/latest">
-  <img src="./assets/readme/hero.webp" alt="MeloDesk — 가사·번역·AirPlay 2를 품은 Windows용 경량 YouTube Music 데스크톱 플레이어" width="100%" />
-</a>
-
-<br />
-<br />
+<a href="https://github.com/maynut02/MeloDesk/releases/latest"><img src="./assets/readme/hero.webp" alt="MeloDesk — 가사·번역·AirPlay 2를 품은 Windows용 경량 YouTube Music 데스크톱 플레이어" width="100%" /></a>
 
 <p>
-  <a href="https://github.com/maynut02/MeloDesk/actions/workflows/ci.yml">
-    <img src="https://github.com/maynut02/MeloDesk/actions/workflows/ci.yml/badge.svg" alt="CI" />
-  </a>
-  <a href="https://github.com/maynut02/MeloDesk/releases/latest">
-    <img src="https://img.shields.io/github/v/release/maynut02/MeloDesk?label=release&color=ef4da8" alt="Latest Release" />
-  </a>
-  <a href="#다운로드-및-실행">
-    <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4" alt="Windows x64" />
-  </a>
-  <a href="./LICENSE">
-    <img src="https://img.shields.io/badge/license-MIT-8b5cf6" alt="MIT License" />
-  </a>
+  <a href="https://github.com/maynut02/MeloDesk/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-242b3d?style=for-the-badge&labelColor=141722&logo=github&logoColor=ffffff" alt="Release v0.1.0" /></a>
+  <a href="#다운로드-및-실행"><img src="https://img.shields.io/badge/Platform-Windows_(x64)-242b3d?style=for-the-badge&labelColor=141722&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0iIzYwYTVmYSI%2BPHBhdGggZD0iTTAgMGg3LjR2Ny40SDB6bTguNiAwSDE2djcuNEg4LjZ6TTAgOC42aDcuNFYxNkgwem04LjYgMEgxNlYxNkg4LjZ6Ii8%2BPC9zdmc%2B" alt="Windows (x64)" /></a>
+  <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2-242b3d?style=for-the-badge&labelColor=141722&logo=tauri&logoColor=ffc131" alt="Tauri v2" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-242b3d?style=for-the-badge&labelColor=141722" alt="MIT License" /></a>
 </p>
 
 <p>
-  <a href="#미리보기">미리보기</a>
-  &nbsp;·&nbsp;
-  <a href="#주요-기능">주요 기능</a>
-  &nbsp;·&nbsp;
-  <a href="#다운로드-및-실행">다운로드</a>
-  &nbsp;·&nbsp;
+  <a href="#미리보기">미리보기</a> ·
+  <a href="#주요-기능">주요 기능</a> ·
+  <a href="#다운로드-및-실행">다운로드</a> ·
   <a href="#개발-및-기술-문서">개발 및 문서</a>
 </p>
 
 </div>
 
----
-
 ## 미리보기
 
 <div align="center">
-  <img src="./assets/screenshots/home.webp" alt="MeloDesk 메인 화면 — 홈 추천, 고정형 재생목록, 실시간 가사 미니 바" width="100%" />
-  <p><sub><strong>메인 화면</strong> · 홈 추천 · 사이드바 &amp; 현재 재생목록 · 실시간 가사 미니 바</sub></p>
+  <img src="./assets/readme/preview.webp" alt="MeloDesk 실제 동작 미리보기 — 홈 추천, 스프링 모핑 확장 싱크 가사, 설정 메뉴" width="100%" />
+  <p><sub>홈 추천 · 스프링 모핑 확장 &amp; 실시간 싱크 가사 · 설정 메뉴</sub></p>
 </div>
-
-<br />
-
-<div align="center">
-  <img src="./assets/screenshots/player-lyrics.webp" alt="MeloDesk 확장 재생 및 실시간 싱크 가사 화면" width="100%" />
-  <p><sub><strong>확장 재생 &amp; 싱크 가사</strong> · 앨범 아트 기반 배경색 · 실시간 싱크 가사·번역 · AirPlay 출력 전환</sub></p>
-</div>
-
-<br />
-
-<div align="center">
-  <img src="./assets/screenshots/mini-player.webp" alt="MeloDesk 플로팅 미니 플레이어 및 분리형 재생목록" width="520" />
-  <p><sub><strong>플로팅 미니 플레이어 (<code>Alt+M</code>)</strong> · Windows 11 네이티브 Gaussian Blur · 위/아래 자동 배치 분리형 재생목록 (<code>Q</code>)</sub></p>
-</div>
-
----
 
 ## 주요 기능
 
@@ -79,31 +45,20 @@
 - **🪶 저메모리 트레이 & 인앱 자동 업데이트**
   최소화·트레이 숨김 시 WebView2 `TrySuspend()` 저메모리 모드로 백그라운드 재생을 유지하며, Windows DPAPI 암호화 쿠키 영구 저장, 앱 시작 시 자동 업데이트 감지·`SHA256SUMS.txt` 상수 시간 무결성 검증·단일 실행 파일 자동 교체를 지원합니다.
 
----
-
 ## 다운로드 및 실행
 
-<a href="https://github.com/maynut02/MeloDesk/releases/latest">
-  <img src="./assets/readme/download-banner.webp" alt="MeloDesk.exe 최신 버전 다운로드" width="100%" />
-</a>
-
-<br />
-<br />
+<a href="https://github.com/maynut02/MeloDesk/releases/latest"><img src="./assets/readme/download-banner.webp" alt="MeloDesk.exe 다운로드 (Windows x64)" width="100%" /></a>
 
 - **배포 파일**: [GitHub Releases](https://github.com/maynut02/MeloDesk/releases/latest)에서 단일 실행 파일(`MeloDesk.exe`)과 체크섬(`SHA256SUMS.txt`)을 제공합니다.
-- **요구 사항**: Windows 10 / 11 (64-bit) · Microsoft Edge WebView2 Runtime (Windows 11 기본 포함) · AirPlay 2 사용 시 동일 로컬 네트워크(LAN) 연결
+- **요구 사항**: Windows (x64, 10/11) · Microsoft Edge WebView2 Runtime (Windows 11 기본 포함) · AirPlay 2 사용 시 동일 로컬 네트워크(LAN) 연결
 
 > [!NOTE]
 > **Windows SmartScreen 안내**: 별도의 상용 코드 서명 인증서 없이 GitHub Actions에서 오픈소스 소스 코드로부터 직접 빌드됩니다. 처음 실행 시 "Windows의 PC 보호" 안내가 표시되면 **추가 정보 → 실행**을 선택해 주세요.
-
----
 
 ## 개발 및 기술 문서
 
 <details>
 <summary><strong>🛠️ 개발, 빌드 및 릴리즈 가이드</strong></summary>
-
-<br />
 
 **개발·빌드 환경**: Node.js 22 이상 · Rust 안정 버전(MSVC toolchain 및 Visual Studio C++ Build Tools)
 
@@ -137,8 +92,6 @@ npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
 <details>
 <summary><strong>🗂️ 프로젝트 구조</strong></summary>
 
-<br />
-
 | 위치 | 하는 일 |
 | --- | --- |
 | `src-tauri/src/lib.rs` | Tauri v2 앱 초기화, 단일 인스턴스 잠금, 커스텀 프레임리스 창(`#12141c`, 최소 480×600), HTTP 보안 리다이렉트 정책, 닫기 시 트레이 전환 |
@@ -168,8 +121,6 @@ npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
 
 <details>
 <summary><strong>🔒 네트워크 통신 및 로컬 데이터 저장 위치</strong></summary>
-
-<br />
 
 MeloDesk 자체의 원격 텔레메트리·분석·크래시 리포팅 서버는 존재하지 않으며, 사용자가 기능을 사용할 때 아래의 외부 엔드포인트 또는 로컬 네트워크와만 통신합니다.
 
