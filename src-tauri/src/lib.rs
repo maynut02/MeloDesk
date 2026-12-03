@@ -313,8 +313,22 @@ pub fn run() {
             let http = build_http_client()?;
 
             let account = AccountManager::new(data_dir.clone());
-            let yt = Arc::new(InnerTube::new(http.clone(), account.clone()));
+            let yt = Arc::new(InnerTube::with_cache(
+                http.clone(),
+                account.clone(),
+                cache.clone(),
+            ));
             let music = Arc::new(MusicService::new(yt.clone()));
+            if account.is_connected() {
+                let music_warm = Arc::clone(&music);
+                let account_warm = account.clone();
+                tauri::async_runtime::spawn(async move {
+                    if !account_warm.is_connected() {
+                        return;
+                    }
+                    let _ = tokio::join!(music_warm.fetch_home(""), music_warm.fetch_library());
+                });
+            }
             let search = Arc::new(SearchService::new(yt.clone()));
             let suspend = SuspendController::new();
             let tray = TrayController::new();

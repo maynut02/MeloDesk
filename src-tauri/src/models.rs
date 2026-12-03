@@ -25,12 +25,20 @@ fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b'=' | b'.' | b'-')
 }
 
+fn is_continuation_byte(b: u8) -> bool {
+    is_token_byte(b) || matches!(b, b'+' | b'/')
+}
+
 pub fn is_browse_params(value: &str) -> bool {
     value.len() <= 2000 && value.bytes().all(is_token_byte)
 }
 
 pub fn is_feedback_token(value: &str) -> bool {
     (1..=4000).contains(&value.len()) && value.bytes().all(is_token_byte)
+}
+
+pub fn is_continuation_token(value: &str) -> bool {
+    (1..=4000).contains(&value.len()) && value.bytes().all(is_continuation_byte)
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -469,6 +477,8 @@ pub struct HomeChip {
 pub struct MusicHome {
     pub shelves: Vec<MusicShelf>,
     pub chips: Vec<HomeChip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,5 +801,56 @@ mod tests {
             format_unix_ms_iso(4_107_542_400_000),
             "2100-03-01T00:00:00.000Z"
         );
+    }
+
+    #[test]
+    fn is_continuation_token_validates_length_and_safe_ascii_bytes() {
+        assert!(is_continuation_token("a"));
+        assert!(is_continuation_token(
+            "4qmFsgI2EgtGRW11c2ljX2hvbWUaJ0VnWjJhV1JsYjNNZ0FEZ0JFNkFFQ0FnUUFBJTNEJTNEmgIOZW11c2ljX2hvbWVfbw%3D%3D"
+        ));
+        assert!(is_continuation_token("abcXYZ019-_=%+.+/"));
+        assert!(is_continuation_token(&"A".repeat(4000)));
+
+        assert!(!is_continuation_token(""));
+        assert!(!is_continuation_token(&"A".repeat(4001)));
+        assert!(!is_continuation_token("tok with space"));
+        assert!(!is_continuation_token("tok\twith\ttab"));
+        assert!(!is_continuation_token("tok\nnewline"));
+        assert!(!is_continuation_token("tok\rreturn"));
+        assert!(!is_continuation_token("tok\0null"));
+        assert!(!is_continuation_token("tok\"quote"));
+        assert!(!is_continuation_token("tok<script>"));
+        assert!(!is_continuation_token("한글토큰"));
+    }
+
+    #[test]
+    fn music_home_continuation_serializes_optionally_and_defaults_to_none() {
+        let without = MusicHome {
+            shelves: Vec::new(),
+            chips: Vec::new(),
+            continuation: None,
+        };
+        let without_json = serde_json::to_value(&without).unwrap();
+        assert!(without_json.get("continuation").is_none());
+
+        let with = MusicHome {
+            shelves: Vec::new(),
+            chips: Vec::new(),
+            continuation: Some("4qmFsg+next/token=1%3D".to_string()),
+        };
+        let with_json = serde_json::to_value(&with).unwrap();
+        assert_eq!(
+            with_json.get("continuation").and_then(|v| v.as_str()),
+            Some("4qmFsg+next/token=1%3D")
+        );
+
+        let decoded_missing: MusicHome =
+            serde_json::from_str(r#"{"shelves":[],"chips":[]}"#).unwrap();
+        assert_eq!(decoded_missing.continuation, None);
+
+        let decoded_present: MusicHome =
+            serde_json::from_str(r#"{"shelves":[],"chips":[],"continuation":"tok_2"}"#).unwrap();
+        assert_eq!(decoded_present.continuation.as_deref(), Some("tok_2"));
     }
 }

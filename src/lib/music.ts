@@ -55,6 +55,8 @@ export type HomeChip = {
 export type MusicHome = {
   shelves: MusicShelf[];
   chips: HomeChip[];
+  /** 다음 추천 묶음 페이지를 이어 불러오는 토큰. 없으면 null/생략이다. */
+  continuation?: string | null;
 };
 
 /** YouTube Music 검색 자동완성의 추천·최근 검색어 항목 */

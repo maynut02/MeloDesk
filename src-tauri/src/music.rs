@@ -1,15 +1,15 @@
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, BAD_REQUEST};
 use crate::innertube::{
     browse_page_type, continuation_token_from_items, find_all, find_first, find_first_matching,
     parse_duration_seconds, renderer_continuation, runs_text, runs_text_cow, subtitle_text,
     ClientKind, InnerTube,
 };
 use crate::models::{
-    is_browse_params, is_feedback_token, is_music_id, is_video_id, ArtistRun, CollectionKind,
-    HistorySection, HistoryTrack, HomeChip, LibraryPlaylist, MenuToggle, MusicArtist, MusicBrowse,
-    MusicCard, MusicCollection, MusicHome, MusicLibrary, MusicLink, MusicLinkKind, MusicSearch,
-    MusicShelf, MusicTopResult, PlaylistPrivacy, RankTrend, SearchSuggestionQuery,
-    SearchSuggestions, ShelfMore, Track, TrackMenuInfo, LIKED_PLAYLIST_ID,
+    is_browse_params, is_continuation_token, is_feedback_token, is_music_id, is_video_id,
+    ArtistRun, CollectionKind, HistorySection, HistoryTrack, HomeChip, LibraryPlaylist, MenuToggle,
+    MusicArtist, MusicBrowse, MusicCard, MusicCollection, MusicHome, MusicLibrary, MusicLink,
+    MusicLinkKind, MusicSearch, MusicShelf, MusicTopResult, PlaylistPrivacy, RankTrend,
+    SearchSuggestionQuery, SearchSuggestions, ShelfMore, Track, TrackMenuInfo, LIKED_PLAYLIST_ID,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,7 +21,6 @@ use tokio::sync::watch;
 
 const CARD_THUMBNAIL_PX: u64 = 226;
 const COVER_THUMBNAIL_PX: u64 = 540;
-const HOME_PAGES: usize = 4;
 const MAX_PLAYLIST_TRACKS: usize = 2000;
 const MAX_PLAYLIST_PAGES: usize = 30;
 const LIST_PAGES: usize = 8;
@@ -146,6 +145,7 @@ impl MusicCacheState {
         self.entries.retain(|k, _| {
             !(k.as_str() == "home"
                 || k.starts_with("home:")
+                || k.starts_with("home_more:")
                 || k.starts_with("search:")
                 || k.starts_with("artist:")
                 || k.starts_with("browse:")
@@ -418,6 +418,7 @@ impl MusicService {
     }
 
     pub(crate) async fn fetch_home(&self, params: &str) -> AppResult<Arc<MusicHome>> {
+        self.yt.require_account()?;
         let key = if params.is_empty() {
             "home".to_string()
         } else {
@@ -433,42 +434,74 @@ impl MusicService {
                 if !params.is_empty() {
                     body["params"] = Value::String(params.to_string());
                 }
-                let mut page = self
+                let page = self
                     .yt
                     .execute(ClientKind::YtMusic, "/browse", body)
                     .await?;
 
                 let chips = parse_home_chips(&page, params);
-                let mut shelves = Vec::new();
-                let (first_sections, mut continuation) = extract_first_section_list(&page);
-                shelves.extend(shelves_of(first_sections));
-                if continuation.is_none() {
-                    continuation = extract_section_list_continuation(&page);
-                }
+                let (first_sections, continuation) = extract_first_section_list(&page);
+                let shelves = shelves_of(first_sections);
+                let continuation = continuation
+                    .or_else(|| extract_section_list_continuation(&page))
+                    .filter(|t| is_continuation_token(t));
 
-                for _ in 1..HOME_PAGES {
-                    let Some(token) = continuation else {
-                        break;
-                    };
-                    page = self
-                        .yt
-                        .execute(
-                            ClientKind::YtMusic,
-                            "/browse",
-                            json!({ "continuation": token }),
-                        )
-                        .await?;
-                    let (sections, next_cont) = extract_section_list_continuation_page(&page);
-                    shelves.extend(shelves_of(sections));
-                    continuation = next_cont.or_else(|| extract_section_list_continuation(&page));
-                }
-
-                Ok((CachedEntry::Home(Arc::new(MusicHome { shelves, chips })), true))
+                Ok((
+                    CachedEntry::Home(Arc::new(MusicHome {
+                        shelves,
+                        chips,
+                        continuation,
+                    })),
+                    true,
+                ))
             })
             .await?;
         match entry {
             CachedEntry::Home(home) => Ok(home),
             _ => unreachable!("home cache key always stores Home"),
+        }
+    }
+
+    pub(crate) async fn fetch_home_more(&self, token: &str) -> AppResult<Arc<MusicHome>> {
+        if !is_continuation_token(token) {
+            return Err(AppError::user(BAD_REQUEST));
+        }
+        self.yt.require_account()?;
+        let key = format!("home_more:{token}");
+        let sid = self.yt.session_id().await;
+        let entry = self
+            .cached_entry(sid, &key, || async {
+                self.wait_settled().await;
+                self.yt.require_account()?;
+
+                let page = self
+                    .yt
+                    .execute(
+                        ClientKind::YtMusic,
+                        "/browse",
+                        json!({ "continuation": token }),
+                    )
+                    .await?;
+
+                let (sections, next_cont) = extract_section_list_continuation_page(&page);
+                let shelves = shelves_of(sections);
+                let continuation = next_cont
+                    .or_else(|| extract_section_list_continuation(&page))
+                    .filter(|t| t != token && is_continuation_token(t));
+
+                Ok((
+                    CachedEntry::Home(Arc::new(MusicHome {
+                        shelves,
+                        chips: Vec::new(),
+                        continuation,
+                    })),
+                    true,
+                ))
+            })
+            .await?;
+        match entry {
+            CachedEntry::Home(home) => Ok(home),
+            _ => unreachable!("home_more cache key always stores Home"),
         }
     }
 
@@ -2991,6 +3024,10 @@ mod tests {
         cache.insert("home".into(), CachedEntry::Home(Arc::new(MusicHome::default())));
         cache.insert("home:chip1".into(), CachedEntry::Home(Arc::new(MusicHome::default())));
         cache.insert(
+            "home_more:4qmFsg_tok1".into(),
+            CachedEntry::Home(Arc::new(MusicHome::default())),
+        );
+        cache.insert(
             "search:iu".into(),
             CachedEntry::Search(Arc::new(MusicSearch::default())),
         );
@@ -3002,11 +3039,58 @@ mod tests {
                 artists: Vec::new(),
             })),
         );
-        assert_eq!(cache.entries.len(), 4);
+        assert_eq!(cache.entries.len(), 5);
         cache.forget_shelves();
         assert_eq!(cache.entries.len(), 1);
         assert!(cache.entries.contains_key("library"));
+        assert!(!cache.entries.contains_key("home_more:4qmFsg_tok1"));
         assert_eq!(cache.order.len(), 1);
+    }
+
+    #[test]
+    fn music_home_continuation_serialization_matches_ipc_contract() {
+        let page1 = MusicHome {
+            shelves: Vec::new(),
+            chips: Vec::new(),
+            continuation: Some("4qmFsg_page2%3D%3D".to_string()),
+        };
+        let v1 = serde_json::to_value(&page1).unwrap();
+        assert_eq!(v1["continuation"], "4qmFsg_page2%3D%3D");
+
+        let final_page = MusicHome {
+            shelves: Vec::new(),
+            chips: Vec::new(),
+            continuation: None,
+        };
+        let v2 = serde_json::to_value(&final_page).unwrap();
+        assert!(v2.get("continuation").is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_home_more_rejects_invalid_token_and_unauthenticated_session() {
+        let http = reqwest::Client::new();
+        let dir = std::env::temp_dir().join(format!(
+            "melodesk-home-more-test-{}-{}",
+            std::process::id(),
+            crate::models::now_unix_ms()
+        ));
+        let account = crate::account::AccountManager::new(dir.clone());
+        let yt = Arc::new(InnerTube::new(http, account));
+        let service = MusicService::new(yt);
+
+        let bad_err = service.fetch_home_more("").await.unwrap_err();
+        assert_eq!(bad_err.user_message(), BAD_REQUEST);
+
+        let bad_ws_err = service.fetch_home_more("bad token\n").await.unwrap_err();
+        assert_eq!(bad_ws_err.user_message(), BAD_REQUEST);
+
+        let auth_err = service
+            .fetch_home_more("4qmFsg_valid_token%3D%3D")
+            .await
+            .unwrap_err();
+        assert_eq!(auth_err.user_message(), crate::error::NEED_ACCOUNT);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

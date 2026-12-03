@@ -18,13 +18,14 @@ use crate::lyrics_store::{
     shift_saved_lyrics, RestoreLyricsResult, SaveTranslationsResult, ShiftLyricsResult,
 };
 use crate::models::{
-    is_browse_params, is_feedback_token, is_music_id, is_video_id, AccountStatus, AudioQuality,
-    CollectionKind, EditablePlaylist, HistorySection, LrclibCandidate, LrclibSearch, Lyrics,
-    LyricsCandidate, LyricsHistoryEntry, LyricsProviderFilter, LyricsSearchRequest, LyricsSource,
-    MoveTarget, MusicArtist, MusicBrowse, MusicCollection, MusicHome, MusicLibrary, MusicLyrics,
-    MusicSearch, MusicShelf, PlayerKey, PlayerState, PlaylistPrivacy, SaveLyricsRequest,
-    SaveLyricsResult, SearchSuggestions, Song, SongPreview, SongSearchPage, Track, TrackMenuInfo,
-    MAX_PLAYLIST_DESCRIPTION_LENGTH, MAX_PLAYLIST_NAME_LENGTH, MAX_QUERY_LENGTH,
+    is_browse_params, is_continuation_token, is_feedback_token, is_music_id, is_video_id,
+    AccountStatus, AudioQuality, CollectionKind, EditablePlaylist, HistorySection, LrclibCandidate,
+    LrclibSearch, Lyrics, LyricsCandidate, LyricsHistoryEntry, LyricsProviderFilter,
+    LyricsSearchRequest, LyricsSource, MoveTarget, MusicArtist, MusicBrowse, MusicCollection,
+    MusicHome, MusicLibrary, MusicLyrics, MusicSearch, MusicShelf, PlayerKey, PlayerState,
+    PlaylistPrivacy, SaveLyricsRequest, SaveLyricsResult, SearchSuggestions, Song, SongPreview,
+    SongSearchPage, Track, TrackMenuInfo, MAX_PLAYLIST_DESCRIPTION_LENGTH,
+    MAX_PLAYLIST_NAME_LENGTH, MAX_QUERY_LENGTH,
 };
 use crate::music::MusicService;
 use crate::music_lyrics::fetch_music_lyrics;
@@ -95,6 +96,16 @@ fn read_browse_params_str(val: &Value) -> AppResult<&str> {
         return Err(AppError::user(BAD_REQUEST));
     };
     if !is_browse_params(s) {
+        return Err(AppError::user(BAD_REQUEST));
+    }
+    Ok(s)
+}
+
+fn read_continuation_token_str(val: &Value) -> AppResult<&str> {
+    let Some(s) = val.as_str() else {
+        return Err(AppError::user(BAD_REQUEST));
+    };
+    if !is_continuation_token(s) {
         return Err(AppError::user(BAD_REQUEST));
     }
     Ok(s)
@@ -625,6 +636,10 @@ async fn dispatch(
         "music:home" => {
             let params = read_optional_browse_params_str(arg(args, 0))?;
             Ok(IpcData::Home(state.music.fetch_home(params).await?))
+        }
+        "music:homeMore" => {
+            let token = read_continuation_token_str(arg(args, 0))?;
+            Ok(IpcData::Home(state.music.fetch_home_more(token).await?))
         }
         "music:refresh" => {
             state.music.clear_cache();
@@ -1237,6 +1252,20 @@ mod tests {
         assert!(!is_mini_allowed_channel("app:openExternal"));
         assert!(!is_mini_allowed_channel("app:checkUpdate"));
         assert!(!is_mini_allowed_channel("app:installUpdate"));
+        assert!(!is_mini_allowed_channel("music:homeMore"));
+    }
+
+    #[test]
+    fn read_continuation_token_str_accepts_valid_tokens_and_rejects_invalid() {
+        assert_eq!(
+            read_continuation_token_str(&json!("4qmFsg_tok+1/2=3%3D.a-b")).ok(),
+            Some("4qmFsg_tok+1/2=3%3D.a-b")
+        );
+        assert!(read_continuation_token_str(&json!("")).is_err());
+        assert!(read_continuation_token_str(&json!("has space")).is_err());
+        assert!(read_continuation_token_str(&json!("has\nnewline")).is_err());
+        assert!(read_continuation_token_str(&json!(12345)).is_err());
+        assert!(read_continuation_token_str(&Value::Null).is_err());
     }
 
     #[test]
@@ -1315,6 +1344,24 @@ mod tests {
             })))
             .unwrap(),
             r#"{"ok":true,"value":{"connected":true,"email":"demo@gmail.com","name":"MayNut"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::ok(IpcData::Home(Arc::new(MusicHome {
+                shelves: Vec::new(),
+                chips: Vec::new(),
+                continuation: None,
+            }))))
+            .unwrap(),
+            r#"{"ok":true,"value":{"shelves":[],"chips":[]}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::ok(IpcData::Home(Arc::new(MusicHome {
+                shelves: Vec::new(),
+                chips: Vec::new(),
+                continuation: Some("4qmFsg_tok".to_string()),
+            }))))
+            .unwrap(),
+            r#"{"ok":true,"value":{"shelves":[],"chips":[],"continuation":"4qmFsg_tok"}}"#
         );
         assert_eq!(
             serde_json::to_string(&IpcResponse::err("bad")).unwrap(),

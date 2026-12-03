@@ -59,6 +59,7 @@ export const api = {
   lyricsHistory: (videoId: string) => callRead("lyrics:history", videoId),
   restoreLyrics: (videoId: string, historyId: number) => callMutate("lyrics:restore", videoId, historyId),
   musicHome: (params?: string) => callRead("music:home", params),
+  musicHomeMore: (continuation: string) => callRead("music:homeMore", continuation),
   refreshMusic: () => callMutate("music:refresh"),
   searchSuggestions: (query: string) => callRead("music:suggestions", query),
   musicHistory: () => callRead("music:history"),

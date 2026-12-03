@@ -146,6 +146,8 @@ export type Requests = {
   "lyrics:restore": (videoId: string, historyId: number) => null;
   /** YouTube Music 홈의 추천 묶음과 상단 분위기·활동 칩. 계정을 연결해야 한다. */
   "music:home": (params?: string) => MusicHome;
+  /** YouTube Music 홈의 다음 추천 묶음 페이지를 이어 불러온다. */
+  "music:homeMore": (continuation: string) => MusicHome;
   /** 백엔드 음악 캐시를 모두 비운다(수동 새로고침). */
   "music:refresh": () => null;
   /** YouTube Music 검색 자동완성: 추천/최근 검색어 + 바로가기 카드(노래·아티스트·앨범·플레이리스트) */
@@ -278,6 +280,7 @@ const LISTED: Record<Channel, true> = {
   "lyrics:history": true,
   "lyrics:restore": true,
   "music:home": true,
+  "music:homeMore": true,
   "music:refresh": true,
   "music:suggestions": true,
   "music:history": true,
@@ -465,17 +468,37 @@ function createTauriBridge(): Bridge {
 }
 
 /**
- * Tauri v2 커스텀 타이틀바(TopBar) 드래그/더블클릭 최대화 및 뒤로·앞으로(Alt+←/→, 마우스 옆 버튼) 보조.
- * 4px 이동 임계값 이후에 startDragging()을 호출해 더블클릭 최대화가 Win32 모달 드래그 루프에 삼켜지지 않고,
- * 트랙 목록([data-reorder])·팝오버 드래그와 충돌하지 않는다.
+ * Tauri v2 커스텀 타이틀바(TopBar) 드래그/더블클릭(더블탭) 최대화 및 뒤로·앞으로(Alt+←/→, 마우스 옆 버튼) 보조.
+ * Pointer Events로 마우스·2-in-1 터치·스타일러스를 함께 처리하며, 4px 이동 임계값 이후에 startDragging()을 호출해
+ * 더블클릭 최대화가 Win32 모달 드래그 루프에 삼켜지지 않고, 트랙 목록([data-reorder])·팝오버·[data-no-window-drag]와 충돌하지 않는다.
  */
 function attachWindowHelpers(): void {
   if (typeof window === "undefined" || typeof document === "undefined") return;
 
   const NO_DRAG_SELECTOR =
-    "button, a, input, textarea, select, dialog, [popover], [role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox'], [role='menuitem'], [role='option'], [role='slider'], [data-reorder], [data-queue-dock], [contenteditable]";
+    "button, a, input, textarea, select, dialog, [popover], [role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox'], [role='menuitem'], [role='option'], [role='slider'], [data-reorder], [data-queue-dock], [data-no-window-drag], [contenteditable]";
 
   let cachedHeader: HTMLElement | null = null;
+  let cachedRect: { left: number; right: number; top: number; bottom: number } | null = null;
+  let headerObserver: ResizeObserver | null = null;
+
+  const clearCachedRect = () => {
+    cachedRect = null;
+  };
+  window.addEventListener("resize", clearCachedRect, { passive: true });
+
+  const setCachedHeader = (header: HTMLElement | null, rect?: DOMRect) => {
+    if (cachedHeader !== header) {
+      headerObserver?.disconnect();
+      headerObserver = null;
+      cachedHeader = header;
+      if (header && typeof ResizeObserver !== "undefined") {
+        headerObserver = new ResizeObserver(clearCachedRect);
+        headerObserver.observe(header);
+      }
+    }
+    cachedRect = rect ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom } : null;
+  };
 
   const isDragHeader = (header: HTMLElement, rect: DOMRect): boolean => {
     if (rect.width <= 0 || rect.height <= 0) return false;
@@ -484,20 +507,28 @@ function attachWindowHelpers(): void {
     return appRegion === "drag" || (style.position === "fixed" && rect.top <= 1 && rect.width >= window.innerWidth - 2);
   };
 
-  const hitDragHeader = (x: number, y: number): HTMLElement | null => {
+  const hitDragHeader = (x: number, y: number, target: Element | null): HTMLElement | null => {
     if (cachedHeader?.isConnected) {
-      const rect = cachedHeader.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        if (y < rect.top || y > rect.bottom || x < rect.left || x > rect.right) return null;
-        if (isDragHeader(cachedHeader, rect)) return cachedHeader;
+      if (target && cachedHeader.contains(target) && target !== cachedHeader) return null;
+      if (cachedRect) {
+        return y >= cachedRect.top && y <= cachedRect.bottom && x >= cachedRect.left && x <= cachedRect.right
+          ? cachedHeader
+          : null;
       }
-      cachedHeader = null;
+      const rect = cachedHeader.getBoundingClientRect();
+      if (isDragHeader(cachedHeader, rect)) {
+        setCachedHeader(cachedHeader, rect);
+        return y >= rect.top && y <= rect.bottom && x >= rect.left && x <= rect.right ? cachedHeader : null;
+      }
+      setCachedHeader(null);
+    } else if (cachedHeader) {
+      setCachedHeader(null);
     }
     const headers = document.querySelectorAll<HTMLElement>("header");
     for (const header of headers) {
       const rect = header.getBoundingClientRect();
       if (isDragHeader(header, rect)) {
-        cachedHeader = header;
+        setCachedHeader(header, rect);
         return y >= rect.top && y <= rect.bottom && x >= rect.left && x <= rect.right ? header : null;
       }
     }
@@ -507,17 +538,20 @@ function attachWindowHelpers(): void {
   let lastTitlebarDownAt = 0;
   let lastTitlebarDownX = 0;
   let lastTitlebarDownY = 0;
+  let stopActiveDrag: (() => void) | null = null;
 
   window.addEventListener(
-    "mousedown",
-    (event: MouseEvent) => {
-      if (event.button !== 0 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    "pointerdown",
+    (event: PointerEvent) => {
+      if (!event.isPrimary || event.button !== 0 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
       const target = event.target instanceof Element ? event.target : null;
       if (target && (target.closest(NO_DRAG_SELECTOR) || target.closest(":popover-open"))) return;
-      const header = hitDragHeader(event.clientX, event.clientY);
+      const header = hitDragHeader(event.clientX, event.clientY, target);
       if (!header) return;
       if (target && header.contains(target) && target !== header) return;
       if (document.querySelector("dialog[open]")) return;
+
+      stopActiveDrag?.();
 
       event.preventDefault();
       event.stopPropagation();
@@ -526,11 +560,12 @@ function attachWindowHelpers(): void {
       }
 
       const now = event.timeStamp;
+      const doubleSlop = event.pointerType === "touch" ? 24 : 6;
       const isDouble =
         event.detail >= 2 ||
         (lastTitlebarDownAt > 0 &&
           now - lastTitlebarDownAt <= 450 &&
-          Math.hypot(event.clientX - lastTitlebarDownX, event.clientY - lastTitlebarDownY) <= 6);
+          Math.hypot(event.clientX - lastTitlebarDownX, event.clientY - lastTitlebarDownY) <= doubleSlop);
       if (isDouble) {
         lastTitlebarDownAt = 0;
         void window.bridge.invoke("window:toggleMaximize");
@@ -541,17 +576,25 @@ function attachWindowHelpers(): void {
       lastTitlebarDownX = event.clientX;
       lastTitlebarDownY = event.clientY;
 
-      // Defer native startDragging() until a 4px drag threshold so click #1 of a double-click
-      // does not enter Win32's modal WM_NCLBUTTONDOWN move loop and swallow click #2.
+      // Defer native startDragging() until a 4px drag threshold so click/tap #1 of a double-click
+      // does not enter Win32's modal WM_NCLBUTTONDOWN move loop and swallow click/tap #2.
+      const pointerId = event.pointerId;
+      const isMouse = event.pointerType === "mouse";
       const startX = event.clientX;
       const startY = event.clientY;
       const stop = () => {
-        window.removeEventListener("mousemove", onMove, true);
-        window.removeEventListener("mouseup", stop, true);
+        window.removeEventListener("pointermove", onMove, true);
+        window.removeEventListener("pointerup", onEnd, true);
+        window.removeEventListener("pointercancel", onEnd, true);
         window.removeEventListener("blur", stop);
+        if (stopActiveDrag === stop) stopActiveDrag = null;
       };
-      const onMove = (move: MouseEvent) => {
-        if ((move.buttons & 1) === 0) {
+      const onEnd = (end: PointerEvent) => {
+        if (end.pointerId === pointerId) stop();
+      };
+      const onMove = (move: PointerEvent) => {
+        if (move.pointerId !== pointerId) return;
+        if (isMouse && (move.buttons & 1) === 0) {
           stop();
           return;
         }
@@ -561,8 +604,10 @@ function attachWindowHelpers(): void {
           void invoke("plugin:window|start_dragging").catch(() => {});
         }
       };
-      window.addEventListener("mousemove", onMove, true);
-      window.addEventListener("mouseup", stop, true);
+      stopActiveDrag = stop;
+      window.addEventListener("pointermove", onMove, true);
+      window.addEventListener("pointerup", onEnd, true);
+      window.addEventListener("pointercancel", onEnd, true);
       window.addEventListener("blur", stop);
     },
     true,

@@ -65,6 +65,12 @@ impl MemCacheState {
         );
     }
 
+    fn remove(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
     fn prune(&mut self, now: u64) {
         let before = self.entries.len();
         self.entries.retain(|_, v| v.expires_at > now);
@@ -165,6 +171,30 @@ impl LookupCache {
         let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         mem.insert(key, Arc::from(json), expires_u64, now_u64);
         Ok(())
+    }
+
+    pub(crate) fn get_json<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let raw = self.read_raw(key).ok()??;
+        serde_json::from_str::<T>(&raw).ok()
+    }
+
+    pub(crate) fn set_json<T: Serialize>(&self, key: &str, value: &T, keep_ms: u64) {
+        if keep_ms == 0 {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(value) {
+            let _ = self.write_raw(key, &json, keep_ms);
+        }
+    }
+
+    pub(crate) fn remove(&self, key: &str) {
+        let _ = self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached("delete from lookup_cache where key = ?1")?;
+            stmt.execute(params![key])?;
+            Ok(())
+        });
+        let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        mem.remove(key);
     }
 
     pub(crate) async fn cached<T, F, Fut>(
@@ -347,5 +377,51 @@ mod tests {
         mem.prune(now + 120_000);
         assert!(mem.entries.is_empty());
         assert!(mem.order.is_empty());
+    }
+
+    #[test]
+    fn json_helpers_roundtrip_and_remove_from_mem_and_sqlite() {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+        struct SampleCfg {
+            version: String,
+            visitor: Option<String>,
+        }
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let cache = LookupCache::new(Arc::clone(&db));
+
+        let sample = SampleCfg {
+            version: "1.20261203.01.00".to_string(),
+            visitor: Some("Cg_sample".to_string()),
+        };
+
+        // Zero TTL does not persist.
+        cache.set_json("ytcfg:zero", &sample, 0);
+        assert_eq!(cache.get_json::<SampleCfg>("ytcfg:zero"), None);
+
+        // Positive TTL writes to both L1 mem and SQLite.
+        cache.set_json("ytcfg:test", &sample, 60_000);
+        assert_eq!(cache.get_json::<SampleCfg>("ytcfg:test"), Some(sample.clone()));
+
+        // Fresh LookupCache sharing the same SQLite DB simulates cold restart (empty L1 mem).
+        let cold_cache = LookupCache::new(Arc::clone(&db));
+        assert_eq!(cold_cache.get_json::<SampleCfg>("ytcfg:test"), Some(sample));
+
+        // Corrupt JSON in SQLite returns None gracefully without panicking.
+        db.with_conn(|conn| {
+            conn.execute(
+                "insert into lookup_cache (key, value, expires_at) values ('ytcfg:bad', '{not-json', ?1)",
+                params![(now_unix_ms() + 60_000) as i64],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(cache.get_json::<SampleCfg>("ytcfg:bad"), None);
+
+        // remove() evicts from both L1 mem and SQLite.
+        cache.remove("ytcfg:test");
+        assert_eq!(cache.get_json::<SampleCfg>("ytcfg:test"), None);
+        let after_remove = LookupCache::new(Arc::clone(&db));
+        assert_eq!(after_remove.get_json::<SampleCfg>("ytcfg:test"), None);
     }
 }

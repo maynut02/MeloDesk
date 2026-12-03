@@ -5,6 +5,7 @@ import type { AccountStatus } from "./bridge";
 const listeners = new Set<() => void>();
 let current: AccountStatus | null = null;
 let started = false;
+let fetched = false;
 let inFlight = false;
 let notified = false;
 
@@ -21,29 +22,42 @@ function setStatus(next: AccountStatus): void {
   for (const listener of listeners) listener();
 }
 
-function subscribe(listener: () => void): () => void {
-  if (!started) {
-    started = true;
-    api.onAccountChange((next) => {
-      notified = true;
-      setStatus(next);
+function ensureStarted(): void {
+  if (started || typeof window === "undefined" || !window.bridge) return;
+  started = true;
+  api.onAccountChange((next) => {
+    notified = true;
+    fetched = true;
+    setStatus(next);
+  });
+}
+
+function ensureFetched(): void {
+  if (fetched || inFlight || typeof window === "undefined" || !window.bridge) return;
+  inFlight = true;
+  api
+    .accountStatus()
+    .then(
+      (first) => {
+        fetched = true;
+        if (!notified) setStatus(first);
+      },
+      // 모르는 채로 둔다. 화면은 "확인 중"으로 남고, 상태가 바뀌면 알림으로 채워진다.
+      () => {},
+    )
+    .finally(() => {
+      inFlight = false;
     });
-  }
-  if (current === null && !inFlight) {
-    inFlight = true;
-    api
-      .accountStatus()
-      .then(
-        (first) => {
-          if (!notified) setStatus(first);
-        },
-        // 모르는 채로 둔다. 화면은 "확인 중"으로 남고, 상태가 바뀌면 알림으로 채워진다.
-        () => {},
-      )
-      .finally(() => {
-        inFlight = false;
-      });
-  }
+}
+
+if (typeof window !== "undefined" && window.bridge) {
+  ensureStarted();
+  ensureFetched();
+}
+
+function subscribe(listener: () => void): () => void {
+  ensureStarted();
+  ensureFetched();
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
