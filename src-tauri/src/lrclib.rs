@@ -110,6 +110,8 @@ mod tests {
 
     #[test]
     fn lrclib_user_agent_matches_cargo_package_version() {
-        assert_eq!(LRCLIB_UA, "MeloDesk/0.1.0");
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        assert!(!pkg_ver.is_empty());
+        assert_eq!(LRCLIB_UA, format!("MeloDesk/{pkg_ver}"));
     }
 }

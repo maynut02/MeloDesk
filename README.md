@@ -3,7 +3,7 @@
 <a href="https://github.com/maynut02/MeloDesk/releases/latest"><img src="./assets/readme/hero.webp" alt="MeloDesk — 가사·번역·AirPlay 2를 품은 Windows용 경량 YouTube Music 데스크톱 플레이어" width="100%" /></a>
 
 <p>
-  <a href="https://github.com/maynut02/MeloDesk/releases/latest"><img src="https://img.shields.io/badge/Release-v0.1.0-242b3d?style=for-the-badge&labelColor=141722&logo=github&logoColor=ffffff" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/maynut02/MeloDesk/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.0-242b3d?style=for-the-badge&labelColor=141722&logo=github&logoColor=ffffff" alt="Release v0.2.0" /></a>
   <a href="#다운로드-및-실행"><img src="https://img.shields.io/badge/Platform-Windows_(x64)-242b3d?style=for-the-badge&labelColor=141722&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0iIzYwYTVmYSI%2BPHBhdGggZD0iTTAgMGg3LjR2Ny40SDB6bTguNiAwSDE2djcuNEg4LjZ6TTAgOC42aDcuNFYxNkgwem04LjYgMEgxNlYxNkg4LjZ6Ii8%2BPC9zdmc%2B" alt="Windows (x64)" /></a>
   <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2-242b3d?style=for-the-badge&labelColor=141722&logo=tauri&logoColor=ffc131" alt="Tauri v2" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-242b3d?style=for-the-badge&labelColor=141722" alt="MIT License" /></a>
@@ -124,7 +124,7 @@ MeloDesk 자체의 원격 텔레메트리·분석·크래시 리포팅 서버는
 | 대상 서비스 | 접속 엔드포인트 | 용도 및 전송 정보 |
 | --- | --- | --- |
 | **YouTube Music / YouTube / Google** | `music.youtube.com`, `www.youtube.com`, `*.googlevideo.com`, `s.ytimg.com`, `i.ytimg.com`, `*.googleusercontent.com`, `*.ggpht.com`, `accounts.google.com` (로그인 시) | 스트리밍 오디오 재생, InnerTube API(탐색·검색·보관함·플레이리스트·재생 기록/통계), oEmbed 메타데이터, 앨범 아트, 플레이어 스크립트(`base.js`), Google 로그인 세션 |
-| **LRCLIB** | `lrclib.net` | 가사 검색 및 조회 시 곡 제목·아티스트·검색어 전송 (`User-Agent: MeloDesk/0.1.0`, Google 계정 쿠키 미전송) |
+| **LRCLIB** | `lrclib.net` | 가사 검색 및 조회 시 곡 제목·아티스트·검색어 전송 (`User-Agent: MeloDesk/<버전>`, Google 계정 쿠키 미전송) |
 | **NetEase Cloud Music** | `music.163.com` | 가사 검색 창에서 검색 시 병렬 조회(검색어 및 곡 ID 전송, Google 계정 쿠키 미전송) |
 | **QQ Music** | `c.y.qq.com` | 가사 검색 창에서 검색 시 병렬 조회(검색어 및 곡 ID 전송, Google 계정 쿠키 미전송) |
 | **GitHub Releases (앱 업데이트)** | `api.github.com`, `github.com`, `*.githubusercontent.com` | 앱 실행 시 1회 백그라운드 또는 설정의 `정보` 메뉴에서 최신 릴리즈를 확인하고, 사용자가 업데이트를 요청하면 `SHA256SUMS.txt`와 `MeloDesk.exe`를 다운로드합니다(Google 계정 쿠키 미전송). |

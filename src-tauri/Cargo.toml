@@ -1,6 +1,6 @@
 [package]
 name = "melodesk"
-version = "0.1.0"
+version = "0.2.0"
 description = "MeloDesk — Native Windows YouTube Music desktop player (Tauri v2 + Rust Audio + AirPlay 2)"
 authors = ["MayNut"]
 license = "MIT"
