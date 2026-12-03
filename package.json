@@ -1,6 +1,6 @@
 {
   "name": "melodesk",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "MeloDesk — YouTube Music을 가사·번역·AirPlay 2와 함께 감상하는 경량 Windows 데스크톱 플레이어 (Tauri v2 + Native Rust Audio)",
   "author": "MayNut",
