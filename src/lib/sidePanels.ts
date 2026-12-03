@@ -7,20 +7,28 @@ import type { SidePanel } from "./settings";
  * 이보다 좁으면 메뉴와 현재 재생목록은 버튼에서 펼쳐지는 패널이다(NavMenu, QueuePanel).
  */
 const wide = window.matchMedia("(min-width: 76rem)");
+/** 상단 바를 간소화(검색 단일 버튼, 설정·미니 플레이어를 메뉴 안으로 통합)하는 창 폭 */
+const compactTopBar = window.matchMedia("(max-width: 640px)");
+/** 재생 패널을 1단(플레이어 ↔ 가사/서랍 FLIP 전환)으로 바꾸는 창 폭. SongPlayer.module.css와 같은 기준이다. */
+const narrowPlayer = window.matchMedia("(max-width: 860px)");
 
-function subscribe(listener: () => void): () => void {
-  wide.addEventListener("change", listener);
-  return () => wide.removeEventListener("change", listener);
-}
-
-function getWideMatches(): boolean {
-  return wide.matches;
+function makeMediaHook(query: MediaQueryList): () => boolean {
+  const subscribe = (listener: () => void): (() => void) => {
+    query.addEventListener("change", listener);
+    return () => query.removeEventListener("change", listener);
+  };
+  const getSnapshot = () => query.matches;
+  return () => useSyncExternalStore(subscribe, getSnapshot);
 }
 
 /** 창이 옆 패널을 고정할 만큼 넓은지 */
-export function useDockable(): boolean {
-  return useSyncExternalStore(subscribe, getWideMatches);
-}
+export const useDockable = makeMediaHook(wide);
+
+/** 창이 좁아 상단 바를 간소화(메뉴 통합 + 단일 검색 버튼)해야 하는지 */
+export const useCompactTopBar = makeMediaHook(compactTopBar);
+
+/** 창이 좁아 재생 패널을 1단 모드로 표시해야 하는지 */
+export const useNarrowPlayer = makeMediaHook(narrowPlayer);
 
 /**
  * 고정된 패널이 들어와 있는 동안(`shown`) <html>에 표시를 단다(data-nav-docked, data-queue-docked).

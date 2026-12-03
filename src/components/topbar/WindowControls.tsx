@@ -43,23 +43,25 @@ const MAXIMIZE_ICON = <MaximizeIcon />;
 
 /**
  * 창 오른쪽 위의 미니 플레이어·최소화·최대화·닫기 버튼. 기본 제목 표시줄을 없앴으므로 앱이 직접 그린다.
- * 모양은 위쪽 막대의 메뉴 버튼과 같다.
+ * 상단 바가 간소화된 좁은 창(compact)에서는 미니 플레이어 버튼을 메뉴(NavMenu)로 옮기고 창 기본 제어 3개만 남긴다.
  */
-export const WindowControls = memo(function WindowControls() {
+export const WindowControls = memo(function WindowControls({ compact = false }: { compact?: boolean }) {
   const maximized = useWindowMaximized();
   return (
     <div className={styles.windowControls}>
       <UpdateMenu />
-      <button
-        type="button"
-        className={`${button.icon} ${button.filled} ${button.muted} ${styles.menuButton}`}
-        aria-label="미니 플레이어"
-        data-tooltip=""
-        data-shortcut="Alt+M"
-        onClick={onEnterMiniPlayer}
-      >
-        <MiniPlayerIcon />
-      </button>
+      {!compact ? (
+        <button
+          type="button"
+          className={`${button.icon} ${button.filled} ${button.muted} ${styles.menuButton}`}
+          aria-label="미니 플레이어"
+          data-tooltip=""
+          data-shortcut="Alt+M"
+          onClick={onEnterMiniPlayer}
+        >
+          <MiniPlayerIcon />
+        </button>
+      ) : null}
       <button type="button" className={`${button.icon} ${button.filled} ${button.muted} ${styles.menuButton}`} aria-label="최소화" data-tooltip="" onClick={onMinimize}>
         <MinimizeIcon />
       </button>

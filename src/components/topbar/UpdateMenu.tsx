@@ -15,6 +15,7 @@ import {
 import { useMorphDuration } from "./morphDuration";
 import { revealOrder } from "./reveal";
 import { useMenu } from "./useMenu";
+import { useMenuClamp } from "./useMenuClamp";
 import styles from "./TopBar.module.css";
 
 /**
@@ -36,6 +37,7 @@ export const UpdateMenu = memo(function UpdateMenu() {
     Boolean(updateInfo?.hasUpdate) &&
     (status === "available" || transfer.isTransferring || status === "error");
 
+  useMenuClamp(panelRef, buttonRef, open && visible);
   useMorphDuration(panelRef, open && visible, { triggerRef: buttonRef });
 
   if (!visible || !updateInfo) return null;

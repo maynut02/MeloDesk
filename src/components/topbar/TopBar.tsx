@@ -1,6 +1,7 @@
 import { memo, useEffect } from "react";
 import button from "@/components/Button.module.css";
 import { ChevronLeftIcon, ChevronRightIcon } from "@/components/icons";
+import { useCompactTopBar } from "@/lib/sidePanels";
 import { refreshCurrentPage, useHistoryNav, useRouter } from "@/router";
 import { NavMenu } from "./NavMenu";
 import type { NavPage } from "./navPages";
@@ -53,6 +54,8 @@ const HistoryNav = memo(function HistoryNav() {
  * 창의 제목 표시줄 노릇도 한다: 빈 곳을 끌면 창이 움직이고, 두 번 누르면 화면에 꽉 차거나 되돌아온다.
  */
 export const TopBar = memo(function TopBar({ query, current }: Props) {
+  const compact = useCompactTopBar();
+
   // F5 또는 Ctrl+R: 문서 전체를 다시 불러와 오디오를 끊지 않고 현재 페이지의 음악 데이터만 새로고침한다.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -68,12 +71,12 @@ export const TopBar = memo(function TopBar({ query, current }: Props) {
   }, []);
 
   return (
-    <header className={styles.bar}>
+    <header className={styles.bar} data-compact={compact || undefined}>
       <HistoryNav />
-      <NavMenu current={current} />
-      <SearchBox key={query} initialValue={query} />
-      <SettingsMenu />
-      <WindowControls />
+      <NavMenu current={current} compact={compact} />
+      <SearchBox key={query} initialValue={query} compact={compact} />
+      {!compact ? <SettingsMenu /> : null}
+      <WindowControls compact={compact} />
     </header>
   );
 });

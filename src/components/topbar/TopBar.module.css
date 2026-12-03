@@ -40,6 +40,8 @@
 .bar {
   --edge: 1rem;
   --gap: 0.5rem;
+  /* 왼쪽 끝 뒤로·앞으로 버튼 둘(지름 2.5rem)과 간격. 740px 초과에서는 왼쪽 여백 하한으로 써서 메뉴 버튼과 겹치지 않게 한다. */
+  --nav-space: calc(var(--edge) + 2.5rem * 2 + var(--gap) * 2);
   /* 창 버튼 넷(미니 플레이어·최소화·최대화·닫기, 지름 2.5rem)과 그 사이 */
   --window-controls: calc(2.5rem * 4 + var(--gap) * 3);
   --side: calc(var(--edge) + var(--window-controls) + var(--gap));
@@ -56,7 +58,7 @@
   align-items: center;
   gap: var(--gap);
   height: var(--topbar-height);
-  padding: 1rem var(--side) 0 clamp(1.25rem, 100vw - var(--center) - var(--side), var(--side));
+  padding: 1rem var(--side) 0 clamp(var(--nav-space), 100vw - var(--center) - var(--side), var(--side));
   pointer-events: none;
   -webkit-app-region: drag;
 }
@@ -70,7 +72,20 @@
   --window-controls: calc(2.5rem * 5 + var(--gap) * 4);
 }
 
+/* 좁은 창(≤ 640px): 메뉴(설정·미니 플레이어 포함) + 단일 검색 버튼만 왼쪽에 두고 가운데에 넉넉한 창 드래그 여백을 확보한다. */
+.bar[data-compact] {
+  --window-controls: calc(2.5rem * 3 + var(--gap) * 2);
+
+  justify-content: flex-start;
+  padding: 1rem var(--side) 0 var(--edge);
+}
+
+.bar[data-compact]:has([data-update-control]) {
+  --window-controls: calc(2.5rem * 4 + var(--gap) * 3);
+}
+
 .search,
+.searchCompactTrigger,
 .menuAnchor,
 .morph,
 .navControls,
@@ -88,6 +103,10 @@
 }
 
 @media (max-width: 740px) {
+  .bar {
+    --nav-space: var(--edge);
+  }
+
   .navControls {
     display: none;
   }
@@ -154,7 +173,7 @@
 }
 
 .updateMenu {
-  width: min(var(--menu-width, 19rem), calc(100vw - 14rem));
+  width: min(var(--menu-width, 19rem), calc(100vw - 2rem));
 }
 
 .updateBody {
@@ -200,6 +219,129 @@
   min-width: 0;
 }
 
+.searchCompactTrigger {
+  flex: none;
+}
+
+.searchCompactTrigger[aria-pressed="true"] {
+  background-color: var(--glass-active);
+  color: var(--fg);
+}
+
+/* 좁은 창 스포트라이트(Command Palette) 검색 뒤의 은은한 흐림 막. 바깥을 누르면 검색을 닫는다. */
+.searchBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  background-color: rgb(0 0 0 / 0.44);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+  opacity: 1;
+  transition:
+    opacity var(--dur-lg) ease,
+    display var(--dur-lg) allow-discrete;
+}
+
+.searchBackdrop[hidden] {
+  display: none;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--dur-md) ease,
+    display var(--dur-md) allow-discrete;
+}
+
+@starting-style {
+  .searchBackdrop:not([hidden]) {
+    opacity: 0;
+  }
+}
+
+/* 좁은 창에서 돋보기 버튼·단축키로 띄우는 스포트라이트(Command Palette) 검색: 창 상단 ~19% 위치에 중앙 부유한다. */
+.search[data-compact-spotlight] {
+  --input-height: 2.75rem;
+  --spotlight-top: clamp(4.75rem, 19dvh, 10.5rem);
+
+  position: fixed;
+  top: var(--spotlight-top);
+  left: 50%;
+  z-index: 11;
+  flex: none;
+  width: min(calc(100vw - 2rem), 28rem);
+  opacity: 1;
+  transform: translateX(-50%);
+  transform-origin: center top;
+  transition:
+    opacity var(--dur-md) ease,
+    transform var(--dur-lg) var(--ease-out),
+    display var(--dur-lg) allow-discrete;
+}
+
+.search[data-compact-spotlight][hidden] {
+  display: none;
+  opacity: 0;
+  transform: translateX(-50%) translateY(-8px) scale(0.96);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-md) ease,
+    transform var(--dur-lg) var(--ease-out),
+    display var(--dur-lg) allow-discrete;
+}
+
+.search[data-compact-spotlight] .input {
+  padding-left: 2.625rem;
+  background-color: var(--glass-active);
+  box-shadow: none;
+}
+
+.search[data-compact-spotlight]:has(.searchPanel[hidden]) .input {
+  background-color: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+
+/* 스포트라이트 모달은 입력칸과 결과 카드 전체가 하나의 유리 덩어리로 열리고 닫히므로 안쪽 clip-path 모핑을 끈다. */
+.search[data-compact-spotlight] .searchPanel {
+  clip-path: none;
+  transition: none;
+}
+
+.search[data-compact-spotlight] .reveal {
+  filter: none;
+  transform: none;
+  transition:
+    background-color var(--dur-md) ease,
+    color var(--dur-md) ease;
+}
+
+.search[data-compact-spotlight] .resultList {
+  max-height: calc(100dvh - var(--spotlight-top) - 9.5rem);
+}
+
+.search[data-compact-spotlight] .searchMessage {
+  padding-inline: 0.75rem;
+}
+
+.searchLeadingIcon {
+  position: absolute;
+  top: calc(var(--input-height) / 2);
+  left: 0.75rem;
+  z-index: 2;
+  color: var(--fg);
+  font-size: var(--icon-sm);
+  opacity: var(--fg-muted-alpha);
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+
+@starting-style {
+  .search[data-compact-spotlight]:not([hidden]) {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-10px) scale(0.96);
+  }
+}
+
 /* 테두리 없이 반투명 흐림 배경으로만 요소를 구분한다. 결과 패널이 이 칸 뒤에서 펼쳐지므로 패널보다 위에 둔다. */
 .input {
   position: relative;
@@ -207,7 +349,7 @@
   display: block;
   width: 100%;
   min-height: var(--input-height);
-  padding: 0 calc(var(--input-height) * 0.4);
+  padding: 0 3.25rem 0 calc(var(--input-height) * 0.4);
   border: 0;
   border-radius: 999px;
   background-color: var(--glass);
@@ -460,22 +602,25 @@
 
 /*
  * 메뉴 패널: 메뉴 버튼(원)에서 왼쪽 아래로 펼쳐진다.
- * 버튼이 원이 아니면(플레이리스트 화면의 삭제 알약) 쓰는 쪽이 감싸는 요소에 그 폭(--origin-width)과 모서리(--origin-radius)를 준다.
+ * 좁은 창에서 패널 왼쪽이 화면을 벗어나면 useMenuClamp가 그만큼(--dx) 오른쪽으로 당겨 경계 안에 유지하고,
+ * 접힌 모양(--collapsed)은 그대로 트리거 버튼 자리에 고정한다.
  */
 .menu {
   --origin: var(--control-size);
   --collapsed: inset(
-    var(--pad) var(--pad) calc(100% - var(--pad) - var(--origin))
-      calc(100% - var(--pad) - var(--origin-width, var(--origin))) round var(--origin-radius, calc(var(--origin) / 2))
+    var(--pad) calc(var(--pad) + var(--dx, 0px)) calc(100% - var(--pad) - var(--origin))
+      calc(100% - var(--pad) - var(--dx, 0px) - var(--origin-width, var(--origin))) round
+      var(--origin-radius, calc(var(--origin) / 2))
   );
 
-  right: calc(-1 * var(--pad));
+  right: calc(-1 * var(--pad) - var(--dx, 0px));
   width: min(var(--menu-width, 19rem), calc(100vw - 2rem));
 }
 
 /*
  * 위쪽 막대 왼쪽의 메뉴(NavMenu): 버튼이 막대 왼쪽에 있어 위의 .menu를 좌우로 뒤집어 오른쪽 아래로 펼친다.
- * 버튼은 패널의 왼쪽 위 모서리에 남고 제목은 그 오른쪽에서 시작한다. 항목이 짧아 폭은 다른 메뉴보다 좁다.
+ * 버튼은 패널의 왼쪽 위 모서리에 남고 제목·하위 화면 뒤로 줄은 그 오른쪽에서 시작한다.
+ * 좁은 창(data-compact)에서는 설정 드릴다운까지 담으므로 기본 메뉴 폭(19rem)으로 넓힌다.
  */
 .navMenu {
   --menu-width: 13rem;
@@ -488,7 +633,15 @@
   left: calc(-1 * var(--pad));
 }
 
+.navMenu[data-compact] {
+  --menu-width: 19rem;
+}
+
 .navMenu .menuTitle {
+  padding: 0 0.75rem 0 calc(var(--origin) + 0.5rem);
+}
+
+.navMenu .menuBackRow {
   padding: 0 0.75rem 0 calc(var(--origin) + 0.5rem);
 }
 
@@ -2206,6 +2359,10 @@ svg.itemCheck {
   .menuViewport,
   .menuView,
   .floating,
+  .searchBackdrop,
+  .searchBackdrop[hidden],
+  .search[data-compact-spotlight],
+  .search[data-compact-spotlight][hidden],
   .search .clear,
   .slashHint,
   .airplayDevice,

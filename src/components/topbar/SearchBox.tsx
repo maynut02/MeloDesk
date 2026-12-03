@@ -155,6 +155,8 @@ async function fetchUnifiedSuggestions(query: string): Promise<SearchSuggestions
 type Props = {
   /** 처음 입력칸에 채워 둘 값. 검색 결과 화면에서 지금 검색어를 보여 줄 때 쓴다. */
   initialValue?: string;
+  /** 상단 바가 좁아 평소에는 단일 원형 돋보기 버튼으로 접어 두고, 클릭·단축키 시 스포트라이트(Command Palette)로 띄운다. */
+  compact?: boolean;
 };
 
 /**
@@ -163,16 +165,30 @@ type Props = {
  * - 검색어를 입력하면 YouTube Music 공식 자동완성(추천/최근 검색어 + 노래·아티스트·앨범·플레이리스트 바로가기)을 함께 보여 준다.
  * - YouTube 링크나 11자 영상 ID는 즉시 미리보기하여 바로 재생할 수 있다.
  */
-export const SearchBox = memo(function SearchBox({ initialValue = "" }: Props) {
+export const SearchBox = memo(function SearchBox({ initialValue = "", compact = false }: Props) {
   const router = useRouter();
   const nowPlaying = useNowPlaying();
   const inputRef = useRef<HTMLInputElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<TrackMenuHandle>(null);
   const collectionMenuRef = useRef<CollectionMenuHandle>(null);
   const panelId = useId();
   const optionId = (index: number) => (index === NONE ? `${panelId}-all` : `${panelId}-option-${index}`);
   const [value, setValue] = useState(initialValue);
+  const [compactOpen, setCompactOpen] = useState(false);
+  const [spotlightMounted, setSpotlightMounted] = useState(false);
+  const [wasCompact, setWasCompact] = useState(compact);
+  if (compact !== wasCompact) {
+    setWasCompact(compact);
+    if (!compact) {
+      setCompactOpen(false);
+      setSpotlightMounted(false);
+    }
+  }
+  if (compact && compactOpen && !spotlightMounted) {
+    setSpotlightMounted(true);
+  }
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const [historyRequested, setHistoryRequested] = useState(false);
@@ -182,10 +198,23 @@ export const SearchBox = memo(function SearchBox({ initialValue = "" }: Props) {
   const [active, setActive] = useState({ key: "", index: NONE });
   const [shownValue, setShownValue] = useState(initialValue);
   const [cacheVersion, refresh] = useReducer((count: number) => count + 1, 0);
+  const compactRef = useRef(compact);
+  useLayoutEffect(() => {
+    compactRef.current = compact;
+  });
 
   useEffect(() => {
     if (document.activeElement === inputRef.current) setFocused(true);
   }, []);
+
+  // 좁은 창에서 돋보기 버튼이나 단축키로 검색칸을 펼치면 페인트 직전에 바로 포커스한다.
+  useLayoutEffect(() => {
+    if (!compact || !compactOpen) return;
+    const input = inputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, [compact, compactOpen]);
 
   // 전역 `/` 및 `Ctrl+K` 단축키로 검색칸 포커스 (입력 중·IME 조합·대화상자 열린 상태는 무시)
   useEffect(() => {
@@ -199,10 +228,14 @@ export const SearchBox = memo(function SearchBox({ initialValue = "" }: Props) {
         return;
       }
       event.preventDefault();
-      const input = inputRef.current;
-      if (!input) return;
+      setFocused(true);
       setDismissed(false);
       setHistoryRequested(true);
+      if (compactRef.current) {
+        setCompactOpen(true);
+      }
+      const input = inputRef.current;
+      if (!input) return;
       input.focus();
       input.select();
     };
@@ -210,11 +243,11 @@ export const SearchBox = memo(function SearchBox({ initialValue = "" }: Props) {
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
   }, []);
 
-  const open = focused && !dismissed && (value.trim() !== "" || historyRequested);
+  const open = (compact ? compactOpen : focused) && !dismissed && (value.trim() !== "" || historyRequested);
   const [hasOpened, setHasOpened] = useState(open);
   if (open && !hasOpened) setHasOpened(true);
   if (open && value !== shownValue) setShownValue(value);
-  useMorphDuration(panelRef, open, { triggerRef: inputRef });
+  useMorphDuration(panelRef, open && !compact, { triggerRef: inputRef });
 
   const { linkId, maybeId, query } = readInput(value);
   const lookupId = linkId ?? maybeId;
@@ -325,6 +358,15 @@ export const SearchBox = memo(function SearchBox({ initialValue = "" }: Props) {
     if (open) document.getElementById(activeOptionId)?.scrollIntoView({ block: "nearest" });
   }, [open, activeOptionId]);
 
+  const closeCompactSearch = useCallback((returnFocus = false) => {
+    setCompactOpen(false);
+    setFocused(false);
+    setHistoryRequested(false);
+    if (returnFocus) {
+      queueMicrotask(() => triggerRef.current?.focus());
+    }
+  }, []);
+
   const playSong = (row: SongRow | string, fromQuery?: string) => {
     if (fromQuery) addSearchHistory(fromQuery);
     if (typeof row === "string") {
@@ -336,18 +378,21 @@ export const SearchBox = memo(function SearchBox({ initialValue = "" }: Props) {
       );
     }
     setValue(initialValue);
+    setCompactOpen(false);
     inputRef.current?.blur();
   };
 
   const openLink = (link: MusicLink, fromQuery?: string) => {
     if (fromQuery) addSearchHistory(fromQuery);
     setValue(initialValue);
+    setCompactOpen(false);
     inputRef.current?.blur();
     router.push(musicHref(link));
   };
 
   const showResults = (text: string) => {
     addSearchHistory(text);
+    setCompactOpen(false);
     inputRef.current?.blur();
     router.push(searchHref(text));
   };
@@ -412,9 +457,15 @@ export const SearchBox = memo(function SearchBox({ initialValue = "" }: Props) {
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
-      if (open) setDismissed(true);
-      else if (value) setValue("");
-      else inputRef.current?.blur();
+      if (compact) {
+        closeCompactSearch(true);
+      } else if (open) {
+        setDismissed(true);
+      } else if (value) {
+        setValue("");
+      } else {
+        inputRef.current?.blur();
+      }
       return;
     }
     if (event.key === "ArrowDown" && !open && !value.trim()) {
@@ -435,71 +486,134 @@ export const SearchBox = memo(function SearchBox({ initialValue = "" }: Props) {
   const firstCardIndex = entries.findIndex((e) => e.kind !== "query");
   const hasBothSections = firstCardIndex > 0;
 
+  const showSearchForm = !compact || spotlightMounted;
+  const panelHidden = compact ? dismissed : !open;
+
   return (
     <div
       className={styles.searchScope}
-      onFocus={() => setFocused(true)}
+      onFocus={(event) => {
+        if (!triggerRef.current?.contains(event.target as Node)) setFocused(true);
+      }}
       onBlur={(event) => {
         if (event.currentTarget.contains(event.relatedTarget)) return;
         if (event.currentTarget.querySelector(":popover-open")) return;
         setFocused(false);
         setHistoryRequested(false);
+        if (compact) setCompactOpen(false);
       }}
     >
-      <form className={styles.search} role="search" onSubmit={submit}>
-        <input
-          ref={inputRef}
-          type="text"
-          className={value ? `${styles.input} ${styles.hasClear}` : styles.input}
-          value={value}
-          onChange={(event) => {
-            setValue(event.target.value);
+      {compact ? (
+        <button
+          ref={triggerRef}
+          type="button"
+          className={`${button.icon} ${button.filled} ${button.muted} ${styles.menuButton} ${styles.searchCompactTrigger}`}
+          aria-label="검색"
+          aria-expanded={compactOpen}
+          aria-pressed={compactOpen || value.trim() !== "" || undefined}
+          data-tooltip=""
+          data-shortcut="/"
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={() => {
+            if (compactOpen) {
+              closeCompactSearch(true);
+              return;
+            }
+            setFocused(true);
             setDismissed(false);
             setHistoryRequested(true);
+            setCompactOpen(true);
           }}
-          onPointerDown={() => {
-            setHistoryRequested(true);
-            if (!value.trim()) setDismissed(false);
+        >
+          <SearchIcon />
+        </button>
+      ) : null}
+      {compact && spotlightMounted ? (
+        <div
+          className={styles.searchBackdrop}
+          aria-hidden="true"
+          hidden={!compactOpen}
+          onPointerDown={(event) => {
+            event.preventDefault();
+            if (event.currentTarget.parentElement?.querySelector(":popover-open")) return;
+            closeCompactSearch(true);
           }}
-          onKeyDown={onKeyDown}
-          placeholder="노래, 아티스트 검색 또는 YouTube 링크"
-          aria-label="검색"
-          role="combobox"
-          aria-expanded={open}
-          aria-controls={panelId}
-          aria-autocomplete="list"
-          aria-activedescendant={open && (activeIndex === NONE ? showAll : activeIndex < choosable) ? activeOptionId : undefined}
-          autoComplete="off"
-          spellCheck={false}
-          enterKeyHint={linkId ? "go" : "search"}
         />
-        {value ? (
-          <button
-            type="button"
-            className={`${button.icon} ${button.muted} ${styles.clear}`}
-            aria-label="검색어 지우기"
-            data-tooltip=""
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={() => {
-              setValue("");
+      ) : null}
+      {showSearchForm ? (
+        <form
+          className={styles.search}
+          data-compact-spotlight={compact || undefined}
+          hidden={compact ? !compactOpen : undefined}
+          role="search"
+          aria-label="검색"
+          onSubmit={submit}
+        >
+          {compact ? <SearchIcon className={styles.searchLeadingIcon} aria-hidden="true" /> : null}
+          <input
+            ref={inputRef}
+            type="text"
+            className={value || compact ? `${styles.input} ${styles.hasClear}` : styles.input}
+            value={value}
+            onChange={(event) => {
+              setValue(event.target.value);
               setDismissed(false);
               setHistoryRequested(true);
-              inputRef.current?.focus();
             }}
-          >
-            <CloseIcon />
-          </button>
-        ) : (
-          <kbd className={styles.slashHint} aria-hidden="true">
-            /
-          </kbd>
-        )}
+            onPointerDown={() => {
+              setHistoryRequested(true);
+              if (!value.trim()) setDismissed(false);
+            }}
+            onKeyDown={onKeyDown}
+            placeholder="노래, 아티스트 검색 또는 YouTube 링크"
+            aria-label="검색"
+            role="combobox"
+            aria-expanded={open}
+            aria-controls={panelId}
+            aria-autocomplete="list"
+            aria-activedescendant={open && (activeIndex === NONE ? showAll : activeIndex < choosable) ? activeOptionId : undefined}
+            autoComplete="off"
+            spellCheck={false}
+            enterKeyHint={linkId ? "go" : "search"}
+          />
+          {value ? (
+            <button
+              type="button"
+              className={`${button.icon} ${button.muted} ${styles.clear}`}
+              aria-label="검색어 지우기"
+              data-tooltip=""
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => {
+                setValue("");
+                setDismissed(false);
+                setHistoryRequested(true);
+                inputRef.current?.focus();
+              }}
+            >
+              <CloseIcon />
+            </button>
+          ) : compact ? (
+            <button
+              type="button"
+              className={`${button.icon} ${button.muted} ${styles.clear}`}
+              aria-label="검색 닫기"
+              data-tooltip=""
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => closeCompactSearch(true)}
+            >
+              <CloseIcon />
+            </button>
+          ) : (
+            <kbd className={styles.slashHint} aria-hidden="true">
+              /
+            </kbd>
+          )}
         <div
           ref={panelRef}
           className={`${styles.morph} ${styles.searchPanel}`}
           data-show-all={showAll || undefined}
           data-history={displayHistory || undefined}
-          hidden={!open}
+          hidden={panelHidden}
           onPointerDown={(event) => event.preventDefault()}
         >
           {hasOpened ? (
@@ -643,6 +757,7 @@ export const SearchBox = memo(function SearchBox({ initialValue = "" }: Props) {
           ) : null}
         </div>
       </form>
+      ) : null}
       {hasOpened ? (
         <>
           <TrackMenu ref={menuRef} onNavigate={handleTrackMenuNavigate} />

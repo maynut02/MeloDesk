@@ -1,33 +1,14 @@
-import { memo, useCallback, useRef, useState, type ComponentType } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import button from "@/components/Button.module.css";
 import { SettingsIcon } from "@/components/icons";
 import { loadAppInfo } from "@/lib/updater";
 import { useMorphDuration } from "./morphDuration";
-import type { SettingsMenuViewsProps, SettingsSub } from "./SettingsMenuViews";
+import type { SettingsSub } from "./SettingsMenuViews";
+import { getCachedSettingsViews, loadSettingsViews, type SettingsViewsModule } from "./settingsViewsLoader";
 import { useDrilldown } from "./useDrilldown";
 import { useMenu } from "./useMenu";
+import { useMenuClamp } from "./useMenuClamp";
 import styles from "./TopBar.module.css";
-
-type ViewsModule = { Component: ComponentType<SettingsMenuViewsProps> };
-
-let cachedViews: ViewsModule | null = null;
-let loadingViews: Promise<ViewsModule> | null = null;
-
-function loadSettingsViews(): Promise<ViewsModule> {
-  if (cachedViews) return Promise.resolve(cachedViews);
-  if (!loadingViews) {
-    loadingViews = import("./SettingsMenuViews")
-      .then((mod) => {
-        cachedViews = { Component: mod.SettingsMenuViews };
-        return cachedViews;
-      })
-      .catch((error: unknown) => {
-        loadingViews = null;
-        throw error;
-      });
-  }
-  return loadingViews;
-}
 
 /**
  * 설정 드롭다운 메뉴. 버튼에 마우스를 올리거나 초점이 오면 하위 화면 청크를 미리 불러오고,
@@ -38,8 +19,9 @@ export const SettingsMenu = memo(function SettingsMenu() {
   const { open, setOpen, rootRef, buttonRef, menuId, onMenuKeyDown } = useMenu();
   const { viewportRef, onKeyDown, drill } = useDrilldown(open, onMenuKeyDown);
   const panelRef = useRef<HTMLDivElement>(null);
+  useMenuClamp(panelRef, buttonRef, open);
   useMorphDuration(panelRef, open, { triggerRef: buttonRef });
-  const [views, setViews] = useState<ViewsModule | null>(() => cachedViews);
+  const [views, setViews] = useState<SettingsViewsModule | null>(() => getCachedSettingsViews());
 
   const close = useCallback(() => setOpen(false), [setOpen]);
   const prefetch = useCallback(() => {
@@ -53,7 +35,7 @@ export const SettingsMenu = memo(function SettingsMenu() {
       return;
     }
     void loadAppInfo();
-    const loaded = cachedViews;
+    const loaded = getCachedSettingsViews();
     if (loaded) {
       setViews((current) => current ?? loaded);
       setOpen(true);
@@ -67,7 +49,7 @@ export const SettingsMenu = memo(function SettingsMenu() {
       .catch(() => {});
   }, [open, setOpen]);
 
-  const Views = views?.Component;
+  const Views = views?.Menu;
 
   return (
     <div ref={rootRef} className={styles.menuAnchor}>

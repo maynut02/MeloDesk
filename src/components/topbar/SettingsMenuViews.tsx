@@ -910,18 +910,32 @@ function AboutSubView() {
   );
 }
 
-export type SettingsMenuViewsProps = {
-  viewportRef: RefObject<HTMLDivElement | null>;
+export type SettingsDrilldownViewsProps = {
   drill: Drilldown;
   sub: SettingsSub;
   setSub: (sub: SettingsSub) => void;
   onClose: () => void;
+  /** 시작 깊이. 단독 SettingsMenu는 0, NavMenu 안의 하위 화면으로 들어갈 때는 1이다. */
+  baseDepth?: number;
 };
 
-export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: SettingsMenuViewsProps) {
+export type SettingsMenuViewsProps = Omit<SettingsDrilldownViewsProps, "baseDepth"> & {
+  viewportRef: RefObject<HTMLDivElement | null>;
+};
+
+export function SettingsDrilldownViews({
+  drill,
+  sub,
+  setSub,
+  onClose,
+  baseDepth = 0,
+}: SettingsDrilldownViewsProps) {
   const [playbackSub, setPlaybackSub] = useState<PlaybackSub>("quality");
-  const enter1 = drill.enterProps(1);
-  const enter2 = drill.enterProps(2);
+  const enter1 = drill.enterProps(baseDepth + 1);
+  const enter2 = drill.enterProps(baseDepth + 2);
+  const embedded = baseDepth > 0;
+  const itemClass = embedded ? styles.item : `${styles.item} ${styles.reveal}`;
+  const order = (index: number) => (embedded ? undefined : revealOrder(index));
 
   const enterSub = (which: SettingsSub) => ({
     onClick: (event: MouseEvent<HTMLElement>) => {
@@ -951,20 +965,33 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
   };
 
   return (
-    /* 세 단계 화면을 같은 자리에 겹쳐 두고, 보이지 않는 쪽은 옆으로 밀어 두고 inert로 막는다(useDrilldown). */
-    <div ref={viewportRef} className={styles.menuViewport}>
-      <div className={`${styles.menuView} ${scrollFade.fade}`} {...drill.view(0)}>
-        <p className={`${styles.menuTitle} ${styles.reveal}`} style={revealOrder(0)} aria-hidden="true">
-          설정
-        </p>
+    <>
+      <div
+        role={embedded ? "group" : undefined}
+        aria-label={embedded ? "설정" : undefined}
+        className={`${styles.menuView} ${scrollFade.fade}`}
+        {...drill.view(baseDepth)}
+      >
+        {embedded ? (
+          <div className={styles.menuBackRow}>
+            <button type="button" role="menuitem" tabIndex={-1} className={styles.menuBack} onClick={drill.back}>
+              <ChevronLeftIcon />
+              <span className={styles.menuTitleText}>설정</span>
+            </button>
+          </div>
+        ) : (
+          <p className={`${styles.menuTitle} ${styles.reveal}`} style={revealOrder(0)} aria-hidden="true">
+            설정
+          </p>
+        )}
         <button
           {...enterSub("airplay")}
           type="button"
           role="menuitem"
           aria-haspopup="menu"
           tabIndex={-1}
-          className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(1)}
+          className={itemClass}
+          style={order(1)}
         >
           <AirPlayMenuIcon />
           <span className={styles.itemText}>
@@ -979,8 +1006,8 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
           role="menuitem"
           aria-haspopup="menu"
           tabIndex={-1}
-          className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(2)}
+          className={itemClass}
+          style={order(2)}
         >
           <PlaybackIcon className={styles.itemIcon} />
           <span className={styles.itemText}>
@@ -995,8 +1022,8 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
           role="menuitem"
           aria-haspopup="menu"
           tabIndex={-1}
-          className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(3)}
+          className={itemClass}
+          style={order(3)}
         >
           <UserIcon className={styles.itemIcon} />
           <span className={styles.itemText}>
@@ -1010,8 +1037,8 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
           type="button"
           role="menuitem"
           tabIndex={-1}
-          className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(4)}
+          className={itemClass}
+          style={order(4)}
           onClick={openShortcuts}
         >
           <KeyboardIcon className={styles.itemIcon} />
@@ -1026,8 +1053,8 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
           role="menuitem"
           aria-haspopup="menu"
           tabIndex={-1}
-          className={`${styles.item} ${styles.reveal}`}
-          style={revealOrder(5)}
+          className={itemClass}
+          style={order(5)}
         >
           <InfoIcon className={styles.itemIcon} />
           <span className={styles.itemText}>
@@ -1038,7 +1065,12 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
         </button>
       </div>
 
-      <div role="group" aria-label={SUB_TITLES[sub]} className={`${styles.menuView} ${scrollFade.fade}`} {...drill.view(1)}>
+      <div
+        role="group"
+        aria-label={SUB_TITLES[sub]}
+        className={`${styles.menuView} ${scrollFade.fade}`}
+        {...drill.view(baseDepth + 1)}
+      >
         <div className={styles.menuBackRow}>
           <button type="button" role="menuitem" tabIndex={-1} className={styles.menuBack} onClick={drill.back}>
             <ChevronLeftIcon />
@@ -1060,7 +1092,7 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
         role="group"
         aria-label={PLAYBACK_SUB_TITLES[playbackSub]}
         className={`${styles.menuView} ${scrollFade.fade}`}
-        {...drill.view(2)}
+        {...drill.view(baseDepth + 2)}
       >
         <div className={styles.menuBackRow}>
           <button type="button" role="menuitem" tabIndex={-1} className={styles.menuBack} onClick={drill.back}>
@@ -1076,6 +1108,15 @@ export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: 
           <CrossfadeSubView />
         )}
       </div>
+    </>
+  );
+}
+
+export function SettingsMenuViews({ viewportRef, drill, sub, setSub, onClose }: SettingsMenuViewsProps) {
+  return (
+    /* 세 단계 화면을 같은 자리에 겹쳐 두고, 보이지 않는 쪽은 옆으로 밀어 두고 inert로 막는다(useDrilldown). */
+    <div ref={viewportRef} className={styles.menuViewport}>
+      <SettingsDrilldownViews drill={drill} sub={sub} setSub={setSub} onClose={onClose} baseDepth={0} />
     </div>
   );
 }
