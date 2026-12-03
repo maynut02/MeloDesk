@@ -20,10 +20,9 @@
 
 ## 미리보기
 
-<div align="center">
-  <img src="./assets/readme/preview.webp" alt="MeloDesk 실제 동작 미리보기 — 홈 추천, 스프링 모핑 확장 싱크 가사, 설정 메뉴" width="100%" />
-  <p><sub>홈 추천 · 스프링 모핑 확장 &amp; 실시간 싱크 가사 · 설정 메뉴</sub></p>
-</div>
+https://github.com/user-attachments/assets/304a1197-5d94-44df-b583-e2e3bc4fdef5
+
+<p align="center"><sub>홈 · 컨텍스트 메뉴 · 싱크 가사 및 다중 검색 · AirPlay 2 출력 전환 · 플로팅 미니 플레이어</sub></p>
 
 ## 주요 기능
 
