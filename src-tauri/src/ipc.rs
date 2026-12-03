@@ -906,9 +906,13 @@ async fn dispatch(
             Ok(IpcData::Null)
         }
         "airplay:state" => Ok(IpcData::AirPlayState(Box::new(state.player.airplay_state()))),
-        "airplay:refresh" => Ok(IpcData::AirPlayState(Box::new(
-            state.player.airplay_refresh(),
-        ))),
+        "airplay:refresh" => {
+            let player = state.player.clone();
+            let snapshot = tokio::task::spawn_blocking(move || player.airplay_refresh())
+                .await
+                .map_err(|e| AppError::internal(format!("airplay refresh task failed: {e}")))?;
+            Ok(IpcData::AirPlayState(Box::new(snapshot)))
+        }
         "airplay:connect" => {
             let id = arg(args, 0)
                 .as_str()
@@ -919,7 +923,10 @@ async fn dispatch(
             Ok(IpcData::Null)
         }
         "airplay:disconnect" => {
-            state.player.airplay_disconnect();
+            let player = state.player.clone();
+            tokio::task::spawn_blocking(move || player.airplay_disconnect())
+                .await
+                .map_err(|e| AppError::internal(format!("airplay disconnect task failed: {e}")))?;
             Ok(IpcData::Null)
         }
         "airplay:setLatency" => {

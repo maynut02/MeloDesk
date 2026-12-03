@@ -487,6 +487,7 @@ struct WorkerHandle {
     seek_request_ms: AtomicI64,
     base_position_ms: AtomicU64,
     frozen_played_frames: AtomicU64,
+    frozen_latency_ms: AtomicU64,
     output_sample_rate: AtomicU64,
     output_shared: Mutex<Option<Arc<OutputSharedState>>>,
     wake_mu: Mutex<()>,
@@ -505,6 +506,7 @@ impl WorkerHandle {
             seek_request_ms: AtomicI64::new(-1),
             base_position_ms: AtomicU64::new(initial_start_ms),
             frozen_played_frames: AtomicU64::new(0),
+            frozen_latency_ms: AtomicU64::new(0),
             output_sample_rate: AtomicU64::new(0),
             output_shared: Mutex::new(None),
             wake_mu: Mutex::new(()),
@@ -557,9 +559,13 @@ impl WorkerHandle {
         let guard = lock_unpoison(&self.output_shared);
         if let Some(ref s) = *guard {
             let deck = (self.deck.load(Ordering::Acquire) as usize).min(1);
-            if s.decks[deck].owner_generation.load(Ordering::Acquire) == self.generation {
+            if !s.closed.load(Ordering::Acquire)
+                && s.decks[deck].owner_generation.load(Ordering::Acquire) == self.generation
+            {
                 let frames = s.decks[deck].played_frames.load(Ordering::Acquire);
+                let latency = s.output_latency_ms.load(Ordering::Relaxed) as u64;
                 self.frozen_played_frames.store(frames, Ordering::Release);
+                self.frozen_latency_ms.store(latency, Ordering::Release);
             }
         }
     }
@@ -586,7 +592,7 @@ impl WorkerHandle {
                 _ => (
                     self.frozen_played_frames.load(Ordering::Acquire),
                     self.output_sample_rate.load(Ordering::Acquire),
-                    0,
+                    self.frozen_latency_ms.load(Ordering::Acquire),
                 ),
             }
         };
@@ -770,8 +776,20 @@ impl EngineInner {
         self.notify_airplay_media();
     }
 
+    #[inline]
+    fn airplay_manager(&self) -> Option<Arc<AirPlayManager>> {
+        lock_unpoison(&self.airplay).clone()
+    }
+
+    fn freeze_active_worker_position(&self) {
+        let guard = lock_unpoison(&self.state);
+        if let Some(worker) = guard.worker.as_ref().filter(|w| w.generation == guard.generation) {
+            worker.freeze_position();
+        }
+    }
+
     fn notify_airplay_media(&self) {
-        if let Some(ap) = lock_unpoison(&self.airplay).as_ref() {
+        if let Some(ap) = self.airplay_manager() {
             ap.notify_media_changed();
         }
     }
@@ -1107,7 +1125,7 @@ impl EngineInner {
             st.player.muted = next_muted;
         });
         if self.output.is_airplay_mode() {
-            if let Some(ap) = lock_unpoison(&self.airplay).as_ref() {
+            if let Some(ap) = self.airplay_manager() {
                 ap.set_volume(if next.muted { 0 } else { next.volume });
             }
         }
@@ -1119,7 +1137,7 @@ impl EngineInner {
             st.player.muted = muted;
         });
         if self.output.is_airplay_mode() {
-            if let Some(ap) = lock_unpoison(&self.airplay).as_ref() {
+            if let Some(ap) = self.airplay_manager() {
                 ap.set_volume(if next.muted { 0 } else { next.volume });
             }
         }
@@ -1143,6 +1161,10 @@ impl EngineInner {
     }
 
     fn on_airplay_session_ready(self: &Arc<Self>, lead_ms: u32, initial_volume: u8) -> PcmPullFn {
+        // Freeze live playback frames BEFORE closing the previous WASAPI/AirPlay sink so
+        // `reload_active_track()` resumes at the exact playback position instead of resetting to 0.
+        self.freeze_active_worker_position();
+
         let vol = initial_volume.min(100);
         self.publish_with(|st| {
             if st.saved_local_sound.is_none() {
@@ -1161,6 +1183,9 @@ impl EngineInner {
 
     fn on_airplay_session_disconnected(self: &Arc<Self>, pause_instead: bool) {
         let was_airplay = self.output.is_airplay_mode();
+        if was_airplay {
+            self.freeze_active_worker_position();
+        }
         self.output.deactivate_airplay_sink();
         if !was_airplay {
             return;
@@ -1545,6 +1570,7 @@ impl EngineInner {
             .base_position_ms
             .store(effective_start_ms, Ordering::Release);
         worker.frozen_played_frames.store(0, Ordering::Release);
+        worker.frozen_latency_ms.store(0, Ordering::Release);
 
         // 7. Acquire the SINGLE persistent WASAPI output stream (opened once, reused across
         // track switches, quality switches, crossfades, seeks, and short pauses to prevent
@@ -2311,24 +2337,26 @@ impl EngineInner {
 
         let calc_pos = |out: &OutputHandle, deck: usize| -> u64 {
             let d = deck.min(1);
-            let (frames, rate) = if !out.shared.closed.load(Ordering::Acquire)
+            let (frames, rate, latency_ms) = if !out.shared.closed.load(Ordering::Acquire)
                 && out.shared.decks[d].owner_generation.load(Ordering::Acquire) == generation
             {
                 (
                     out.shared.decks[d].played_frames.load(Ordering::Acquire),
                     out.shared.out_rate as u64,
+                    out.shared.output_latency_ms.load(Ordering::Relaxed) as u64,
                 )
             } else {
                 (
                     worker.frozen_played_frames.load(Ordering::Acquire),
                     worker.output_sample_rate.load(Ordering::Acquire),
+                    worker.frozen_latency_ms.load(Ordering::Acquire),
                 )
             };
             if rate == 0 {
                 return effective_start_ms;
             }
             let base = worker.base_position_ms.load(Ordering::Acquire);
-            let elapsed_ms = frames.saturating_mul(1000) / rate;
+            let elapsed_ms = (frames.saturating_mul(1000) / rate).saturating_sub(latency_ms);
             let pos = base.saturating_add(elapsed_ms);
             if duration_ms > 0 {
                 pos.min(duration_ms)
@@ -2408,6 +2436,7 @@ impl EngineInner {
                     consecutive_decode_errors = 0;
                     worker.base_position_ms.store(actual_ms, Ordering::Release);
                     worker.frozen_played_frames.store(0, Ordering::Release);
+                    worker.frozen_latency_ms.store(0, Ordering::Release);
                     output.shared.decks[my_deck]
                         .played_frames
                         .store(0, Ordering::Release);
@@ -2541,6 +2570,7 @@ impl EngineInner {
 
                 worker.base_position_ms.store(actual_ms, Ordering::Release);
                 worker.frozen_played_frames.store(0, Ordering::Release);
+                worker.frozen_latency_ms.store(0, Ordering::Release);
                 output.shared.decks[my_deck]
                     .played_frames
                     .store(0, Ordering::Release);
@@ -2651,6 +2681,7 @@ impl EngineInner {
                         pending_offset = 0;
                         worker.base_position_ms.store(pos, Ordering::Release);
                         worker.frozen_played_frames.store(0, Ordering::Release);
+                        worker.frozen_latency_ms.store(0, Ordering::Release);
                         output.shared.decks[my_deck]
                             .played_frames
                             .store(0, Ordering::Release);
@@ -3055,7 +3086,8 @@ fn open_and_probe_stream(
 
 impl Drop for EngineInner {
     fn drop(&mut self) {
-        if let Some(ap) = lock_unpoison(&self.airplay).take() {
+        let ap = lock_unpoison(&self.airplay).take();
+        if let Some(ap) = ap {
             ap.shutdown();
         }
         {
@@ -3950,7 +3982,8 @@ impl AudioOutputHost {
 
     fn shutdown(&self) {
         self.fade_out_and_close();
-        if let Some(tx) = lock_unpoison(&self.cmd_tx).take() {
+        let tx = lock_unpoison(&self.cmd_tx).take();
+        if let Some(tx) = tx {
             let _ = tx.send(OutputHostCmd::Shutdown);
         }
     }
@@ -5349,7 +5382,7 @@ impl NativeAudioEngine {
     }
 
     pub fn airplay_state(&self) -> AirPlayState {
-        if let Some(ap) = lock_unpoison(&self.inner.airplay).as_ref() {
+        if let Some(ap) = self.inner.airplay_manager() {
             ap.state()
         } else {
             AirPlayState {
@@ -5365,7 +5398,7 @@ impl NativeAudioEngine {
     }
 
     pub fn airplay_refresh(&self) -> AirPlayState {
-        if let Some(ap) = lock_unpoison(&self.inner.airplay).as_ref() {
+        if let Some(ap) = self.inner.airplay_manager() {
             ap.refresh()
         } else {
             self.airplay_state()
@@ -5373,26 +5406,28 @@ impl NativeAudioEngine {
     }
 
     pub fn airplay_connect(&self, speaker_id: &str) -> Result<(), String> {
-        let ap = lock_unpoison(&self.inner.airplay)
-            .clone()
+        let ap = self
+            .inner
+            .airplay_manager()
             .ok_or_else(|| "AirPlay가 초기화되지 않았습니다.".to_string())?;
         ap.connect(speaker_id)
     }
 
     pub fn airplay_disconnect(&self) {
-        if let Some(ap) = lock_unpoison(&self.inner.airplay).clone() {
+        if let Some(ap) = self.inner.airplay_manager() {
             ap.disconnect();
         }
     }
 
     pub fn airplay_set_latency(&self, latency_ms: u32) {
-        if let Some(ap) = lock_unpoison(&self.inner.airplay).clone() {
+        if let Some(ap) = self.inner.airplay_manager() {
             ap.set_latency_ms(latency_ms);
         }
     }
 
     pub fn shutdown_airplay(&self) {
-        if let Some(ap) = lock_unpoison(&self.inner.airplay).take() {
+        let ap = lock_unpoison(&self.inner.airplay).take();
+        if let Some(ap) = ap {
             ap.shutdown();
         }
     }
@@ -7802,5 +7837,162 @@ mod tests {
         engine.inner.on_airplay_session_disconnected(false);
         assert_eq!(engine.state().volume, 82);
         assert!(!engine.state().muted);
+    }
+
+    #[test]
+    fn airplay_output_switch_preserves_live_playback_position_in_both_directions() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let engine = NativeAudioEngine::new(
+            reqwest::Client::new(),
+            rt.handle().clone(),
+            AudioEngineCallbacks {
+                read_cookie: Arc::new(String::new),
+                on_state: Arc::new(|_| {}),
+                on_key: Arc::new(|_| {}),
+                on_crossfaded: Arc::new(|_| {}),
+            },
+        );
+
+        // Simulate an active track playing on local 48 kHz WASAPI at 65.000s (started from 0:00).
+        let pc_shared = Arc::new(OutputSharedState::new_with_dsp(
+            48_000,
+            2,
+            aligned_ring_capacity(48_000, 2),
+            Arc::clone(&engine.inner.volume),
+            Arc::clone(&engine.inner.muted),
+            Arc::clone(&engine.inner.normalize),
+            Arc::clone(&engine.inner.eq_gains_bits),
+            Arc::clone(&engine.inner.eq_generation),
+        ));
+        let (prod_a, _cons_a) = RingBuffer::<f32>::new(pc_shared.ring_capacity);
+        let (prod_b, _cons_b) = RingBuffer::<f32>::new(pc_shared.ring_capacity);
+        pc_shared.mode.store(MODE_PLAYING, Ordering::Release);
+        pc_shared.decks[0].owner_generation.store(1, Ordering::Release);
+        pc_shared.decks[0]
+            .played_frames
+            .store(48_000 * 65, Ordering::Release);
+        *lock_unpoison(&engine.inner.output.active) = Some(Arc::new(OutputHandle {
+            producers: [Mutex::new(prod_a), Mutex::new(prod_b)],
+            shared: Arc::clone(&pc_shared),
+        }));
+
+        let pc_worker = WorkerHandle::new(1, 0, 0);
+        pc_worker.attach_output(&pc_shared, 0);
+        pc_worker.ready.store(true, Ordering::Release);
+        {
+            let mut guard = lock_unpoison(&engine.inner.state);
+            guard.gen_alloc = 1;
+            guard.generation = 1;
+            guard.start_ms = 0;
+            guard.worker = Some(Arc::clone(&pc_worker));
+            guard.player.video_id = Some("dQw4w9WgXcQ".to_string());
+            guard.player.status = PlayerStatus::Playing;
+            guard.player.duration_ms = 213_000;
+            guard.player.position_ms = 64_000;
+        }
+
+        // Switch PC -> AirPlay: playback position MUST stay at 65,000ms (never reset to 0).
+        let _pull = engine.inner.on_airplay_session_ready(100, 40);
+        let after_connect = lock_unpoison(&engine.inner.state).start_ms;
+        assert_eq!(
+            after_connect, 65_000,
+            "PC -> AirPlay switch must preserve 65,000ms playback position, got {after_connect}ms"
+        );
+
+        // Simulate track now playing 20s further on AirPlay (44.1 kHz, 100ms lead -> heard 84,900ms).
+        let ap_handle = engine
+            .inner
+            .output
+            .ensure_open()
+            .expect("AirPlay sink should be open");
+        let ap_gen = {
+            let mut guard = lock_unpoison(&engine.inner.state);
+            let gen = guard.alloc_generation();
+            guard.generation = gen;
+            if let Some(old) = guard.worker.take() {
+                old.cancel_and_wake();
+            }
+            ap_handle.shared.mode.store(MODE_PLAYING, Ordering::Release);
+            ap_handle.shared.decks[0]
+                .owner_generation
+                .store(gen, Ordering::Release);
+            ap_handle.shared.decks[0]
+                .played_frames
+                .store(AIRPLAY_SAMPLE_RATE as u64 * 20, Ordering::Release);
+            let ap_worker = WorkerHandle::new(gen, 65_000, 0);
+            ap_worker.attach_output(&ap_handle.shared, 0);
+            ap_worker.ready.store(true, Ordering::Release);
+            guard.worker = Some(ap_worker);
+            guard.player.status = PlayerStatus::Playing;
+            guard.player.position_ms = 84_000;
+            gen
+        };
+        assert!(ap_gen > 1);
+
+        // Switch AirPlay -> PC: playback position MUST stay at latency-adjusted 84,900ms.
+        engine.inner.on_airplay_session_disconnected(false);
+        let after_disconnect = lock_unpoison(&engine.inner.state).start_ms;
+        assert_eq!(
+            after_disconnect, 84_900,
+            "AirPlay -> PC switch must preserve latency-adjusted 84,900ms position, got {after_disconnect}ms"
+        );
+    }
+
+    #[test]
+    fn airplay_disconnect_while_playing_never_deadlocks_and_emits_disconnected() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let engine = Arc::new(NativeAudioEngine::new(
+            reqwest::Client::new(),
+            rt.handle().clone(),
+            AudioEngineCallbacks {
+                read_cookie: Arc::new(String::new),
+                on_state: Arc::new(|_| {}),
+                on_key: Arc::new(|_| {}),
+                on_crossfaded: Arc::new(|_| {}),
+            },
+        ));
+
+        let seen_statuses = Arc::new(Mutex::new(Vec::<AirPlayStatus>::new()));
+        let seen_c = Arc::clone(&seen_statuses);
+        engine.attach_airplay(
+            None,
+            Arc::new(move |st| {
+                lock_unpoison(&seen_c).push(st.status);
+            }),
+        );
+
+        // Put engine into active AirPlay playback with a playing track.
+        let _pull = engine.inner.on_airplay_session_ready(100, 35);
+        {
+            let ap = lock_unpoison(&engine.inner.airplay).clone().unwrap();
+            ap.force_connected_for_test();
+        }
+        {
+            let mut guard = lock_unpoison(&engine.inner.state);
+            guard.player.video_id = Some("dQw4w9WgXcQ".to_string());
+            guard.player.status = PlayerStatus::Playing;
+            guard.player.duration_ms = 213_000;
+            guard.player.position_ms = 42_000;
+        }
+
+        // Call `engine.airplay_disconnect()` on a helper thread with a strict 2s deadline
+        // so a self-deadlock on `EngineInner::airplay` fails fast instead of hanging cargo test.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let engine_c = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            engine_c.airplay_disconnect();
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "airplay_disconnect() deadlocked while switching HomePod -> PC!"
+        );
+        assert!(!engine.inner.output.is_airplay_mode());
+        assert_eq!(engine.airplay_state().status, AirPlayStatus::Disconnected);
+        assert!(
+            lock_unpoison(&seen_statuses).contains(&AirPlayStatus::Disconnected),
+            "UI must receive AirPlayStatus::Disconnected event"
+        );
     }
 }

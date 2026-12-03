@@ -243,6 +243,14 @@ impl AirPlayManager {
         self.inner.stop_connection(true);
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_connected_for_test(&self) {
+        let mut guard = lock_unpoison(&self.inner.state);
+        guard.status = AirPlayStatus::Connected;
+        guard.effective_lead_ms = Some(100);
+        guard.timing = Some("PTP".to_string());
+    }
+
     pub fn set_latency_ms(&self, latency_ms: u32) {
         let clamped = latency_ms.clamp(MIN_AIRPLAY_LATENCY_MS, MAX_AIRPLAY_LATENCY_MS);
         let prev = self.inner.latency_ms.swap(clamped, Ordering::SeqCst);
@@ -344,10 +352,12 @@ impl AirPlayInner {
             // Active teardown runs asynchronously on Tokio after stop_tx fires; detach cleanly.
             drop(handle);
         }
+        // Notify UI of Disconnected BEFORE restoring local PC volume / reloading audio so the
+        // frontend immediately flips off HomePod mode and treats restored volume as local PC sound.
+        self.emit_state();
         if notify_engine && was_active {
             (self.callbacks.on_session_disconnected)(false);
         }
-        self.emit_state();
     }
 
     fn start_connection(self: &Arc<Self>, initial_speaker: DiscoveredSpeaker) {
@@ -416,14 +426,21 @@ impl AirPlayInner {
             let inner_ready = Arc::clone(self);
             let hooks = SessionHooks {
                 on_connected: Arc::new(move |lead_ms, timing, initial_vol| {
-                    {
+                    let still_current = {
                         let mut guard = lock_unpoison(&inner_ready.state);
                         if guard.runner_gen == generation {
                             guard.status = AirPlayStatus::Connected;
                             guard.effective_lead_ms = Some(lead_ms);
                             guard.timing = Some(timing.to_string());
                             guard.error = None;
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if !still_current {
+                        // Session was cancelled/superseded mid-handshake: never hijack local output.
+                        return Box::new(|out: &mut [f32]| out.fill(0.0));
                     }
                     let pull = (inner_ready.callbacks.on_session_ready)(lead_ms, initial_vol);
                     inner_ready.emit_state();
