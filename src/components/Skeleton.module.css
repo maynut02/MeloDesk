@@ -1,0 +1,41 @@
+/*
+ * 공용 스켈레톤 자리. 본문·표지(.block)와 부제·보조 컨트롤(.subtle)의 밝기 위계를 분리하고,
+ * 과한 광택이나 빛줄기 없이 차분한 단색 펄스(opacity)로 불러오는 중임을 알린다.
+ */
+.block {
+  display: block;
+  border-radius: var(--skeleton-radius);
+  background-color: var(--skeleton);
+  animation: pulse 1.5s ease-in-out infinite alternate;
+}
+
+/* 부제·보조 버튼·재생 시간 등 2차 정보 자리 */
+.subtle {
+  background-color: var(--skeleton-subtle);
+}
+
+@keyframes pulse {
+  to {
+    opacity: 0.55;
+  }
+}
+
+:root[data-doc-hidden] .block,
+:is([inert], [hidden]) .block {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .block {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .block {
+    background-color: Canvas;
+    outline: 1px solid GrayText;
+    outline-offset: -1px;
+    animation: none;
+  }
+}

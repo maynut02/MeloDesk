@@ -39,3 +39,10 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+@media (forced-colors: active) {
+  .cover {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+}

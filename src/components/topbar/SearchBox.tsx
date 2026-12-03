@@ -22,6 +22,7 @@ import { Cover } from "@/components/music/Cover";
 import { PlayingBars } from "@/components/player/PlayingBars";
 import { useNowPlaying, usePlayingState } from "@/components/player/nowPlayingContext";
 import scrollFade from "@/components/ScrollFade.module.css";
+import skeleton from "@/components/Skeleton.module.css";
 import { TrackMenu, type TrackMenuHandle } from "@/components/tracks/TrackMenu";
 import { api } from "@/lib/api";
 import { markLyricsPresence, useHasLyrics } from "@/lib/lyricsPresence";
@@ -168,6 +169,7 @@ type Props = {
 export const SearchBox = memo(function SearchBox({ initialValue = "", compact = false }: Props) {
   const router = useRouter();
   const nowPlaying = useNowPlaying();
+  const scopeRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -367,6 +369,20 @@ export const SearchBox = memo(function SearchBox({ initialValue = "", compact = 
     }
   }, []);
 
+  // 스포트라이트가 열린 동안 초점이 바깥(document.body 등)으로 빠져 있어도 Escape로 닫히고 아래 화면으로 새지 않게 한다.
+  useEffect(() => {
+    if (!compact || !compactOpen) return;
+    const onDocumentKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (scopeRef.current?.querySelector(":popover-open")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeCompactSearch(true);
+    };
+    document.addEventListener("keydown", onDocumentKeyDown);
+    return () => document.removeEventListener("keydown", onDocumentKeyDown);
+  }, [compact, compactOpen, closeCompactSearch]);
+
   const playSong = (row: SongRow | string, fromQuery?: string) => {
     if (fromQuery) addSearchHistory(fromQuery);
     if (typeof row === "string") {
@@ -454,20 +470,29 @@ export const SearchBox = memo(function SearchBox({ initialValue = "", compact = 
     else showResults(query);
   };
 
-  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      if (compact) {
-        closeCompactSearch(true);
-      } else if (open) {
-        setDismissed(true);
-      } else if (value) {
-        setValue("");
-      } else {
-        inputRef.current?.blur();
-      }
-      return;
+  const onScopeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
+    // 열려 있는 곡·컬렉션 컨텍스트 메뉴가 있으면 그 메뉴가 먼저 Escape를 처리한다.
+    if (event.currentTarget.querySelector(":popover-open")) return;
+    // 좁은 창에서 스포트라이트가 닫힌 채 돋보기 버튼에 초점이 있을 때는 Escape를 소비하지 않는다.
+    if (compact && !compactOpen) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.nativeEvent.stopPropagation();
+    if (compact) {
+      closeCompactSearch(true);
+    } else if (open) {
+      setDismissed(true);
+      inputRef.current?.focus();
+    } else if (value) {
+      setValue("");
+      inputRef.current?.focus();
+    } else if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
     }
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "ArrowDown" && !open && !value.trim()) {
       event.preventDefault();
       setHistoryRequested(true);
@@ -491,7 +516,9 @@ export const SearchBox = memo(function SearchBox({ initialValue = "", compact = 
 
   return (
     <div
+      ref={scopeRef}
       className={styles.searchScope}
+      onKeyDown={onScopeKeyDown}
       onFocus={(event) => {
         if (!triggerRef.current?.contains(event.target as Node)) setFocused(true);
       }}
@@ -654,6 +681,7 @@ export const SearchBox = memo(function SearchBox({ initialValue = "", compact = 
                               onClick={(event) => {
                                 event.stopPropagation();
                                 removeSearchHistory(entry);
+                                inputRef.current?.focus();
                               }}
                             >
                               <CloseIcon />
@@ -722,19 +750,31 @@ export const SearchBox = memo(function SearchBox({ initialValue = "", compact = 
                             </Fragment>
                           );
                         })}
-                    {Array.from({ length: skeletonRows }, (_, index) => (
-                      <div key={index} className={`${styles.result} ${styles.reveal}`} style={revealOrder(index)} aria-hidden="true">
-                        {displayId ? (
-                          <img className={styles.thumb} src={smallThumbnailUrl(displayId)} alt="" width={48} height={48} decoding="async" />
-                        ) : (
-                          <span className={styles.thumb} />
-                        )}
-                        <span className={styles.resultText}>
-                          <span className={styles.skeleton} style={{ width: "70%" }} />
-                          <span className={styles.skeleton} style={{ width: "40%" }} />
-                        </span>
-                      </div>
-                    ))}
+                    {Array.from({ length: skeletonRows }, (_, index) => {
+                      const titleWidths = ["68%", "54%", "76%"];
+                      const subWidths = ["42%", "34%", "48%"];
+                      return (
+                        <div
+                          key={index}
+                          className={`${styles.result} ${styles.reveal}`}
+                          style={revealOrder(index)}
+                          aria-hidden="true"
+                        >
+                          {displayId ? (
+                            <img className={styles.thumb} src={smallThumbnailUrl(displayId)} alt="" width={48} height={48} decoding="async" />
+                          ) : (
+                            <span className={`${styles.thumb} ${skeleton.block}`} />
+                          )}
+                          <span className={styles.resultText}>
+                            <span className={`${skeleton.block} ${styles.skeleton}`} style={{ width: titleWidths[index % titleWidths.length] }} />
+                            <span
+                              className={`${skeleton.block} ${skeleton.subtle} ${styles.skeletonSub}`}
+                              style={{ width: subWidths[index % subWidths.length] }}
+                            />
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
                 {showAll && (

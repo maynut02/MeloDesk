@@ -90,6 +90,7 @@
  * 그리드 변형과 FLIP은 .top 내부로만 한정하고, .extras는 독립 스택 컨텍스트로 고정한다.
  */
 .side {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: clamp(0.75rem, 2dvh, 1.25rem);
@@ -221,6 +222,13 @@
   /* LyricsView .line의 좌우 안쪽 여백(0.5em)만큼 바깥으로 내어, 가사 글자 시작선을 곡 제목과 정확히 맞춘다. */
   margin-inline: calc(-0.5 * var(--narrow-lyric-size, clamp(1.1875rem, 4vw, 1.5rem)));
   overflow: hidden;
+}
+
+/* 닫힘 대칭 전환 중에는 flex 흐름에서 빼내어 전체 플레이어 FLIP 레이아웃을 방해하지 않고 뒤에서 수렴한다. */
+.lyricsDrawer[data-closing] {
+  position: absolute;
+  margin: 0;
+  pointer-events: none;
 }
 
 .lyricsDrawerInner {
@@ -475,7 +483,7 @@
   color: #fff;
   font-size: 3rem;
   pointer-events: none;
-  animation: flash 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: flash 650ms var(--ease-out) both;
 }
 
 @keyframes flash {
@@ -683,5 +691,71 @@
   .empty {
     align-items: center;
     text-align: center;
+  }
+}
+
+@media (forced-colors: active) {
+  .collapse {
+    border: 1px solid ButtonBorder;
+    background-color: ButtonFace;
+    color: ButtonText;
+  }
+
+  .collapse:focus-visible {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .art::after {
+    outline: 1px solid CanvasText;
+  }
+
+  .airplay > :is(svg, [data-icon-swap]),
+  .lyricsToggle > :is(svg, [data-icon-swap]),
+  .queue > :is(svg, [data-icon-swap]) {
+    opacity: 1;
+  }
+
+  .airplay[aria-pressed="true"],
+  .lyricsToggle[aria-pressed="true"],
+  .queue[aria-pressed="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .airplay[aria-pressed="true"]:focus-visible,
+  .lyricsToggle[aria-pressed="true"]:focus-visible,
+  .queue[aria-pressed="true"]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  .lyricTeaser {
+    border: 1px solid ButtonBorder;
+    color: CanvasText;
+  }
+
+  .lyricTeaser[data-live] {
+    border-color: Highlight;
+    color: CanvasText;
+  }
+
+  .lyricTeaser[data-empty] {
+    color: GrayText;
+  }
+
+  .lyricTeaser[data-live] .lyricTeaserText {
+    text-shadow: none;
+  }
+
+  .flash {
+    forced-color-adjust: none;
+    border: 2px solid CanvasText;
+    background-color: Canvas;
+    color: CanvasText;
   }
 }

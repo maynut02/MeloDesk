@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type FocusEvent,
   type PointerEvent,
   type ReactNode,
   type RefObject,
@@ -21,15 +22,15 @@ import styles from "./LyricsView.module.css";
 const ANCHOR_RATIO = 0.36;
 /** 사용자가 스크롤을 멈추고 이만큼 지나면 다시 현재 줄을 따라간다. */
 const BROWSE_IDLE_MS = 3000;
-/** 현재 줄에서 이 줄 수 이상 떨어지면 더 흐려지지 않는다. */
-const MAX_BLUR_STEPS = 4;
+/** 현재 줄에서 이 줄 수 이상 떨어지면 투명도·크기 위계가 더 낮아지지 않는다. */
+const MAX_DISTANCE_STEPS = 4;
 /** 터치가 이만큼 움직여야 탭이 아니라 드래그로 본다. */
 const DRAG_SLOP_PX = 6;
 /** WheelEvent.deltaMode가 줄 단위일 때 한 줄의 픽셀 수. */
 const WHEEL_LINE_PX = 32;
 
 const DISTANCE_STYLES: readonly CSSProperties[] = Array.from(
-  { length: MAX_BLUR_STEPS + 1 },
+  { length: MAX_DISTANCE_STEPS + 1 },
   (_, distance) => ({ "--distance": distance }) as CSSProperties,
 );
 const DOT_STYLES: readonly CSSProperties[] = [
@@ -50,11 +51,21 @@ type Props = {
   onSeek: (ms: number) => void;
   /** 재생 화면이 펼쳐져 보이는지. 접혀 있는 동안은 숨은 ResizeObserver 레이아웃 계산을 건너뛴다. */
   active?: boolean;
+  /** 실제로 재생이 진행 중인지. 일시정지 중에는 간주 점의 breathe 애니메이션을 멈춘다. */
+  playing?: boolean;
   /** 가사 끝에 덧붙이는 칸(YouTube Music 출처 · 가사 저장 버튼) */
   note?: ReactNode;
 };
 
-export const LyricsView = memo(function LyricsView({ lines, clock, showTranslation, onSeek, active = true, note }: Props) {
+export const LyricsView = memo(function LyricsView({
+  lines,
+  clock,
+  showTranslation,
+  onSeek,
+  active = true,
+  playing = true,
+  note,
+}: Props) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLOListElement>(null);
   const lineRefs = useRef(new Map<number, HTMLLIElement>());
@@ -70,6 +81,9 @@ export const LyricsView = memo(function LyricsView({ lines, clock, showTranslati
   const browsingRef = useRef(false);
   const browseTimerRef = useRef<number | undefined>(undefined);
   const dragRef = useRef<Drag | null>(null);
+  const pointerDownRef = useRef(false);
+  const lastPointerEndRef = useRef(0);
+  const clearPointerDownRef = useRef<(() => void) | null>(null);
   const [browsing, setBrowsing] = useState(false);
 
   const anchor = position.interludeBefore ?? Math.max(position.index, 0);
@@ -155,14 +169,20 @@ export const LyricsView = memo(function LyricsView({ lines, clock, showTranslati
     follow();
   }, [follow]);
 
+  const scheduleResume = useCallback(() => {
+    window.clearTimeout(browseTimerRef.current);
+    // 터치 드래그·홀드 중에는 복귀 타이머를 걸지 않고 손을 뗀 뒤부터 센다.
+    if (dragRef.current !== null) return;
+    browseTimerRef.current = window.setTimeout(resumeFollowing, BROWSE_IDLE_MS);
+  }, [resumeFollowing]);
+
   const startBrowsing = useCallback(() => {
     if (!browsingRef.current) {
       browsingRef.current = true;
       setBrowsing(true);
     }
-    window.clearTimeout(browseTimerRef.current);
-    browseTimerRef.current = window.setTimeout(resumeFollowing, BROWSE_IDLE_MS);
-  }, [resumeFollowing]);
+    scheduleResume();
+  }, [scheduleResume]);
 
   const handleSelectLine = useCallback(
     (startMs: number) => {
@@ -172,7 +192,13 @@ export const LyricsView = memo(function LyricsView({ lines, clock, showTranslati
     [onSeek, resumeFollowing],
   );
 
-  useEffect(() => () => window.clearTimeout(browseTimerRef.current), []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(browseTimerRef.current);
+      clearPointerDownRef.current?.();
+    },
+    [],
+  );
 
   // 현재 줄이 바뀌거나 번역 표시가 바뀌거나 패널이 펼쳐지면 위치를 맞춘다.
   useLayoutEffect(() => {
@@ -208,8 +234,41 @@ export const LyricsView = memo(function LyricsView({ lines, clock, showTranslati
     return () => viewport.removeEventListener("wheel", onWheel);
   }, [applyOffset, clampOffset, startBrowsing]);
 
+  // overflow: clip 안에서는 키보드 Tab 초점이 자동으로 스크롤되지 않으므로, 초점을 받은 줄을 직접 뷰포트 기준 위치로 옮긴다.
+  const onFocus = useCallback(
+    (event: FocusEvent<HTMLOListElement>) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement)) return;
+      const isPointerFocus =
+        (pointerDownRef.current || performance.now() - lastPointerEndRef.current < 100) &&
+        !target.matches(":focus-visible");
+      if (isPointerFocus) return;
+      const item = target.closest("li");
+      const viewport = viewportRef.current;
+      if (!item || !viewport) return;
+      startBrowsing();
+      applyOffset(clampOffset(item.offsetTop - viewport.clientHeight * ANCHOR_RATIO), "browse");
+    },
+    [applyOffset, clampOffset, startBrowsing],
+  );
+
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    clearPointerDownRef.current?.();
+    pointerDownRef.current = true;
+    const releasePointer = () => {
+      pointerDownRef.current = false;
+      lastPointerEndRef.current = performance.now();
+      window.removeEventListener("pointerup", releasePointer, true);
+      window.removeEventListener("pointercancel", releasePointer, true);
+      clearPointerDownRef.current = null;
+    };
+    window.addEventListener("pointerup", releasePointer, true);
+    window.addEventListener("pointercancel", releasePointer, true);
+    clearPointerDownRef.current = releasePointer;
+
     if (event.pointerType === "mouse") return;
+    // 손가락을 대고 읽는 동안에는 자동 복귀 타이머를 즉시 멈춘다.
+    window.clearTimeout(browseTimerRef.current);
     dragRef.current = {
       pointerId: event.pointerId,
       startY: event.clientY,
@@ -233,7 +292,9 @@ export const LyricsView = memo(function LyricsView({ lines, clock, showTranslati
   };
 
   const onPointerEnd = (event: PointerEvent<HTMLDivElement>) => {
-    if (dragRef.current?.pointerId === event.pointerId) dragRef.current = null;
+    if (dragRef.current?.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    if (browsingRef.current) scheduleResume();
   };
 
   if (lines.length === 0) {
@@ -245,19 +306,26 @@ export const LyricsView = memo(function LyricsView({ lines, clock, showTranslati
       ref={viewportRef}
       className={styles.viewport}
       data-browsing={browsing || undefined}
+      data-playing={(active && playing) || undefined}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerEnd}
       onPointerCancel={onPointerEnd}
+      onLostPointerCapture={onPointerEnd}
     >
-      <ol ref={listRef} className={styles.list}>
+      <ol ref={listRef} className={styles.list} onFocus={onFocus}>
         {lines.map((line, i) => {
           const active = position.live && position.index === i;
-          const distance = Math.min(Math.abs(i - anchor), MAX_BLUR_STEPS);
+          const distance = Math.min(Math.abs(i - anchor), MAX_DISTANCE_STEPS);
           return (
             <Fragment key={i}>
               {hasInterlude[i] ? (
-                <InterludeRow index={i} open={position.interludeBefore === i} interludeRefs={interludeRefs} />
+                <InterludeRow
+                  index={i}
+                  open={position.interludeBefore === i}
+                  distance={distance}
+                  interludeRefs={interludeRefs}
+                />
               ) : null}
               <LyricRow
                 index={i}
@@ -280,10 +348,12 @@ export const LyricsView = memo(function LyricsView({ lines, clock, showTranslati
 const InterludeRow = memo(function InterludeRow({
   index,
   open,
+  distance,
   interludeRefs,
 }: {
   index: number;
   open: boolean;
+  distance: number;
   interludeRefs: RefObject<Map<number, HTMLLIElement>>;
 }) {
   const bindRef = useCallback(
@@ -298,7 +368,13 @@ const InterludeRow = memo(function InterludeRow({
   );
 
   return (
-    <li ref={bindRef} className={styles.interlude} data-open={open || undefined} aria-hidden="true">
+    <li
+      ref={bindRef}
+      className={styles.interlude}
+      data-open={open || undefined}
+      style={DISTANCE_STYLES[distance]}
+      aria-hidden="true"
+    >
       <span className={styles.clip}>
         <span className={styles.dots}>
           {DOT_STYLES.map((style, n) => (

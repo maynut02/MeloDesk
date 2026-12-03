@@ -188,6 +188,12 @@
   text-align: left;
   text-decoration: none;
   cursor: pointer;
+  transition: transform var(--dur-xs) var(--ease-out);
+}
+
+.row:not([data-dragging]) .card:active,
+.grid .card:active {
+  transform: scale(0.975);
 }
 
 /*
@@ -296,7 +302,14 @@
   font-size: var(--text-body);
   font-weight: 600;
   text-decoration: none;
-  transition: background-color var(--dur-sm) ease;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.row:not([data-dragging]) .tile:active,
+.grid .tile:active {
+  transform: scale(0.97);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -345,65 +358,151 @@
   border-radius: 50%;
 }
 
-/* 불러오는 동안의 자리: 카드와 같은 크기의 네모와 글자 두 줄. */
-.skeletonArt,
-.skeletonLine {
-  display: block;
-  border-radius: var(--thumb-radius);
-  background-color: var(--skeleton);
-  animation: pulse 1.2s ease-in-out infinite alternate;
-}
-
-.skeletonArt {
-  aspect-ratio: 1;
-  margin-bottom: 0.5rem;
-}
-
-.skeletonLine {
-  width: 70%;
-  height: 0.85em;
-  border-radius: var(--skeleton-radius);
-}
-
-@keyframes pulse {
-  to {
-    opacity: 0.4;
-  }
-}
-
+/* 불러오는 동안의 자리: 실제 Section.top(2rem + 아래 1rem)과 카드(표지 + 제목 + 부제) 높이에 정확히 맞춘다. */
 .skeleton + .skeleton {
   margin-top: 2.5rem;
 }
 
-/* 이름 줄이 차지하는 높이(2rem + 아래 1rem)와 같게 잡아, 묶음이 오면 카드가 움직이지 않는다. */
-.skeletonHeading {
-  display: block;
-  width: 9rem;
-  height: 1rem;
-  margin: 0.5rem var(--row-pad) 1.5rem;
-  border-radius: var(--skeleton-radius);
-  background-color: var(--skeleton);
-  animation: pulse 1.2s ease-in-out infinite alternate;
+.skeletonTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: 2rem;
+  margin-bottom: 1rem;
+  padding: 0 var(--row-pad);
 }
 
-.skeleton .row {
+.skeletonHeading {
+  height: 1.25rem;
+}
+
+.skeletonNav {
+  display: flex;
+  flex: none;
+  gap: 0.5rem;
+}
+
+.skeletonNavButton {
+  width: 2rem;
+  height: 2rem;
+  border-radius: 50%;
+}
+
+.skeletonRow {
+  display: flex;
+  gap: 1rem;
+  padding: 0 var(--row-pad);
   overflow: hidden;
+  -webkit-mask-image: linear-gradient(to right in oklab, #000 0, #000 calc(100% - 3rem), transparent 100%);
+  mask-image: linear-gradient(to right in oklab, #000 0, #000 calc(100% - 3rem), transparent 100%);
 }
 
 .skeletonCard {
+  display: flex;
   flex: none;
+  flex-direction: column;
+  gap: 0.25rem;
   width: var(--shelf-card, 9.5rem);
 }
 
-:root[data-doc-hidden] :is(.skeletonArt, .skeletonLine, .skeletonHeading),
-:is([inert], [hidden]) :is(.skeletonArt, .skeletonLine, .skeletonHeading) {
-  animation-play-state: paused;
+.grid > .skeletonCard {
+  width: auto;
+  min-width: 0;
+}
+
+.skeletonArt {
+  width: 100%;
+  aspect-ratio: 1;
+  margin-bottom: 0.25rem;
+  border-radius: var(--thumb-radius);
+}
+
+.skeletonArtRound {
+  border-radius: 50%;
+}
+
+.skeletonTitle {
+  height: 1rem;
+  margin-block: 0.135rem;
+}
+
+.skeletonSubtitle {
+  height: 0.8125rem;
+  margin-block: 0.125rem;
+  border-radius: 4px;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .skeletonArt,
-  .skeletonLine,
-  .skeletonHeading {
-    animation: none;
+  .card,
+  .tile {
+    transition: none;
+  }
+
+  .row:not([data-dragging]) .card:active,
+  .grid .card:active,
+  .row:not([data-dragging]) .tile:active,
+  .grid .tile:active {
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .art {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+
+  .card {
+    outline: 1px solid transparent;
+    outline-offset: 4px;
+  }
+
+  .card:hover,
+  .card[aria-current="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: 4px;
+  }
+
+  .card[aria-current="true"] .title {
+    color: Highlight;
+  }
+
+  .card:focus-visible::before {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .tile {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+
+  .tile:hover,
+  .tile:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .cardWrap .quickPlay,
+  .cardWrap:focus-within .quickPlay {
+    forced-color-adjust: none;
+    background-color: ButtonFace;
+    color: ButtonText;
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+
+  .cardWrap .quickPlay:hover:not(:disabled),
+  .cardWrap .quickPlay:focus-visible {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline-color: Highlight;
+  }
+
+  .skeletonRow {
+    -webkit-mask-image: none;
+    mask-image: none;
   }
 }

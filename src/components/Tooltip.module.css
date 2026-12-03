@@ -11,7 +11,7 @@
   max-width: min(20rem, calc(100vw - 1rem));
   margin: 0;
   padding: 0.25rem 0.5rem;
-  overflow: visible;
+  overflow: hidden;
   border: 0;
   border-radius: 999px;
   /* 어두운 화면에서 떠 있는 것은 바탕보다 밝다. 메뉴 바탕(--surface)을 한 단계 밝고 덜 비치게 해, 같은 색 바탕 위에서도 구분되게 한다. */
@@ -73,8 +73,16 @@
   padding-right: 0.25rem;
 }
 
+.text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 단축키: 검색칸 목록의 Enter 배지와 같은 알약 형태. 1글자 키도 찌그러지지 않도록 최소 너비를 둔다. */
 .shortcut {
+  flex: none;
   display: inline-grid;
   place-items: center;
   min-width: 1.625rem;
@@ -104,5 +112,23 @@
       opacity: 0;
       transform: none;
     }
+  }
+}
+
+@media (forced-colors: active) {
+  .tooltip {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+    background-color: Canvas;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+    color: CanvasText;
+  }
+
+  .shortcut {
+    border: 1px solid ButtonBorder;
+    background-color: ButtonFace;
+    color: ButtonText;
   }
 }

@@ -1,9 +1,9 @@
 import { useMemo, useRef, type PointerEvent, type RefObject } from "react";
+import { prefersReducedMotion } from "./motion";
 
 const DRAG_START_PX = 6;
 const GLIDE_MS = 240;
 const REST_MS = 80;
-const reducedMotionQuery = typeof window !== "undefined" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
 
 type Drag = {
   pointerId: number;
@@ -36,7 +36,7 @@ export function useHorizontalDrag<T extends HTMLElement>(ref: RefObject<T | null
       if (!thrown || Math.abs(drag.velocity) < 0.05) return;
       const max = Math.max(0, el.scrollWidth - el.clientWidth);
       const target = Math.max(0, Math.min(max, el.scrollLeft - drag.velocity * GLIDE_MS));
-      const smooth = !(reducedMotionQuery?.matches ?? false);
+      const smooth = !prefersReducedMotion();
       el.scrollTo({ left: target, behavior: smooth ? "smooth" : "instant" });
     };
 

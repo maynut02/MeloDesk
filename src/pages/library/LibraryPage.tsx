@@ -12,10 +12,10 @@ import topbar from "@/components/topbar/TopBar.module.css";
 import { useFloating } from "@/components/topbar/useFloating";
 import { useMenu } from "@/components/topbar/useMenu";
 import { NewPlaylistForm } from "@/components/tracks/NewPlaylistForm";
-import { SkeletonRows } from "@/components/tracks/SkeletonRows";
+import { SkeletonRows, useContentFade } from "@/components/tracks/SkeletonRows";
 import { useAccountStatus } from "@/lib/account";
 import { api } from "@/lib/api";
-import { createPlaylist, useLibraryRevision } from "@/lib/library";
+import { createPlaylist, useAccountEpoch, useLibraryRevision } from "@/lib/library";
 import { usePageTitle } from "@/lib/title";
 import { useLoaded } from "@/lib/useLoaded";
 import page from "../page.module.css";
@@ -72,7 +72,9 @@ function Loading() {
 }
 
 function Contents() {
-  const library = useLoaded(loadLibrary, "", useLibraryRevision());
+  const epoch = useAccountEpoch();
+  const library = useLoaded(loadLibrary, `account:${epoch}`, useLibraryRevision());
+  const contentFadeRef = useContentFade(library.state === "loading", library.state === "ready");
   const [tab, setTab] = useState<LibraryTab>("all");
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
@@ -112,7 +114,7 @@ function Contents() {
   const nothingMatched = !showPlaylists && !showAlbums && !showArtists;
 
   return (
-    <>
+    <div ref={contentFadeRef}>
       <div className={page.toolbar}>
         <div className={page.sortGroup} role="tablist" aria-label="보관함 분류">
           {TABS.map((item) => (
@@ -167,7 +169,7 @@ function Contents() {
           {showArtists ? <Shelf title="아티스트" cards={filtered!.artists} grid={tab === "artists"} /> : null}
         </>
       )}
-    </>
+    </div>
   );
 }
 

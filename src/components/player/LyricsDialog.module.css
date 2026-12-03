@@ -335,22 +335,7 @@
 }
 
 .skeleton {
-  display: block;
   height: 0.8em;
-  border-radius: var(--skeleton-radius);
-  background-color: var(--skeleton);
-  animation: pulse 1.2s ease-in-out infinite alternate;
-}
-
-@keyframes pulse {
-  to {
-    opacity: 0.45;
-  }
-}
-
-:root[data-doc-hidden] .skeleton,
-:is([inert], [hidden]) .skeleton {
-  animation-play-state: paused;
 }
 
 /* 칸 맨 위의 안내 말(직접 입력, 버전 기록) */
@@ -387,7 +372,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .skeleton,
   .panel[data-enter] {
     animation: none;
   }
@@ -398,5 +382,47 @@
   .tab,
   .candidate {
     transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .tabs {
+    border: 1px solid ButtonBorder;
+  }
+
+  .indicator {
+    display: none;
+  }
+
+  .tab[aria-selected="true"],
+  .filterChip[aria-pressed="true"],
+  .candidate[aria-checked="true"],
+  .badge[data-match] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .tab[aria-selected="true"]:focus-visible,
+  .filterChip[aria-pressed="true"]:focus-visible,
+  .candidate[aria-checked="true"]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  .filterChip[aria-pressed="true"] .filterCount {
+    color: HighlightText;
+    opacity: 1;
+  }
+
+  .badge {
+    border: 1px solid ButtonBorder;
+  }
+
+  .searchInput:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
   }
 }

@@ -4,6 +4,7 @@ import group from "@/components/ButtonGroup.module.css";
 import { DialogList } from "@/components/Dialog";
 import { PauseIcon, PlayIcon } from "@/components/icons";
 import { carryTranslations, formatStamp, plainLyricLines, readLyricsText } from "@/lib/lyrics";
+import { prefersReducedMotion } from "@/lib/motion";
 import type { LyricLine, Song } from "@/lib/song";
 import { useNowPlaying } from "./nowPlayingContext";
 import type { Clock } from "./usePlaybackClock";
@@ -323,7 +324,7 @@ export function LyricsSync({ song, live, active, player, clock, draft, onChange,
   useEffect(() => {
     if (!active) return;
     const row = listRef.current?.querySelector("[data-cursor]");
-    const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const smooth = !prefersReducedMotion();
     row?.scrollIntoView({ block: "center", behavior: smooth ? "smooth" : "auto" });
   }, [active, cursor]);
 

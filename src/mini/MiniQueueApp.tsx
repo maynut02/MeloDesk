@@ -301,14 +301,14 @@ export function MiniQueueApp() {
   }, [closeQueue, togglePlay, next, previous, toggleMute, seek, readMs, stepVolume, exitMini]);
 
   const onResizeLeft = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (!event.isPrimary || event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
     void invoke("mini_start_resize", { leftEdge: true }).catch(() => {});
   }, []);
 
   const onResizeRight = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (!event.isPrimary || event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
     void invoke("mini_start_resize", { leftEdge: false }).catch(() => {});

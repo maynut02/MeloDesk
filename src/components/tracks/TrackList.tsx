@@ -11,15 +11,68 @@ import {
   type MouseEvent,
   type PointerEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import button from "@/components/Button.module.css";
 import { MoreHorizontalIcon } from "@/components/icons";
 import { MarqueeText, useRowFlow } from "@/components/MarqueeText";
 import { PlayingBars } from "@/components/player/PlayingBars";
-import { usePlayingState } from "@/components/player/nowPlayingContext";
+import { usePlayingState, useQueue } from "@/components/player/nowPlayingContext";
 import type { MenuOrigin } from "@/components/topbar/floatingPlace";
+import { prefersReducedMotion } from "@/lib/motion";
 import { trackMeta, type RankTrend, type Track } from "@/lib/song";
 import { smallThumbnailUrl } from "@/lib/youtube";
 import styles from "./TrackList.module.css";
+
+/** 이 줄 수를 넘으면 스크롤 칸 기준으로 보이는 구간(±OVERSCAN_ROWS)만 DOM에 올린다. */
+const VIRTUAL_THRESHOLD = 80;
+const OVERSCAN_ROWS = 10;
+const INITIAL_VISIBLE_ROWS = 24;
+const FLIP_EASE = "cubic-bezier(0.23, 1, 0.32, 1)";
+const DROP_FLIP_MS = 220;
+const SHIFT_FLIP_MS = 200;
+
+type VirtualWindow = { start: number; end: number };
+
+function estimateRowStride(compact: boolean): number {
+  const rem = typeof window !== "undefined" ? parseFloat(getComputedStyle(document.documentElement).fontSize) || 16 : 16;
+  const dpr = typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  const rowGap = Math.max(1, Math.floor(dpr)) / dpr;
+  return (compact ? 4 : 4.5) * rem + rowGap;
+}
+
+function initialWindowFor(count: number, activeIndex: number): VirtualWindow {
+  if (activeIndex >= 0 && activeIndex < count) {
+    const start = Math.max(0, activeIndex - 1 - OVERSCAN_ROWS);
+    const end = Math.min(count, activeIndex + INITIAL_VISIBLE_ROWS + OVERSCAN_ROWS);
+    return { start, end };
+  }
+  return { start: 0, end: Math.min(count, INITIAL_VISIBLE_ROWS + OVERSCAN_ROWS) };
+}
+
+function computeVirtualWindow(
+  list: HTMLOListElement,
+  scroller: HTMLElement,
+  count: number,
+  stride: number,
+  cachedScrollerRect?: DOMRect,
+  cachedScaleY?: number,
+): VirtualWindow | null {
+  if (scroller.clientHeight <= 0 || list.offsetParent === null) return null;
+  const scrollerRect = cachedScrollerRect ?? scroller.getBoundingClientRect();
+  const listRect = list.getBoundingClientRect();
+  let scaleY = cachedScaleY;
+  if (scaleY === undefined) {
+    const rawScaleY = scroller.offsetHeight > 0 ? scrollerRect.height / scroller.offsetHeight : 1;
+    scaleY = rawScaleY > 0.01 ? rawScaleY : 1;
+  }
+  const viewTop = (scrollerRect.top - listRect.top) / scaleY;
+  const viewBottom = viewTop + scroller.clientHeight;
+  const rawStart = Math.floor(viewTop / stride) - OVERSCAN_ROWS;
+  const rawEnd = Math.ceil(viewBottom / stride) + OVERSCAN_ROWS;
+  const start = Math.max(0, Math.min(count, rawStart));
+  const end = Math.max(start, Math.min(count, rawEnd));
+  return { start, end };
+}
 
 type Props = {
   tracks: readonly Track[];
@@ -41,7 +94,22 @@ type Props = {
  * 곡 목록(현재 재생목록, 플레이리스트의 곡). 줄을 누르면 그 곡을 재생하고, 지금 곡의 줄은 썸네일에 표시를 덮는다(aria-current).
  * 위아래 화살표로 줄을 옮겨 다닌다. 줄 끝의 메뉴 버튼은 넘긴 동작이 있을 때만 생긴다.
  */
-export const TrackList = memo(function TrackList({
+export const TrackList = memo(function TrackList(props: Props) {
+  // 현재 재생목록(compact)은 QueueContext에서 현재 곡 인덱스를 읽어 가상화 창에 지금 곡을 포함시킨다.
+  // 일반 페이지(플레이리스트·보관함·기록)는 QueueContext를 구독하지 않는다.
+  if (props.compact) {
+    return <CompactQueueTrackList {...props} />;
+  }
+  return <TrackListInner {...props} activeQueueIndex={-1} />;
+});
+
+function CompactQueueTrackList(props: Props) {
+  const queue = useQueue();
+  const activeQueueIndex = queue.tracks === props.tracks ? queue.index : -1;
+  return <TrackListInner {...props} activeQueueIndex={activeQueueIndex} />;
+}
+
+const TrackListInner = memo(function TrackListInner({
   tracks,
   label,
   onPlay,
@@ -49,9 +117,204 @@ export const TrackList = memo(function TrackList({
   onMenu,
   compact = false,
   numbered = false,
-}: Props) {
+  activeQueueIndex,
+}: Props & { activeQueueIndex: number }) {
   const listRef = useRef<HTMLOListElement>(null);
-  const reorder = useReorder(listRef, tracks, onMove);
+  const [dragUnvirtualized, setDragUnvirtualized] = useState(false);
+  const shouldVirtualize = tracks.length > VIRTUAL_THRESHOLD && !dragUnvirtualized;
+
+  // 같은 곡(videoId)이 한 플레이리스트에 여러 번 담겨도 React 키 충돌이 나지 않도록 등장 횟수를 붙인다.
+  const rowKeys = useMemo(() => {
+    const counts = new Map<string, number>();
+    return tracks.map((track) => {
+      const occ = counts.get(track.videoId) ?? 0;
+      counts.set(track.videoId, occ + 1);
+      return `${track.videoId}:${occ}`;
+    });
+  }, [tracks]);
+
+  const [stride, setStride] = useState(() => estimateRowStride(compact));
+  const [win, setWin] = useState<VirtualWindow>(() => initialWindowFor(tracks.length, activeQueueIndex));
+  const [trackedQueueIndex, setTrackedQueueIndex] = useState(activeQueueIndex);
+
+  // 현재 재생목록(compact)에서 곡이 멀리 건너뛰면 QueuePanel의 자동 스크롤 effect가 li[aria-current="true"]와
+  // 직전 줄을 바로 찾을 수 있도록 렌더 단계에서 창을 맞춘다.
+  if (shouldVirtualize && activeQueueIndex !== trackedQueueIndex) {
+    setTrackedQueueIndex(activeQueueIndex);
+    if (activeQueueIndex >= 0 && (activeQueueIndex <= win.start || activeQueueIndex >= win.end)) {
+      setWin(initialWindowFor(tracks.length, activeQueueIndex));
+    }
+  }
+
+  const virtualStateRef = useRef({ count: tracks.length, stride, win });
+  useLayoutEffect(() => {
+    virtualStateRef.current = { count: tracks.length, stride, win };
+  });
+
+  // 가상화 활성 시 가장 가까운 스크롤 칸(PageScroll 또는 QueuePanel .scroll)에 패시브 rAF 스크롤·리사이즈 추적을 건다.
+  useEffect(() => {
+    if (!shouldVirtualize) return;
+    const list = listRef.current;
+    if (!list) return;
+    const scroller = scrollParent(list);
+    if (!scroller) return;
+
+    let rafId = 0;
+    // 줄 높이는 초기 마운트·리사이즈·compact 전환 시에만 1회 실측하고, 순수 스크롤 프레임에서는 재측정을 건너뛴다.
+    let needsStrideMeasure = true;
+
+    const sync = () => {
+      rafId = 0;
+      if (scroller.clientHeight <= 0 || list.offsetParent === null) return;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const rawScaleY = scroller.offsetHeight > 0 ? scrollerRect.height / scroller.offsetHeight : 1;
+      const scaleY = rawScaleY > 0.01 ? rawScaleY : 1;
+      let nextStride = virtualStateRef.current.stride;
+      if (needsStrideMeasure) {
+        const sample = list.querySelector<HTMLLIElement>("li[data-index]");
+        if (sample && sample.offsetHeight > 0) {
+          const measured = sample.getBoundingClientRect().height / scaleY;
+          needsStrideMeasure = false;
+          if (measured > 0 && Math.abs(measured - nextStride) >= 0.25) {
+            nextStride = measured;
+            virtualStateRef.current.stride = measured;
+            setStride(measured);
+          }
+        }
+      }
+      const next = computeVirtualWindow(list, scroller, virtualStateRef.current.count, nextStride, scrollerRect, scaleY);
+      if (!next) return;
+      const cur = virtualStateRef.current.win;
+      if (next.start !== cur.start || next.end !== cur.end) {
+        virtualStateRef.current.win = next;
+        setWin(next);
+      }
+    };
+
+    const scheduleSync = (remeasureStride: boolean) => {
+      if (remeasureStride) needsStrideMeasure = true;
+      if (rafId === 0) rafId = window.requestAnimationFrame(sync);
+    };
+    const onScroll = () => scheduleSync(false);
+    const onResize = () => scheduleSync(true);
+
+    sync();
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    const observer = new ResizeObserver(onResize);
+    observer.observe(scroller);
+
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      observer.disconnect();
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+    };
+  }, [shouldVirtualize, tracks.length, compact]);
+
+  const reorder = useReorder(listRef, tracks, rowKeys, onMove, shouldVirtualize, setDragUnvirtualized);
+  const { dragging, consumeFlip } = reorder;
+
+  // 드롭·키보드 재정렬·행 삭제 후 남은 줄이 제자리로 부드럽게 안착하도록 WAAPI FLIP을 적용한다.
+  // 초기 마운트 및 가상화 스크롤 창 이동 시에는 DOM 레이아웃을 읽지 않고 즉시 빠져나온다.
+  const prevTracksRef = useRef<readonly Track[]>(tracks);
+  const prevRowKeysRef = useRef<readonly string[]>(rowKeys);
+  const activeAnimsRef = useRef<Animation[]>([]);
+
+  useLayoutEffect(() => {
+    if (dragging) return;
+    for (const anim of activeAnimsRef.current) anim.cancel();
+    activeAnimsRef.current = [];
+
+    const explicitFlip = consumeFlip();
+    const prevTracks = prevTracksRef.current;
+    const prevRowKeys = prevRowKeysRef.current;
+    const tracksShrank = prevTracks !== tracks && tracks.length < prevTracks.length;
+
+    prevTracksRef.current = tracks;
+    prevRowKeysRef.current = rowKeys;
+
+    if (!explicitFlip && !tracksShrank) return;
+    if (prefersReducedMotion()) return;
+
+    const list = listRef.current;
+    if (!list || list.offsetParent === null) return;
+
+    const scroller = scrollParent(list);
+    const clipRect = scroller ? scroller.getBoundingClientRect() : null;
+    const rows = list.querySelectorAll<HTMLLIElement>("li[data-row-key]");
+    if (rows.length === 0) return;
+
+    const nextAnims: Animation[] = [];
+
+    if (explicitFlip) {
+      const listTop = list.getBoundingClientRect().top;
+      for (const row of rows) {
+        const key = row.dataset.rowKey;
+        if (!key) continue;
+        const beforeTop = explicitFlip.relTops.get(key);
+        if (beforeTop === undefined) continue;
+        const rect = row.getBoundingClientRect();
+        if (clipRect && (rect.bottom < clipRect.top - 80 || rect.top > clipRect.bottom + 80)) continue;
+        const dy = beforeTop - (rect.top - listTop);
+        const isDropped = key === explicitFlip.droppedKey;
+        if ((!isDropped && Math.abs(dy) <= 0.5) || Math.abs(dy) >= 800) continue;
+        if (typeof row.animate !== "function") continue;
+        const anim = isDropped
+          ? row.animate(
+              [
+                { transform: `translate3d(0, ${dy}px, 0) scale(1.015)`, zIndex: "1" },
+                { transform: "translate3d(0, 0, 0) scale(1)", zIndex: "1" },
+              ],
+              { duration: DROP_FLIP_MS, easing: FLIP_EASE },
+            )
+          : row.animate(
+              [{ transform: `translate3d(0, ${dy}px, 0)` }, { transform: "translate3d(0, 0, 0)" }],
+              { duration: SHIFT_FLIP_MS, easing: FLIP_EASE },
+            );
+        nextAnims.push(anim);
+      }
+    } else if (tracksShrank) {
+      // 같은 목록에서 줄이 삭제된 경우(남은 줄이 위로 당겨 올라옴)에만 이전 인덱스 차이와 행 높이로 FLIP을 적용한다.
+      const prevIndexByKey = new Map<string, number>();
+      for (let i = 0; i < prevRowKeys.length; i += 1) {
+        prevIndexByKey.set(prevRowKeys[i], i);
+      }
+      let rowStride = virtualStateRef.current.stride;
+      if (!shouldVirtualize) {
+        const sample = rows[0];
+        const sampleHeight = sample ? sample.getBoundingClientRect().height : 0;
+        if (sampleHeight > 0) rowStride = sampleHeight;
+      }
+      for (const row of rows) {
+        const key = row.dataset.rowKey;
+        const currIndex = row.dataset.index !== undefined ? Number(row.dataset.index) : -1;
+        if (!key || currIndex < 0 || Number.isNaN(currIndex)) continue;
+        const prevIndex = prevIndexByKey.get(key);
+        if (prevIndex === undefined || prevIndex <= currIndex) continue;
+        const dy = (prevIndex - currIndex) * rowStride;
+        if (dy <= 0.5 || dy >= 600 || typeof row.animate !== "function") continue;
+        if (clipRect) {
+          const rect = row.getBoundingClientRect();
+          if (rect.bottom < clipRect.top - 80 || rect.top > clipRect.bottom + 80) continue;
+        }
+        nextAnims.push(
+          row.animate(
+            [{ transform: `translate3d(0, ${dy}px, 0)` }, { transform: "translate3d(0, 0, 0)" }],
+            { duration: SHIFT_FLIP_MS, easing: FLIP_EASE },
+          ),
+        );
+      }
+    }
+
+    activeAnimsRef.current = nextAnims;
+  }, [tracks, rowKeys, dragging, consumeFlip, shouldVirtualize]);
+
+  useEffect(
+    () => () => {
+      for (const anim of activeAnimsRef.current) anim.cancel();
+      activeAnimsRef.current = [];
+    },
+    [],
+  );
 
   // 호출 측이 매 렌더마다 새 인라인 콜백을 넘겨도 memo(Row)가 깨지지 않도록 최신 ref로 감싼 안정 콜백을 전달한다.
   const onPlayRef = useRef(onPlay);
@@ -68,8 +331,9 @@ export const TrackList = memo(function TrackList({
   const onKeyDown = (event: KeyboardEvent<HTMLOListElement>) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     if (!(event.target instanceof HTMLElement) || !event.target.matches("[data-row-main]")) return;
-    const mains = [...event.currentTarget.querySelectorAll<HTMLElement>("[data-row-main]")];
-    const at = mains.indexOf(event.target);
+    const rowEl = event.target.closest<HTMLLIElement>("li[data-index]");
+    const at = rowEl ? Number(rowEl.dataset.index) : -1;
+    if (at < 0 || Number.isNaN(at)) return;
     const to = at + (event.key === "ArrowDown" ? 1 : -1);
     if (event.altKey) {
       if (!onMove) return;
@@ -78,11 +342,17 @@ export const TrackList = memo(function TrackList({
       return;
     }
     // 끝 줄에서는 아무것도 하지 않는다.
-    const next = mains[to];
+    const next = event.currentTarget.querySelector<HTMLElement>(`li[data-index="${to}"] [data-row-main]`);
     if (!next) return;
     event.preventDefault();
     next.focus();
   };
+
+  const count = tracks.length;
+  const start = shouldVirtualize ? Math.min(win.start, count) : 0;
+  const end = shouldVirtualize ? Math.min(Math.max(win.end, start), count) : count;
+  const topSpacer = shouldVirtualize ? start * stride : 0;
+  const bottomSpacer = shouldVirtualize ? (count - end) * stride : 0;
 
   return (
     <div className={styles.box}>
@@ -95,21 +365,29 @@ export const TrackList = memo(function TrackList({
         onKeyDown={onKeyDown}
         {...(reorderable ? reorder.listDragProps : undefined)}
       >
-        {tracks.map((track, index) => (
-          <Row
-            key={track.videoId}
-            track={track}
-            index={index}
-            rank={numbered ? (track.rank ?? index + 1) : undefined}
-            rankTrend={numbered ? track.rankTrend : undefined}
-            style={reorder.rowStyle(index)}
-            dragged={reorder.draggedIndex === index}
-            reorderable={reorderable}
-            onPlay={handlePlay}
-            onMenu={hasMenu ? handleMenu : undefined}
-            isDragging={reorder.isDragging}
-          />
-        ))}
+        {topSpacer > 0 ? <li aria-hidden="true" className={styles.spacer} style={{ height: topSpacer }} /> : null}
+        {tracks.slice(start, end).map((track, offset) => {
+          const index = start + offset;
+          const rowKey = rowKeys[index];
+          return (
+            <Row
+              key={rowKey}
+              rowKey={rowKey}
+              track={track}
+              index={index}
+              totalCount={shouldVirtualize ? count : undefined}
+              rank={numbered ? (track.rank ?? index + 1) : undefined}
+              rankTrend={numbered ? track.rankTrend : undefined}
+              style={reorder.rowStyle(index)}
+              dragged={reorder.draggedIndex === index}
+              reorderable={reorderable}
+              onPlay={handlePlay}
+              onMenu={hasMenu ? handleMenu : undefined}
+              isDragging={reorder.isDragging}
+            />
+          );
+        })}
+        {bottomSpacer > 0 ? <li aria-hidden="true" className={styles.spacer} style={{ height: bottomSpacer }} /> : null}
       </ol>
       {/* 키보드로 순서를 바꾸면 화면을 읽는 프로그램에 새 자리를 알린다. */}
       <p className={styles.announce} role="status">
@@ -129,8 +407,10 @@ type ListDragProps = {
 };
 
 type RowProps = {
+  rowKey: string;
   track: Track;
   index: number;
+  totalCount: number | undefined;
   /** 차트 순위 번호(1부터 시작). 지정할 때만 썸네일 왼쪽에 표시한다. */
   rank: number | undefined;
   /** 차트 순위 변동 방향(상승·하락·유지) */
@@ -163,8 +443,10 @@ function RankTrendMark({ trend }: { trend: RankTrend }) {
 
 /** 곡 한 줄. 긴 제목은 마우스를 올리거나 키보드로 고른 줄만 흐른다. 지금 곡인지는 줄이 직접 읽어, 곡이 바뀌어도 그 줄만 다시 그린다. */
 const Row = memo(function Row({
+  rowKey,
   track,
   index,
+  totalCount,
   rank,
   rankTrend,
   style,
@@ -180,7 +462,11 @@ const Row = memo(function Row({
     <li
       className={styles.row}
       style={style}
+      data-index={index}
+      data-row-key={rowKey}
       data-dragged={dragged || undefined}
+      aria-setsize={totalCount}
+      aria-posinset={totalCount !== undefined ? index + 1 : undefined}
       aria-current={playing === null ? undefined : "true"}
       onContextMenu={(event) => {
         // 터치로 길게 눌러 끌기 시작하면 브라우저가 이 신호(길게 누르기 메뉴)도 보낸다. 끄는 중에는 어떤 메뉴도 띄우지 않는다.
@@ -237,11 +523,17 @@ const Row = memo(function Row({
 /** 끄는 중인 줄: from번째 줄(videoId)이 to번째 자리에 놓일 예정. 지나친 줄들은 span만큼 비켜난다. 끄는 줄 자체의 translate3d는 DOM에 직접 적용해 120Hz 재렌더를 피한다. */
 type Drag = { videoId: string; from: number; to: number; span: number };
 
+type FlipSnapshot = {
+  relTops: Map<string, number>;
+  droppedKey: string | null;
+};
+
 /** 줄을 눌렀지만 아직 끌기는 아니다. 마우스는 조금 움직이면, 터치는 잠깐 누르고 있으면(timer) 끌기가 된다. */
 type Pending = {
   pointerId: number;
   index: number;
   videoId: string;
+  rowKey: string;
   row: HTMLLIElement;
   startX: number;
   startY: number;
@@ -253,6 +545,7 @@ type DragSession = {
   pointerId: number;
   /** 끄는 곡. 끄는 사이 목록이 바뀌어 그 자리에 다른 곡이 왔는지 본다. */
   videoId: string;
+  rowKey: string;
   row: HTMLLIElement;
   from: number;
   lastTo: number;
@@ -294,6 +587,37 @@ function scrollParent(element: HTMLElement): HTMLElement | null {
 }
 
 /**
+ * 드롭·키보드 재정렬 직전 각 줄의 시각 좌표(목록 상단 기준 상대 top)를 스냅샷한다.
+ * 긴 목록에서는 화면 근처 줄만 읽어 off-screen content-visibility: auto 레이아웃을 깨우지 않는다.
+ */
+function captureFlipSnapshot(
+  list: HTMLOListElement,
+  droppedKey: string | null,
+  focusRange?: { min: number; max: number },
+): FlipSnapshot {
+  const relTops = new Map<string, number>();
+  const listTop = list.getBoundingClientRect().top;
+  const children = list.children;
+  if (focusRange && children.length > VIRTUAL_THRESHOLD) {
+    const lo = Math.max(0, focusRange.min - 24);
+    const hi = Math.min(children.length - 1, focusRange.max + 24);
+    for (let i = lo; i <= hi; i++) {
+      const child = children[i];
+      if (!(child instanceof HTMLLIElement)) continue;
+      const key = child.dataset.rowKey;
+      if (key) relTops.set(key, child.getBoundingClientRect().top - listTop);
+    }
+  } else {
+    for (const child of children) {
+      if (!(child instanceof HTMLLIElement)) continue;
+      const key = child.dataset.rowKey;
+      if (key) relTops.set(key, child.getBoundingClientRect().top - listTop);
+    }
+  }
+  return { relTops, droppedKey };
+}
+
+/**
  * 줄을 잡아 끌어 순서를 바꾼다(손잡이가 따로 없다. 줄 어디든 잡는다. 줄 끝의 버튼은 빼고).
  * 끄는 줄은 손가락을 따라가고, 지나친 줄들은 한 칸씩 비켜난다. 놓을 때 한 번만 옮긴다(onMove).
  * - 마우스·펜: 누른 채 조금 움직이면 끌기다. 움직이지 않고 놓으면 그대로 줄을 누른 것(재생)이다.
@@ -304,23 +628,34 @@ function scrollParent(element: HTMLElement): HTMLElement | null {
 function useReorder(
   listRef: { readonly current: HTMLOListElement | null },
   tracks: readonly Track[],
+  rowKeys: readonly string[],
   onMove: ((from: number, to: number) => void) | undefined,
+  virtualized: boolean,
+  setDragUnvirtualized: (active: boolean) => void,
 ) {
   const [dragState, setDrag] = useState<Drag | null>(null);
   // 끄는 사이 목록이 바뀌어(다른 탭에서 고침) 그 자리에 다른 곡이 왔으면 끌기를 없던 일로 한다.
   const drag = dragState !== null && tracks[dragState.from]?.videoId === dragState.videoId ? dragState : null;
   const pendingRef = useRef<Pending | null>(null);
   const sessionRef = useRef<DragSession | null>(null);
+  const pendingFlipRef = useRef<FlipSnapshot | null>(null);
   const tracksRef = useRef(tracks);
+  const rowKeysRef = useRef(rowKeys);
   const onMoveRef = useRef(onMove);
+  const virtualizedRef = useRef(virtualized);
+  const setUnvirtualizedRef = useRef(setDragUnvirtualized);
   useLayoutEffect(() => {
     tracksRef.current = tracks;
+    rowKeysRef.current = rowKeys;
     onMoveRef.current = onMove;
+    virtualizedRef.current = virtualized;
+    setUnvirtualizedRef.current = setDragUnvirtualized;
     const session = sessionRef.current;
     if (session && tracks[session.from]?.videoId !== session.videoId) {
       cancelAnimationFrame(session.frame);
       session.row.style.transform = "";
       sessionRef.current = null;
+      setUnvirtualizedRef.current(false);
     }
   });
   /** 끌기를 끝낸 뒤 이 시각까지 따라오는 클릭(줄 재생)을 한 번 무시한다. 터치는 놓은 뒤 클릭이 조금 늦게 올 수 있다. */
@@ -336,6 +671,7 @@ function useReorder(
       session.row.style.transform = "";
       sessionRef.current = null;
       setDrag(null);
+      setUnvirtualizedRef.current(false);
     },
     [],
   );
@@ -362,7 +698,7 @@ function useReorder(
     const index = refocusRef.current;
     if (index === null) return;
     refocusRef.current = null;
-    listRef.current?.children[index]?.querySelector<HTMLElement>("[data-row-main]")?.focus();
+    listRef.current?.querySelector<HTMLElement>(`li[data-index="${index}"] [data-row-main]`)?.focus();
   }, [listRef, tracks]);
 
   // 줄마다 6개의 핸들러 클로저를 새로 만들지 않고 <ol> 한 곳에서 이벤트를 위임한다.
@@ -437,27 +773,46 @@ function useReorder(
       pendingRef.current = null;
     };
 
-    /** 누르고 있던 줄을 끌기 시작한다. */
+    /** 누르고 있던 줄을 끌기 시작한다. 가상화 상태였다면 전체 줄을 동기 마운트해 드래그·자동 스크롤을 매끄럽게 유지한다. */
     const begin = (pending: Pending, clientY: number) => {
       dropPending();
       const list = listRef.current;
       const { row, index } = pending;
+      if (!list) return;
+      const scroller = scrollParent(list);
+      let unvirtualizedNow = false;
+      if (virtualizedRef.current) {
+        const beforeTop = row.getBoundingClientRect().top;
+        flushSync(() => setUnvirtualizedRef.current(true));
+        unvirtualizedNow = true;
+        if (scroller) {
+          const delta = row.getBoundingClientRect().top - beforeTop;
+          if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
+        }
+      }
       // 길게 누르기를 기다리는 사이 목록이 바뀌어 그 줄이 그 자리에 없으면 그만둔다.
-      if (!list || list.children[index] !== row) return;
+      if (list.children[index] !== row) {
+        if (unvirtualizedNow) setUnvirtualizedRef.current(false);
+        return;
+      }
       const margins = getComputedStyle(row);
       const span = row.offsetHeight + parseFloat(margins.marginTop) + parseFloat(margins.marginBottom);
-      if (!(span > 0)) return;
+      if (!(span > 0)) {
+        if (unvirtualizedNow) setUnvirtualizedRef.current(false);
+        return;
+      }
       try {
         row.setPointerCapture(pending.pointerId);
       } catch {
         // 그사이 손을 뗐다(놓는 신호를 받지 못했다).
+        if (unvirtualizedNow) setUnvirtualizedRef.current(false);
         return;
       }
       window.getSelection()?.removeAllRanges();
-      const scroller = scrollParent(list);
       const session: DragSession = {
         pointerId: pending.pointerId,
         videoId: pending.videoId,
+        rowKey: pending.rowKey,
         row,
         from: index,
         lastTo: -1,
@@ -482,10 +837,19 @@ function useReorder(
       if (!session || session.pointerId !== pointerId) return;
       sessionRef.current = null;
       cancelAnimationFrame(session.frame);
+      const to = targetOf(session, offsetOf(session));
+      const list = listRef.current;
+      // 인라인 transform을 지우기 전에 끄는 줄과 비켜난 줄의 현재 시각 좌표를 기록해 드롭 FLIP 안착에 쓴다.
+      if (list && !prefersReducedMotion()) {
+        pendingFlipRef.current = captureFlipSnapshot(list, session.rowKey, {
+          min: Math.min(session.from, to),
+          max: Math.max(session.from, to),
+        });
+      }
       session.row.style.transform = "";
       setDrag(null);
+      setUnvirtualizedRef.current(false);
       suppressClickUntilRef.current = performance.now() + CLICK_AFTER_DRAG_MS;
-      const to = targetOf(session, offsetOf(session));
       if (commit && to !== session.from && tracksRef.current[session.from]?.videoId === session.videoId) {
         onMoveRef.current?.(session.from, to);
       }
@@ -502,8 +866,9 @@ function useReorder(
         if (event.target instanceof Element && event.target.closest("button:not([data-row-main])")) return;
         let node: Element | null = event.target instanceof Element ? event.target : null;
         while (node && node.parentElement !== list) node = node.parentElement;
-        if (!(node instanceof HTMLLIElement)) return;
-        const index = Array.prototype.indexOf.call(list.children, node);
+        if (!(node instanceof HTMLLIElement) || node.dataset.index === undefined) return;
+        const index = Number(node.dataset.index);
+        if (Number.isNaN(index)) return;
         const currentTracks = tracksRef.current;
         const track = currentTracks[index];
         if (!track) return;
@@ -514,11 +879,13 @@ function useReorder(
           cancelAnimationFrame(unfinished.frame);
           unfinished.row.style.transform = "";
           sessionRef.current = null;
+          setUnvirtualizedRef.current(false);
         }
         const pending: Pending = {
           pointerId: event.pointerId,
           index,
           videoId: track.videoId,
+          rowKey: node.dataset.rowKey ?? rowKeysRef.current[index] ?? `${track.videoId}:0`,
           row: node,
           startX: event.clientX,
           startY: event.clientY,
@@ -571,10 +938,23 @@ function useReorder(
   const moveByKey = (from: number, to: number) => {
     const track = tracks[from];
     if (!track || to < 0 || to >= count) return;
+    const list = listRef.current;
+    if (list && !prefersReducedMotion()) {
+      pendingFlipRef.current = captureFlipSnapshot(list, null, {
+        min: Math.min(from, to),
+        max: Math.max(from, to),
+      });
+    }
     refocusRef.current = to;
     setAnnouncement(`${track.title}: ${count}곡 중 ${to + 1}번째`);
     onMove?.(from, to);
   };
+
+  const consumeFlip = useCallback((): FlipSnapshot | null => {
+    const snap = pendingFlipRef.current;
+    pendingFlipRef.current = null;
+    return snap;
+  }, []);
 
   // 비켜나는 줄들의 transform 객체를 span당 한 번만 만들어, 드래그 중 끄는 줄 외에는 memo(Row)를 깨지 않는다.
   const dragSpan = drag?.span ?? 0;
@@ -608,5 +988,6 @@ function useReorder(
     rowStyle,
     moveByKey,
     isDragging,
+    consumeFlip,
   };
 }

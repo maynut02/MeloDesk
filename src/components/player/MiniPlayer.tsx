@@ -26,6 +26,7 @@ import button from "@/components/Button.module.css";
 import { IconSwap, IconSwapGroup } from "@/components/IconSwap";
 import { MarqueeText } from "@/components/MarqueeText";
 import { formatTime } from "@/lib/lyrics";
+import { useCoarsePointer } from "@/lib/motion";
 import { useSidePanel } from "@/lib/settings";
 import { useDockable } from "@/lib/sidePanels";
 import type { LyricLine, Song } from "@/lib/song";
@@ -50,7 +51,7 @@ type Props = {
   onToggleQueue: (button: HTMLButtonElement) => void;
 };
 
-/** 재생바가 알약 뒤로 내려가는 전환(--dur-2xl = 400ms)이 끝난 뒤 숨은 애니메이션·상태를 정리하기까지의 여유(ms) */
+/** 재생바가 알약 뒤로 내려가는 전환이 끝난 뒤 숨은 애니메이션·상태를 정리하기까지의 여유(ms) */
 const SEEK_TUCK_MS = 450;
 /** 볼륨 버튼과 볼륨바 사이를 대각선으로 오갈 때 모드가 끊기지 않게 주는 짧은 유예(ms) */
 const VOL_LEAVE_GRACE_MS = 100;
@@ -125,16 +126,19 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
   const [hoverTail, setHoverTail] = useState(false);
   const [volHover, setVolHover] = useState(false);
   const [volTail, setVolTail] = useState(false);
+  const [volTouchOpen, setVolTouchOpen] = useState(false);
   const [volBtnFocused, setVolBtnFocused] = useState(false);
   const [volInputFocused, setVolInputFocused] = useState(false);
   const [volScrubbing, setVolScrubbing] = useState(false);
   const [seekScrubbing, setSeekScrubbing] = useState(false);
   const [wheelTip, setWheelTip] = useState(false);
   const [volBtnVisible, setVolBtnVisible] = useState(true);
+  const coarsePointer = useCoarsePointer();
   const miniHoveredRef = useRef(false);
   const inVolBtnRef = useRef(false);
   const inVolBarRef = useRef(false);
   const volScrubbingRef = useRef(false);
+  const lastVolPointerTypeRef = useRef("");
   const hoverTailRef = useRef<number | undefined>(undefined);
   const volLeaveTimerRef = useRef<number | undefined>(undefined);
   const volTailTimerRef = useRef<number | undefined>(undefined);
@@ -152,7 +156,7 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
   );
 
   // 볼륨 버튼의 가로 중심을 미니 플레이어 기준으로 재어 --vol-left·--vol-right에 반영한다.
-  // 창 크기 변화, 옆 패널 고정/해제, 컨테이너 브레이크포인트에 맞춰 언제나 버튼 정중앙 위에 놓이고 알약 끝을 넘지 않는다.
+  // rAF 병합과 변경 가드로 창 크기 변화·옆 패널 슬라이드 중 불필요한 레이아웃 재계산과 스타일 쓰기를 막는다.
   useLayoutEffect(() => {
     const mini = rootRef.current;
     const progress = progressRef.current;
@@ -160,31 +164,59 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
     const controls = controlsRef.current;
     if (!mini || !progress || !btn) return;
 
+    let rafId = 0;
+    let lastVisible: boolean | null = null;
+    let lastLeft = "";
+    let lastRight = "";
+    let rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+
     const measure = () => {
       const miniRect = mini.getBoundingClientRect();
       const btnRect = btn.getBoundingClientRect();
-      if (miniRect.width <= 0 || btnRect.width <= 0) {
-        setVolBtnVisible(false);
-        return;
+      const visible = miniRect.width > 0 && btnRect.width > 0;
+      if (visible !== lastVisible) {
+        lastVisible = visible;
+        setVolBtnVisible(visible);
       }
-      setVolBtnVisible(true);
+      if (!visible) return;
       const side = miniRect.height / 2;
-      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
       const width = Math.min(VOL_BAR_WIDTH_REM * rem, Math.max(0, miniRect.width - 2 * side));
       const center = btnRect.left + btnRect.width / 2 - miniRect.left;
       const minLeft = side;
       const maxLeft = Math.max(minLeft, miniRect.width - side - width);
       const left = Math.min(maxLeft, Math.max(minLeft, center - width / 2));
       const right = Math.max(side, miniRect.width - (left + width));
-      progress.style.setProperty("--vol-left", `${left.toFixed(2)}px`);
-      progress.style.setProperty("--vol-right", `${right.toFixed(2)}px`);
+
+      const nextLeft = `${left.toFixed(2)}px`;
+      const nextRight = `${right.toFixed(2)}px`;
+
+      if (nextLeft !== lastLeft) {
+        lastLeft = nextLeft;
+        progress.style.setProperty("--vol-left", nextLeft);
+      }
+      if (nextRight !== lastRight) {
+        lastRight = nextRight;
+        progress.style.setProperty("--vol-right", nextRight);
+      }
+    };
+
+    const scheduleMeasure = () => {
+      if (rafId !== 0) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+        measure();
+      });
     };
 
     measure();
-    const observer = new ResizeObserver(measure);
+    const observer = new ResizeObserver(scheduleMeasure);
     observer.observe(mini);
     if (controls) observer.observe(controls);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+    };
   }, []);
 
   const flashWheelTip = useCallback(() => {
@@ -267,10 +299,15 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
   }, []);
 
   const handleVolScrubEnd = useCallback(
-    (clientX: number, clientY: number): boolean => {
+    (clientX: number, clientY: number, pointerType: string): boolean => {
       if (!volScrubbingRef.current) return false;
       volScrubbingRef.current = false;
       setVolScrubbing(false);
+      if (pointerType === "touch") {
+        inVolBtnRef.current = false;
+        inVolBarRef.current = false;
+        return true;
+      }
       const onBtn = pointInside(volumeWrapRef.current, clientX, clientY);
       const onBar = pointInside(volHitRef.current, clientX, clientY);
       inVolBtnRef.current = onBtn;
@@ -280,6 +317,24 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
     },
     [leaveVolZone],
   );
+
+  useEffect(() => {
+    if (!volTouchOpen) return;
+    const onOutsidePointerDown = (event: globalThis.PointerEvent) => {
+      const target = event.target as Node | null;
+      if (volumeWrapRef.current?.contains(target) || volHitRef.current?.contains(target)) return;
+      setVolTouchOpen(false);
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setVolTouchOpen(false);
+    };
+    window.addEventListener("pointerdown", onOutsidePointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onOutsidePointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [volTouchOpen]);
 
   const onVolumeButtonKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (event.key === "ArrowRight" || event.key === "ArrowUp") {
@@ -300,9 +355,10 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
   };
 
   const canVolume = !inert && volBtnVisible && !seekScrubbing;
-  const volumeEngaged = canVolume && (volHover || volScrubbing || volBtnFocused || volInputFocused || wheelTip);
+  const activeVolTouch = volTouchOpen && canVolume && swipe.armed === null;
+  const volumeEngaged = canVolume && (volHover || volScrubbing || volBtnFocused || volInputFocused || wheelTip || activeVolTouch);
   const volumeMode = canVolume && (volumeEngaged || (!hovered && hoverTail && volTail));
-  const volumeLift = canVolume && (volScrubbing || volBtnFocused || volInputFocused || wheelTip);
+  const volumeLift = canVolume && (volScrubbing || volBtnFocused || volInputFocused || wheelTip || activeVolTouch);
 
   return (
     <>
@@ -312,7 +368,8 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
         data-swipe={swipe.armed ?? undefined}
         data-volume-mode={volumeMode || undefined}
         inert={inert}
-        onPointerEnter={() => {
+        onPointerEnter={(event) => {
+          if (event.pointerType === "touch") return;
           miniHoveredRef.current = true;
           window.clearTimeout(hoverTailRef.current);
           window.clearTimeout(volTailTimerRef.current);
@@ -323,7 +380,8 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
             setVolTail(false);
           }
         }}
-        onPointerLeave={() => {
+        onPointerLeave={(event) => {
+          if (event.pointerType === "touch") return;
           miniHoveredRef.current = false;
           setHovered(false);
           window.clearTimeout(hoverTailRef.current);
@@ -339,7 +397,9 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
           player={player}
           clock={clock}
           inert={inert}
-          hovered={hovered || hoverTail}
+          hovered={hovered}
+          hoverTail={hoverTail}
+          coarsePointer={coarsePointer}
           volumeMode={volumeMode}
           volumeLift={volumeLift}
           volScrubbing={volScrubbing}
@@ -384,12 +444,18 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
           clock={clock}
         />
         <span ref={controlsRef} className={styles.controls}>
-          {/* 호버하면 위 재생바가 이 버튼 중심으로 줄어들며 볼륨바가 되고, 누르면 즉시 음소거를 전환한다. */}
+          {/* 마우스 호버 시 볼륨바로 모핑되고 클릭 시 음소거, 터치에서는 첫 탭으로 볼륨바를 열고 열린 상태에서 다시 탭하면 음소거한다. */}
           <span
             ref={volumeWrapRef}
             className={styles.volumeWrap}
-            onPointerEnter={() => enterVolZone("btn")}
-            onPointerLeave={() => leaveVolZone("btn")}
+            onPointerEnter={(event) => {
+              if (event.pointerType === "touch") return;
+              enterVolZone("btn");
+            }}
+            onPointerLeave={(event) => {
+              if (event.pointerType === "touch") return;
+              leaveVolZone("btn");
+            }}
           >
             <button
               ref={volumeBtnRef}
@@ -397,7 +463,20 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
               className={`${button.icon} ${button.muted} ${styles.button} ${styles.volumeButton}`}
               aria-label={muted ? "음소거 해제" : "음소거"}
               aria-pressed={muted}
-              onClick={toggleMute}
+              onPointerDown={(event) => {
+                lastVolPointerTypeRef.current = event.pointerType;
+              }}
+              onClick={() => {
+                const isTouch = lastVolPointerTypeRef.current === "touch";
+                lastVolPointerTypeRef.current = "";
+                if (isTouch && !activeVolTouch) {
+                  setVolTouchOpen(true);
+                  flashWheelTip();
+                  return;
+                }
+                toggleMute();
+                if (isTouch) flashWheelTip();
+              }}
               onFocus={(event) => {
                 if (event.currentTarget.matches(":focus-visible")) setVolBtnFocused(true);
               }}
@@ -632,6 +711,8 @@ type ProgressProps = {
   clock: Clock;
   inert: boolean;
   hovered: boolean;
+  hoverTail: boolean;
+  coarsePointer: boolean;
   volumeMode: boolean;
   volumeLift: boolean;
   volScrubbing: boolean;
@@ -640,7 +721,7 @@ type ProgressProps = {
   onVolBarEnter: () => void;
   onVolBarLeave: () => void;
   onVolScrubStart: () => void;
-  onVolScrubEnd: (clientX: number, clientY: number) => boolean;
+  onVolScrubEnd: (clientX: number, clientY: number, pointerType: string) => boolean;
   onVolInputFocus: () => void;
   onVolInputBlur: () => void;
   onVolKeyStep: (delta: number) => void;
@@ -653,6 +734,8 @@ function areProgressPropsEqual(prev: ProgressProps, next: ProgressProps): boolea
     prev.clock === next.clock &&
     prev.inert === next.inert &&
     prev.hovered === next.hovered &&
+    prev.hoverTail === next.hoverTail &&
+    prev.coarsePointer === next.coarsePointer &&
     prev.volumeMode === next.volumeMode &&
     prev.volumeLift === next.volumeLift &&
     prev.volScrubbing === next.volScrubbing &&
@@ -690,6 +773,8 @@ const Progress = memo(function Progress({
   clock,
   inert,
   hovered,
+  hoverTail,
+  coarsePointer,
   volumeMode,
   volumeLift,
   volScrubbing,
@@ -709,11 +794,12 @@ const Progress = memo(function Progress({
   const inputRef = useRef<HTMLInputElement>(null);
   const seekTipRef = useRef<HTMLSpanElement>(null);
   const volTipRef = useRef<HTMLSpanElement>(null);
-  /** 막대를 끄는 중인 위치(ms). 끌지 않으면 null이다. */
+  /** 막대를 끄는 중인 위치(ms)와 활성 포인터 ID. 끌지 않으면 null이다. */
   const scrubRef = useRef<number | null>(null);
+  const scrubPointerIdRef = useRef<number | null>(null);
   const [scrubbing, setScrubbing] = useState(false);
   const [seekFocused, setSeekFocused] = useState(false);
-  /** 숨은 재생바(.seekFill)가 내려가는 400ms 동안 애니메이션을 이어 주기 위한 유지 플래그 */
+  /** 숨은 재생바(.seekFill)가 내려가는 동안 애니메이션을 이어 주기 위한 유지 플래그 */
   const [seekTail, setSeekTail] = useState(false);
   const tailTimerRef = useRef<number | undefined>(undefined);
   /** 포인터가 재생바 위에 있는지. 비율 자체는 ref로 직접 써 pointermove마다 재렌더하지 않는다. */
@@ -729,8 +815,9 @@ const Progress = memo(function Progress({
   }
   const shownSecRef = useRef(-1);
 
-  const wantSeek = !inert && (hovered || scrubbing || seekFocused);
-  const seekActive = !inert && (wantSeek || seekTail) && !volumeMode;
+  const wantSeek = !inert && (hovered || scrubbing || seekFocused || coarsePointer);
+  const seekActive = !inert && (wantSeek || hoverTail || seekTail) && !volumeMode;
+  const lifted = !inert && (scrubbing || volScrubbing || volumeLift || seekFocused);
 
   useEffect(() => {
     window.clearTimeout(tailTimerRef.current);
@@ -848,17 +935,33 @@ const Progress = memo(function Progress({
   };
 
   const endVolScrub = (event: PointerEvent<HTMLElement>) => {
-    if (!onVolScrubEnd(event.clientX, event.clientY)) return;
-    if (!pointInside(volHitRef.current, event.clientX, event.clientY)) setVolAiming(false);
+    if (!onVolScrubEnd(event.clientX, event.clientY, event.pointerType)) return;
+    if (event.pointerType === "touch" || !pointInside(volHitRef.current, event.clientX, event.clientY)) {
+      setVolAiming(false);
+    }
   };
 
-  const commitScrub = () => {
+  const commitScrub = (event: PointerEvent<HTMLInputElement>) => {
+    if (scrubPointerIdRef.current !== null && event.pointerId !== scrubPointerIdRef.current) return;
     const target = scrubRef.current;
     if (target === null) return;
     scrubRef.current = null;
+    scrubPointerIdRef.current = null;
     setScrubbing(false);
     onSeekScrubbingChange(false);
+    if (event.pointerType === "touch") setSeekAiming(false);
     seek(target);
+  };
+
+  const cancelScrub = (event: PointerEvent<HTMLInputElement>) => {
+    if (scrubPointerIdRef.current !== null && event.pointerId !== scrubPointerIdRef.current) return;
+    if (scrubRef.current === null) return;
+    scrubRef.current = null;
+    scrubPointerIdRef.current = null;
+    setScrubbing(false);
+    onSeekScrubbingChange(false);
+    setSeekAiming(false);
+    paintScrub(clock.readMs());
   };
 
   return (
@@ -866,6 +969,7 @@ const Progress = memo(function Progress({
       ref={progressRef}
       className={styles.progress}
       data-playing={(!inert && advancing) || undefined}
+      data-lifted={lifted || undefined}
       data-seek-active={seekActive || undefined}
       data-scrubbing={scrubbing || undefined}
       data-volume-mode={volumeMode || undefined}
@@ -886,8 +990,15 @@ const Progress = memo(function Progress({
       <div
         className={styles.seek}
         onPointerDown={(event) => {
+          if (event.button !== 0 || !event.isPrimary) return;
           // 끄는 동안에는 포인터가 막대를 벗어나도 입력이 계속 받는다. 놓을 때까지 떠난 것으로 치지 않아 시간 표시도 남는다.
-          if (event.target instanceof HTMLInputElement) event.target.setPointerCapture(event.pointerId);
+          if (event.target instanceof HTMLInputElement) {
+            try {
+              event.target.setPointerCapture(event.pointerId);
+            } catch {
+              // 포인터 캡처가 지원되지 않거나 이미 종료된 합성 이벤트는 무시한다.
+            }
+          }
           aimAt(event);
         }}
         onPointerMove={aimAt}
@@ -909,8 +1020,10 @@ const Progress = memo(function Progress({
           }}
           onBlur={() => setSeekFocused(false)}
           onPointerDown={(event) => {
+            if (event.button !== 0 || !event.isPrimary) return;
             markSeekTouched();
             scrubRef.current = Number(event.currentTarget.value);
+            scrubPointerIdRef.current = event.pointerId;
             setScrubbing(true);
             onSeekScrubbingChange(true);
           }}
@@ -925,7 +1038,8 @@ const Progress = memo(function Progress({
             paintScrub(ms);
           }}
           onPointerUp={commitScrub}
-          onLostPointerCapture={commitScrub}
+          onPointerCancel={cancelScrub}
+          onLostPointerCapture={cancelScrub}
           onKeyDown={(event) => {
             // 입력의 한 칸(0.1초)은 마우스로 짚는 정밀도라 키보드로는 너무 잘다. 화살표는 5초씩 옮긴다.
             const forward = event.key === "ArrowRight" || event.key === "ArrowUp";
@@ -939,14 +1053,24 @@ const Progress = memo(function Progress({
       <div
         ref={volHitRef}
         className={styles.volHit}
-        onPointerEnter={onVolBarEnter}
-        onPointerLeave={() => {
+        onPointerEnter={(event) => {
+          if (event.pointerType === "touch") return;
+          onVolBarEnter();
+        }}
+        onPointerLeave={(event) => {
+          if (event.pointerType === "touch") return;
           setVolAiming(false);
           onVolBarLeave();
         }}
         onPointerDown={(event) => {
-          if (event.button !== 0) return;
-          if (event.target instanceof HTMLInputElement) event.target.setPointerCapture(event.pointerId);
+          if (event.button !== 0 || !event.isPrimary) return;
+          if (event.target instanceof HTMLInputElement) {
+            try {
+              event.target.setPointerCapture(event.pointerId);
+            } catch {
+              // 포인터 캡처 실패 시에도 기본 range 입력은 유지한다.
+            }
+          }
           volAimAt(event);
           onVolScrubStart();
         }}

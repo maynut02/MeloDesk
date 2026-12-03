@@ -202,3 +202,26 @@
     transition: none;
   }
 }
+
+@media (forced-colors: active) {
+  .scroll li[aria-current="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .scroll li:has(~ li[aria-current="true"]) {
+    opacity: 0.8;
+  }
+
+  .divider {
+    background-image: none;
+    border-top: 1px solid ButtonBorder;
+  }
+
+  .embeddedAction[aria-disabled="true"],
+  .actions > button[aria-disabled="true"] {
+    color: GrayText;
+    outline-color: GrayText;
+    opacity: 1;
+  }
+}

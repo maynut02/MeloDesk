@@ -80,7 +80,11 @@
   background-color: transparent;
   cursor: pointer;
   touch-action: pan-y;
-  transition: background-color var(--dur-sm) ease;
+  transition: background-color var(--dur-sm) var(--ease-out);
+}
+
+.mini:not([data-swipe]) .expand:active {
+  background-color: var(--glass);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -136,7 +140,7 @@
   background-color: var(--cover-scrim);
   font-size: var(--icon-md);
   opacity: 0;
-  transition: opacity var(--dur-sm) ease;
+  transition: opacity var(--dur-sm) var(--ease-out);
 }
 
 .cover:focus-visible > .coverInfo {
@@ -177,7 +181,7 @@
 
 /* 가사 줄이 바뀌면 살짝 떠오르며 나타난다. */
 .lyric {
-  animation: lyric-in var(--dur-lg) ease both;
+  animation: lyric-in var(--dur-lg) var(--ease-out) both;
 }
 
 @keyframes lyric-in {
@@ -252,8 +256,8 @@
 /*
  * 진행 표시와 모핑 재생바/볼륨바(Progress). 이 칸은 알약을 덮고, 그 안에 바탕의 채움(.fill)과 알약 위로 튀어나오는 막대(.seekTrack)가 있다.
  * --lift(0 또는 1)는 막대가 올라와 있는지, --vol(0 또는 1)은 재생바가 볼륨 버튼 중심으로 줄어든 볼륨바 모양인지를 뜻한다.
- * 막대는 알약에 마우스를 올렸을 때(올릴 수 있는 기기에서만), 키보드로 재생 위치·볼륨에 들어왔을 때, 막대를 끄는 동안 올라온다.
- * 알약을 쓸어 넘기는 동안에는 내려간다.
+ * 막대는 알약에 마우스를 올렸을 때(호버 가능 기기), 키보드로 재생 위치·볼륨에 들어왔을 때, 막대를 끄거나 터치 볼륨 모드를 연 동안,
+ * 그리고 호버가 없는 터치/거친 포인터 환경에서 올라온다. 알약을 쓸어 넘기는 동안에는 내려간다.
  *
  * 움직임은 --mini-rise(상하 튀어오름)와 --mini-vol(재생바 ↔ 볼륨바 가로 수축) 두 등록 속성이 이끈다.
  * 막대의 자리·길이·높이·윤곽 자르기(clip-path)가 이 값들로 계산되어, 어떤 상태에서 오가든 한 몸처럼 부드럽게 이어진다.
@@ -316,12 +320,13 @@
 }
 
 @media (hover: hover) {
-  .mini:hover > .progress {
+  .mini:not([data-swipe]):hover > .progress {
     --lift: 1;
   }
 }
 
 .mini > .progress:is(
+  [data-lifted],
   [data-scrubbing],
   [data-vol-scrubbing],
   [data-volume-active],
@@ -426,7 +431,7 @@
   transform-origin: left center;
   transform: scaleX(0);
   opacity: 0.8;
-  transition: opacity var(--dur-sm) ease;
+  transition: opacity var(--dur-sm) var(--ease-out);
 }
 
 .mini:not([inert]) .progress[data-playing] .fillBar,
@@ -469,7 +474,7 @@
 
 .volFill {
   transition:
-    opacity var(--dur-sm) ease,
+    opacity var(--dur-sm) var(--ease-out),
     transform 120ms var(--ease-out);
 }
 
@@ -488,12 +493,12 @@
 }
 
 .progress[data-vol-scrubbing] .volFill {
-  transition: opacity var(--dur-sm) ease;
+  transition: opacity var(--dur-sm) var(--ease-out);
 }
 
 /* 음소거 중 저장된 음량 위치를 은은하게 비춰, 음소거 해제 시 되돌아갈 지점을 알린다. */
 .volGhost {
-  transition: opacity var(--dur-sm) ease;
+  transition: opacity var(--dur-sm) var(--ease-out);
 }
 
 .progress[data-volume-mode][data-muted] .volGhost {
@@ -519,12 +524,9 @@
   left: var(--side);
   z-index: -1;
   height: 1.75rem;
-  transform: translateY(calc((1 - var(--mini-rise)) * 100%));
-}
-
-.progress[data-volume-mode] .seek,
-.progress[data-volume-mode] .seekInput {
+  touch-action: none;
   pointer-events: none;
+  transform: translateY(calc((1 - var(--mini-rise)) * 100%));
 }
 
 /*
@@ -538,12 +540,31 @@
   left: var(--vol-left, var(--side));
   z-index: -1;
   height: 1.75rem;
+  touch-action: none;
   pointer-events: none;
   transform: translateY(calc((1 - var(--mini-rise)) * 100%));
 }
 
-.progress[data-volume-mode] .volHit {
+.mini > .progress:not([data-volume-mode]):is([data-lifted], [data-scrubbing], :has(.seekInput:focus-visible)) > .seek,
+.mini > .progress:not([data-volume-mode]):is([data-lifted], [data-scrubbing], :has(.seekInput:focus-visible)) .seekInput {
   pointer-events: auto;
+}
+
+.mini > .progress[data-volume-mode]:is([data-lifted], [data-vol-scrubbing], [data-volume-active], :has(.volInput:focus-visible)) > .volHit,
+.mini > .progress[data-volume-mode]:is([data-lifted], [data-vol-scrubbing], [data-volume-active], :has(.volInput:focus-visible)) .volInput {
+  pointer-events: auto;
+}
+
+@media (hover: hover) {
+  .mini:not([data-swipe]):hover > .progress:not([data-volume-mode]) > .seek,
+  .mini:not([data-swipe]):hover > .progress:not([data-volume-mode]) .seekInput {
+    pointer-events: auto;
+  }
+
+  .mini:not([data-swipe]):hover > .progress[data-volume-mode] > .volHit,
+  .mini:not([data-swipe]):hover > .progress[data-volume-mode] .volInput {
+    pointer-events: auto;
+  }
 }
 
 /*
@@ -559,20 +580,10 @@
   margin: 0;
   opacity: 0;
   cursor: pointer;
+  touch-action: none;
+  pointer-events: none;
   -webkit-appearance: none;
   appearance: none;
-}
-
-.seekInput {
-  pointer-events: auto;
-}
-
-.volInput {
-  pointer-events: none;
-}
-
-.progress[data-volume-mode] .volInput {
-  pointer-events: auto;
 }
 
 .seekInput::-webkit-slider-thumb,
@@ -609,9 +620,9 @@
 }
 
 /*
- * 음량 버튼 묶음: 알약 안쪽 높이를 다 채우고, 볼륨 모드일 때만 버튼 바로 위 빈틈(--pad + --float-gap)을
- * 덮는 투명 호버 다리(::before)를 켜서 버튼에서 볼륨바로 커서를 곧장 올릴 때 모드가 풀리지 않게 한다.
- * 다리는 버튼 바깥에 있어 눌러도 음소거가 토글되지 않는다.
+ * 음량 버튼 묶음: 알약 안쪽 높이를 다 채운다.
+ * 볼륨 모드일 때 버튼 바로 위 빈틈(--pad + --float-gap)을 덮는 투명 호버 다리(::before)를 켜서
+ * 버튼에서 볼륨바로 커서를 곧장 올릴 때 모드가 풀리지 않게 한다. 다리는 버튼 바깥에 있어 눌러도 음소거가 토글되지 않는다.
  */
 .volumeWrap {
   position: relative;
@@ -658,9 +669,174 @@
   }
 }
 
+/*
+ * 호버 불가/거친 포인터(Windows 2-in-1 터치스크린 등):
+ * 재생바를 호버 뒤에 숨기지 않고 알약 위에 상시 띄워 한 번의 터치·드래그로 바로 탐색하게 하고,
+ * 36px(2.25rem) 터치 히트 영역으로 손가락 조작 정확도를 확보한다. 음량은 버튼 첫 탭으로 볼륨바를 연다.
+ */
+@media (hover: none), (pointer: coarse) {
+  .mini:not([data-swipe]) > .progress {
+    --lift: 1;
+    --mini-bar: 0.625rem;
+  }
+
+  .mini:not([data-swipe]) > .progress:not([data-volume-mode]):is([data-scrubbing], :has(.seekInput:focus-visible)),
+  .mini:not([data-swipe]) > .progress[data-volume-mode]:is([data-vol-scrubbing], :has(.volInput:focus-visible)) {
+    --mini-bar: 0.75rem;
+  }
+
+  .mini:not([data-swipe]) > .progress > .seek,
+  .mini:not([data-swipe]) > .progress > .volHit {
+    height: 2.25rem;
+  }
+
+  .mini:not([data-swipe]) > .progress:not([data-volume-mode]) > .seek,
+  .mini:not([data-swipe]) > .progress:not([data-volume-mode]) .seekInput {
+    pointer-events: auto;
+  }
+
+  .mini:not([data-swipe]) > .progress[data-volume-mode] > .volHit,
+  .mini:not([data-swipe]) > .progress[data-volume-mode] .volInput {
+    pointer-events: auto;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .mini::before,
+  .seekTrack,
+  .seekTime {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .seekTrack {
+    --track-off-opaque: oklch(from var(--surface) calc(l + 0.12) calc(c * 1.2) h / 1);
+    background-color: color-mix(in oklch, var(--surface), var(--track-off-opaque) var(--shift));
+  }
+}
+
+/* Windows 고대비 테마(forced-colors): 진행 막대·볼륨 슬라이더·활성 토글·알약 경계를 시스템 색으로 명확히 그린다. */
+@media (forced-colors: active) {
+  .mini::before {
+    background-color: Canvas;
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+
+  .expand {
+    forced-color-adjust: none;
+    background-color: transparent;
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+
+  .expand:focus-visible {
+    background-color: transparent;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .thumb {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+
+  .coverInfo {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    color: CanvasText;
+    border: 1px solid Highlight;
+  }
+
+  /* 알약 내부 진행 막대는 텍스트와 대비가 충돌하지 않도록 하단 여백 안의 4px 트랙으로 표시한다. */
+  .mini > .progress .fillTrack {
+    top: auto;
+    right: var(--side);
+    bottom: 2px;
+    left: var(--side);
+    height: 4px;
+    border: 1px solid CanvasText;
+    border-radius: 999px;
+    overflow: hidden;
+    background-color: Canvas;
+    transform: none;
+    opacity: calc(1 - clamp(0, var(--mini-rise), 1));
+  }
+
+  .fillBar {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .seekTrack {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+    opacity: clamp(0, var(--mini-rise), 1);
+  }
+
+  .seekFill,
+  .volFill {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .progress:not([data-volume-mode]) .seekFill,
+  .progress[data-volume-mode] .volFill {
+    opacity: 1;
+  }
+
+  .volGhost {
+    forced-color-adjust: none;
+    background-color: GrayText;
+  }
+
+  .progress[data-volume-mode][data-muted] .volGhost {
+    opacity: 1;
+  }
+
+  .progress:not([data-volume-mode]):has(.seekInput:focus-visible) > .seekTrack,
+  .progress[data-volume-mode]:has(.volInput:focus-visible) > .seekTrack {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .seekTime {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    color: CanvasText;
+    border: 1px solid CanvasText;
+  }
+
+  .repeat {
+    opacity: 1;
+  }
+
+  .repeat[aria-pressed="true"],
+  .queue[aria-pressed="true"],
+  .volumeButton[aria-pressed="true"],
+  .mini[data-swipe="next"] .next,
+  .mini[data-swipe="previous"] .previous {
+    forced-color-adjust: none;
+    border-color: Highlight;
+    background-color: Highlight;
+    color: HighlightText;
+    opacity: 1;
+  }
+
+  .button[aria-disabled="true"] {
+    border-color: GrayText;
+    color: GrayText;
+    opacity: 1;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mini,
+  .expand,
   .mini > .cover,
+  .coverInfo,
   .mini > .progress,
   .seekTrack,
   .seekFill,

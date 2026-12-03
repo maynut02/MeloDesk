@@ -3,6 +3,7 @@ import button from "@/components/Button.module.css";
 import group from "@/components/ButtonGroup.module.css";
 import { Dialog, DialogFooter, DialogList, DialogTextarea } from "@/components/Dialog";
 import { MarqueeText, useRowFlow } from "@/components/MarqueeText";
+import skeleton from "@/components/Skeleton.module.css";
 import { api } from "@/lib/api";
 import type { LyricsSearch } from "@/lib/bridge";
 import { carryTranslations, formatLrc, formatPlainLyrics, formatTime, plainLyricLines, readLyricsText } from "@/lib/lyrics";
@@ -681,7 +682,11 @@ function CandidateSkeletons() {
       {[0, 1, 2].map((index) => (
         <div key={index} className={styles.candidateSkeleton}>
           {["55%", "35%", "80%", "70%", "75%", "60%"].map((width, line) => (
-            <span key={line} className={styles.skeleton} style={{ width }} />
+            <span
+              key={line}
+              className={line === 0 ? `${skeleton.block} ${styles.skeleton}` : `${skeleton.block} ${skeleton.subtle} ${styles.skeleton}`}
+              style={{ width }}
+            />
           ))}
         </div>
       ))}

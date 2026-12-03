@@ -1,12 +1,24 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type RefObject } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent,
+  type RefObject,
+} from "react";
 import button from "@/components/Button.module.css";
 import { ChevronLeftIcon, ChevronRightIcon, PlayIcon } from "@/components/icons";
 import { PlayingBars } from "@/components/player/PlayingBars";
 import { useNowPlaying, usePlayingState } from "@/components/player/nowPlayingContext";
 import scrollFade from "@/components/ScrollFade.module.css";
 import { Section, SectionMore } from "@/components/Section";
+import skeleton from "@/components/Skeleton.module.css";
 import { TrackMenu, type TrackMenuHandle } from "@/components/tracks/TrackMenu";
 import { loadCollection } from "@/lib/library";
+import { prefersReducedMotion } from "@/lib/motion";
 import type { MusicCard, ShelfMore } from "@/lib/music";
 import { browseHref, moreHref, musicHref } from "@/lib/routes";
 import type { Track } from "@/lib/song";
@@ -33,7 +45,6 @@ const DRAG_START_PX = 6;
 const GLIDE_MS = 280;
 /** 놓기 전에 이만큼(ms) 멈춰 있었으면 던진 것이 아니다. 미끄러지지 않는다. */
 const REST_MS = 80;
-const reducedMotionQuery = typeof window !== "undefined" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
 
 /**
  * 줄을 `left` 가까이로 넘긴다. 카드가 잘린 채 서지 않도록, 그 자리에서 가장 가까운 "카드가 줄의 처음에 맞는 자리"에 선다.
@@ -48,7 +59,7 @@ function settle(row: HTMLUListElement, left: number): void {
     const at = Math.min(max, card.getBoundingClientRect().left - first);
     if (Math.abs(at - left) < Math.abs(stop - left)) stop = at;
   }
-  const smooth = !(reducedMotionQuery?.matches ?? false);
+  const smooth = !prefersReducedMotion();
   row.scrollTo({ left: stop, behavior: smooth ? "smooth" : "instant" });
 }
 
@@ -405,29 +416,68 @@ const SongCard = memo(function SongCard({ track, onPlay, onMenu }: SongCardProps
   );
 });
 
+const SHELF_SKELETON_HEADINGS = ["7.5rem", "11.5rem", "9.25rem"] as const;
+const SKELETON_TITLE_WIDTHS = ["74%", "88%", "66%", "82%", "70%", "84%", "64%", "78%"] as const;
+const SKELETON_SUBTITLE_WIDTHS = ["48%", "60%", "44%", "54%", "46%", "58%", "42%", "52%"] as const;
+
 /** 묶음들을 받는 동안 화면에 보이는 것: 묶음 셋의 자리(홈, 둘러보기). */
 export function ShelvesSkeleton() {
   return (
     <div aria-busy="true" aria-label="불러오는 중">
-      <ShelfSkeleton />
-      <ShelfSkeleton />
-      <ShelfSkeleton />
+      {SHELF_SKELETON_HEADINGS.map((headingWidth, index) => (
+        <ShelfSkeleton key={index} headingWidth={headingWidth} variant={index} />
+      ))}
     </div>
   );
 }
 
-/** 묶음을 받는 동안 그 자리에 보이는 것: 이름 자리와 카드 다섯 장의 자리. */
-export function ShelfSkeleton() {
+/** 묶음을 받는 동안 그 자리에 보이는 것: 제목·넘김 버튼 줄과 실제 카드 높이(표지 + 제목 + 부제)에 맞춘 자리 표시. */
+export function ShelfSkeleton({
+  grid = false,
+  round = false,
+  headingWidth = "9rem",
+  variant = 0,
+}: {
+  grid?: boolean;
+  round?: boolean;
+  headingWidth?: string;
+  variant?: number;
+} = {}) {
+  const count = grid ? 10 : SKELETON_TITLE_WIDTHS.length;
   return (
     <div className={styles.skeleton} aria-hidden="true">
-      <span className={styles.skeletonHeading} />
-      <div className={styles.row}>
-        {Array.from({ length: 5 }, (_, index) => (
-          <div key={index} className={styles.skeletonCard}>
-            <span className={styles.skeletonArt} />
-            <span className={styles.skeletonLine} />
-          </div>
-        ))}
+      <div className={styles.skeletonTop}>
+        <span className={`${skeleton.block} ${styles.skeletonHeading}`} style={{ width: headingWidth }} />
+        {!grid ? (
+          <span className={styles.skeletonNav}>
+            <span className={`${skeleton.block} ${skeleton.subtle} ${styles.skeletonNavButton}`} />
+            <span className={`${skeleton.block} ${skeleton.subtle} ${styles.skeletonNavButton}`} />
+          </span>
+        ) : null}
+      </div>
+      <div className={grid ? styles.grid : styles.skeletonRow}>
+        {Array.from({ length: count }, (_, index) => {
+          const patternIndex = (index + variant * 2) % SKELETON_TITLE_WIDTHS.length;
+          return (
+            <div key={index} className={styles.skeletonCard}>
+              <span
+                className={
+                  round
+                    ? `${skeleton.block} ${styles.skeletonArt} ${styles.skeletonArtRound}`
+                    : `${skeleton.block} ${styles.skeletonArt}`
+                }
+              />
+              <span
+                className={`${skeleton.block} ${styles.skeletonTitle}`}
+                style={{ width: SKELETON_TITLE_WIDTHS[patternIndex] }}
+              />
+              <span
+                className={`${skeleton.block} ${skeleton.subtle} ${styles.skeletonSubtitle}`}
+                style={{ width: SKELETON_SUBTITLE_WIDTHS[patternIndex] }}
+              />
+            </div>
+          );
+        })}
       </div>
     </div>
   );

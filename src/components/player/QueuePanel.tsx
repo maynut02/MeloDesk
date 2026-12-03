@@ -16,6 +16,7 @@ import { NewPlaylistForm } from "@/components/tracks/NewPlaylistForm";
 import { TrackList } from "@/components/tracks/TrackList";
 import { TrackMenu, type TrackMenuHandle } from "@/components/tracks/TrackMenu";
 import { createPlaylist } from "@/lib/library";
+import { prefersReducedMotion } from "@/lib/motion";
 import type { EditablePlaylist } from "@/lib/music";
 import { withMoved, withOnlyCurrent, withShuffledRest } from "@/lib/queue";
 import { musicHref } from "@/lib/routes";
@@ -337,7 +338,7 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
     const prev = current.previousElementSibling;
     const first = current.parentElement?.firstElementChild;
     const top = prev && first ? Math.max(0, prev.getBoundingClientRect().top - first.getBoundingClientRect().top) : 0;
-    const smooth = follow && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const smooth = follow && !prefersReducedMotion();
     scroller.scrollTo({ top, behavior: smooth ? "smooth" : "instant" });
   }, [active, currentId]);
 

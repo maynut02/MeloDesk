@@ -84,7 +84,9 @@
   contain: layout style;
   isolation: isolate;
   transform: translateY(-50%);
-  transition: clip-path var(--dur-sm) var(--ease-out);
+  transition:
+    clip-path var(--dur-sm) var(--ease-out),
+    background-color var(--dur-xl) var(--ease-out);
 }
 
 .fill,
@@ -98,12 +100,15 @@
 .fill {
   transform: scaleX(var(--ratio, 0));
   opacity: 0.8;
-  transition: opacity var(--dur-sm) var(--ease-out);
+  transition:
+    opacity var(--dur-sm) var(--ease-out),
+    background-color var(--dur-xl) var(--ease-out);
 }
 
 .slider[data-smooth]:not([data-scrubbing]) .fill {
   transition:
     opacity var(--dur-sm) var(--ease-out),
+    background-color var(--dur-xl) var(--ease-out),
     transform 120ms var(--ease-out);
 }
 
@@ -112,7 +117,9 @@
   transform: scaleX(var(--ghost-ratio, 0));
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--dur-sm) var(--ease-out);
+  transition:
+    opacity var(--dur-sm) var(--ease-out),
+    background-color var(--dur-xl) var(--ease-out);
 }
 
 .slider[data-muted] .ghost {
@@ -320,5 +327,84 @@
   .ghost,
   .slider[data-smooth]:not([data-scrubbing]) .fill {
     transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .track {
+    clip-path: none;
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    forced-color-adjust: none;
+  }
+
+  .slider:not(:has(.range:disabled)):is(:has(.range:active), :has(.range:focus-visible)) .track {
+    clip-path: none;
+    border-color: Highlight;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .slider:not(:has(.range:disabled)):hover .track {
+      clip-path: none;
+      border-color: Highlight;
+    }
+  }
+
+  .fill {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    opacity: 1;
+  }
+
+  .ghost {
+    forced-color-adjust: none;
+    background-color: GrayText;
+  }
+
+  .slider[data-muted] .ghost {
+    opacity: 0.7;
+  }
+
+  .slider:has(.range:disabled) {
+    opacity: 1;
+  }
+
+  .slider:has(.range:disabled) .track {
+    border-color: GrayText;
+  }
+
+  .slider:has(.range:disabled) .fill {
+    background-color: GrayText;
+  }
+
+  .slider:has(.range:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: 4px;
+  }
+
+  .toggle {
+    opacity: 1;
+  }
+
+  .toggle[aria-disabled="true"] {
+    color: GrayText;
+    outline-color: GrayText;
+    opacity: 1;
+  }
+
+  .toggle[aria-pressed="true"],
+  .mute[aria-pressed="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+    opacity: 1;
+  }
+
+  .toggle[aria-pressed="true"]:focus-visible,
+  .mute[aria-pressed="true"]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
   }
 }

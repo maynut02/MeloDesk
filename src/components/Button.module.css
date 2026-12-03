@@ -28,7 +28,7 @@
     background-color var(--dur-sm) var(--ease-out),
     color var(--dur-sm) var(--ease-out),
     opacity var(--dur-sm) var(--ease-out),
-    transform 160ms var(--ease-out);
+    transform var(--dur-xs) var(--ease-out);
 }
 
 .pill:not(:disabled, [aria-disabled="true"]):active,
@@ -196,5 +196,81 @@
   .pill:not(:disabled, [aria-disabled="true"]):active,
   .icon:not(:disabled, [aria-disabled="true"]):active {
     transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .pill,
+  .icon {
+    border: 1px solid ButtonBorder;
+    background-color: ButtonFace;
+    color: ButtonText;
+    outline: none;
+  }
+
+  .pill:focus-visible,
+  .icon:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .icon:not(.filled),
+  .quiet {
+    background-color: Canvas;
+  }
+
+  .muted > :is(svg, [data-icon-swap]) {
+    opacity: 1;
+  }
+
+  .pill:hover:not(:disabled, [aria-disabled="true"]),
+  .icon:hover:not(:disabled, [aria-disabled="true"]) {
+    border-color: Highlight;
+    color: Highlight;
+  }
+
+  .primary {
+    forced-color-adjust: none;
+    border-color: Highlight;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .primary:hover:not(:disabled, [aria-disabled="true"]),
+  .primary:focus-visible:not([aria-disabled="true"]) {
+    border-color: CanvasText;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .danger {
+    border: 2px solid ButtonBorder;
+    background-color: ButtonFace;
+    color: ButtonText;
+  }
+
+  .danger:hover:not(:disabled, [aria-disabled="true"]),
+  .danger:focus-visible:not([aria-disabled="true"]) {
+    border-color: Highlight;
+    color: Highlight;
+  }
+
+  .icon[aria-pressed="true"],
+  .icon[aria-expanded="true"] {
+    forced-color-adjust: none;
+    border-color: Highlight;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .pill:disabled,
+  .pill[aria-disabled="true"],
+  .icon:disabled,
+  .icon[aria-disabled="true"] {
+    forced-color-adjust: auto;
+    opacity: 1;
+    border-color: GrayText;
+    background-color: Canvas;
+    color: GrayText;
   }
 }

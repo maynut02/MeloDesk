@@ -110,6 +110,7 @@ body {
   z-index: 6;
   width: 0.625rem;
   cursor: ew-resize;
+  touch-action: none;
   pointer-events: auto;
 }
 
@@ -172,8 +173,13 @@ body {
   inset: 0;
   border-radius: inherit;
   background-color: transparent;
+  touch-action: none;
   pointer-events: auto;
-  transition: background-color var(--dur-sm) ease;
+  transition: background-color var(--dur-sm) var(--ease-out);
+}
+
+.dragSurface:active {
+  background-color: var(--glass);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -235,7 +241,7 @@ body {
 }
 
 .lyric {
-  animation: lyric-in var(--dur-lg) ease both;
+  animation: lyric-in var(--dur-lg) var(--ease-out) both;
 }
 
 @keyframes lyric-in {
@@ -354,12 +360,13 @@ body {
 }
 
 @media (hover: hover) {
-  .pill:hover > .progress {
+  .pill:not([data-queue-above]):hover > .progress {
     --lift: 1;
   }
 }
 
-.pill > .progress:is(
+.pill:not([data-queue-above]) > .progress:is(
+  [data-lifted],
   [data-scrubbing],
   [data-vol-scrubbing],
   [data-volume-active],
@@ -443,7 +450,7 @@ body {
   transform-origin: left center;
   transform: scaleX(0);
   opacity: 0.86;
-  transition: opacity var(--dur-sm) ease;
+  transition: opacity var(--dur-sm) var(--ease-out);
 }
 
 .pill .progress[data-playing] .fillBar,
@@ -477,7 +484,7 @@ body {
 
 .volFill {
   transition:
-    opacity var(--dur-sm) ease,
+    opacity var(--dur-sm) var(--ease-out),
     transform 120ms var(--ease-out);
 }
 
@@ -496,11 +503,11 @@ body {
 }
 
 .progress[data-vol-scrubbing] .volFill {
-  transition: opacity var(--dur-sm) ease;
+  transition: opacity var(--dur-sm) var(--ease-out);
 }
 
 .volGhost {
-  transition: opacity var(--dur-sm) ease;
+  transition: opacity var(--dur-sm) var(--ease-out);
 }
 
 .progress[data-volume-mode][data-muted] .volGhost {
@@ -520,12 +527,9 @@ body {
   left: var(--side);
   z-index: -1;
   height: 1.75rem;
-  transform: translateY(calc((1 - var(--mini-rise)) * 100%));
-}
-
-.progress[data-volume-mode] .seek,
-.progress[data-volume-mode] .seekInput {
+  touch-action: none;
   pointer-events: none;
+  transform: translateY(calc((1 - var(--mini-rise)) * 100%));
 }
 
 .volHit {
@@ -535,12 +539,31 @@ body {
   left: var(--vol-left, var(--side));
   z-index: -1;
   height: 1.75rem;
+  touch-action: none;
   pointer-events: none;
   transform: translateY(calc((1 - var(--mini-rise)) * 100%));
 }
 
-.progress[data-volume-mode] .volHit {
+.pill:not([data-queue-above]) > .progress:not([data-volume-mode]):is([data-lifted], [data-scrubbing], :has(.seekInput:focus-visible)) > .seek,
+.pill:not([data-queue-above]) > .progress:not([data-volume-mode]):is([data-lifted], [data-scrubbing], :has(.seekInput:focus-visible)) .seekInput {
   pointer-events: auto;
+}
+
+.pill:not([data-queue-above]) > .progress[data-volume-mode]:is([data-lifted], [data-vol-scrubbing], [data-volume-active], :has(.volInput:focus-visible)) > .volHit,
+.pill:not([data-queue-above]) > .progress[data-volume-mode]:is([data-lifted], [data-vol-scrubbing], [data-volume-active], :has(.volInput:focus-visible)) .volInput {
+  pointer-events: auto;
+}
+
+@media (hover: hover) {
+  .pill:not([data-queue-above]):hover > .progress:not([data-volume-mode]) > .seek,
+  .pill:not([data-queue-above]):hover > .progress:not([data-volume-mode]) .seekInput {
+    pointer-events: auto;
+  }
+
+  .pill:not([data-queue-above]):hover > .progress[data-volume-mode] > .volHit,
+  .pill:not([data-queue-above]):hover > .progress[data-volume-mode] .volInput {
+    pointer-events: auto;
+  }
 }
 
 .seekInput,
@@ -552,20 +575,10 @@ body {
   margin: 0;
   opacity: 0;
   cursor: pointer;
+  touch-action: none;
+  pointer-events: none;
   -webkit-appearance: none;
   appearance: none;
-}
-
-.seekInput {
-  pointer-events: auto;
-}
-
-.volInput {
-  pointer-events: none;
-}
-
-.progress[data-volume-mode] .volInput {
-  pointer-events: auto;
 }
 
 .seekInput::-webkit-slider-thumb,
@@ -653,6 +666,7 @@ body {
 .pill[data-queue-above] > .progress,
 .pill[data-queue-above]:hover > .progress,
 .pill[data-queue-above] > .progress:is(
+  [data-lifted],
   [data-scrubbing],
   [data-vol-scrubbing],
   [data-volume-active],
@@ -690,6 +704,34 @@ body {
   }
 }
 
+/* 호버 불가/거친 포인터(Windows 터치스크린 등): 위쪽 재생목록이 없을 때 상단 재생바를 바로 조작할 수 있게 띄운다. */
+@media (hover: none), (pointer: coarse) {
+  .pill:not([data-queue-above]) > .progress {
+    --lift: 1;
+    --mini-bar: 0.625rem;
+  }
+
+  .pill:not([data-queue-above]) > .progress:not([data-volume-mode]):is([data-scrubbing], :has(.seekInput:focus-visible)),
+  .pill:not([data-queue-above]) > .progress[data-volume-mode]:is([data-vol-scrubbing], :has(.volInput:focus-visible)) {
+    --mini-bar: 0.75rem;
+  }
+
+  .pill:not([data-queue-above]) > .progress > .seek,
+  .pill:not([data-queue-above]) > .progress > .volHit {
+    height: 2.25rem;
+  }
+
+  .pill:not([data-queue-above]) > .progress:not([data-volume-mode]) > .seek,
+  .pill:not([data-queue-above]) > .progress:not([data-volume-mode]) .seekInput {
+    pointer-events: auto;
+  }
+
+  .pill:not([data-queue-above]) > .progress[data-volume-mode] > .volHit,
+  .pill:not([data-queue-above]) > .progress[data-volume-mode] .volInput {
+    pointer-events: auto;
+  }
+}
+
 @media (prefers-reduced-transparency: reduce) {
   .stage,
   :root[data-native-blur] .stage {
@@ -712,14 +754,104 @@ body {
   }
 }
 
+/* Windows 고대비 테마(forced-colors): 알약 경계·진행/볼륨 슬라이더·활성 토글·배지를 시스템 색으로 명확히 그린다. */
 @media (forced-colors: active) {
-  .pillSurface,
-  .seekTrack,
+  .pillSurface {
+    background-color: Canvas;
+    border: 1px solid CanvasText;
+  }
+
+  .thumb,
+  .emptyThumb {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+
+  .emptyThumb {
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  .pill > .progress .fillTrack {
+    top: auto;
+    right: var(--side);
+    bottom: 2px;
+    left: var(--side);
+    height: 4px;
+    border: 1px solid CanvasText;
+    border-radius: 999px;
+    overflow: hidden;
+    background-color: Canvas;
+    transform: none;
+    opacity: calc(1 - clamp(0, var(--mini-rise), 1));
+  }
+
+  .fillBar {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .seekTrack {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+    opacity: clamp(0, var(--mini-rise), 1);
+  }
+
+  .seekFill,
+  .volFill {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .progress:not([data-volume-mode]) .seekFill,
+  .progress[data-volume-mode] .volFill {
+    opacity: 1;
+  }
+
+  .volGhost {
+    forced-color-adjust: none;
+    background-color: GrayText;
+  }
+
+  .progress[data-volume-mode][data-muted] .volGhost {
+    opacity: 1;
+  }
+
+  .progress:not([data-volume-mode]):has(.seekInput:focus-visible) > .seekTrack,
+  .progress[data-volume-mode]:has(.volInput:focus-visible) > .seekTrack {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
   .seekTime,
   .volTime,
   .pill > .inlineVolBadge {
-    outline: 1px solid CanvasText;
-    outline-offset: -1px;
+    forced-color-adjust: none;
+    background-color: Canvas;
+    color: CanvasText;
+    border: 1px solid CanvasText;
+  }
+
+  .queueBtn[aria-pressed="true"],
+  .volumeButton[aria-pressed="true"] {
+    forced-color-adjust: none;
+    border-color: Highlight;
+    background-color: Highlight;
+    color: HighlightText;
+    opacity: 1;
+  }
+
+  .button[aria-disabled="true"] {
+    border-color: GrayText;
+    color: GrayText;
+    opacity: 1;
+  }
+
+  .resizeHandle::after {
+    forced-color-adjust: none;
+    background-color: Highlight;
   }
 }
 
@@ -730,9 +862,11 @@ body {
   }
 
   .pillSurface,
+  .dragSurface,
   .pill > .progress,
   .pill[data-queue-above] > .progress,
   .pill > .inlineVolBadge,
+  .fill,
   .seekTrack,
   .seekFill,
   .volFill,

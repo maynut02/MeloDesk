@@ -26,6 +26,8 @@ type Props = {
 
 /** 아래로 이만큼 움직여야 끌기로 본다. 그 전에는 클릭(앨범아트 재생/일시정지 등)이다. */
 const DRAG_SLOP_PX = 8;
+/** 상단 제목 표시줄(--topbar-height = 3.5rem = 56px) 영역에서는 창 끌기(bridge.ts)와 경합하지 않도록 시트 끌기를 시작하지 않는다. */
+const TITLEBAR_HEIGHT_PX = 56;
 /** 이만큼 넘게 끌어내리거나 빠르게 놓으면 접는다. 아니면 제자리로 돌아간다. */
 const COLLAPSE_DISTANCE_PX = 120;
 const COLLAPSE_VELOCITY_PX_PER_MS = 0.5;
@@ -36,10 +38,10 @@ const CLICK_AFTER_DRAG_MS = 400;
 /** 폭이 이만큼 그대로이면 다 바뀐 것으로 보고 버튼·알약 비율을 다시 잰다. */
 const SCALE_SETTLE_MS = 150;
 /**
- * 여기서 시작한 끌기는 받지 않는다: 입력 요소(막대 포함), 링크(브라우저 링크 끌기), 펼친 메뉴·검색 목록, 대화상자.
+ * 여기서 시작한 끌기는 받지 않는다: 상단 제목 표시줄(header), 입력 요소(막대 포함), 링크(브라우저 링크 끌기), 펼친 메뉴·검색 목록, 대화상자.
  * 버튼에서 시작한 끌기는 받는다. 끌기를 마치면 따라오는 클릭을 무시하므로 버튼이 눌리지 않는다.
  */
-const NO_DRAG = "a, input, textarea, select, [contenteditable], [role='menu'], [role='listbox'], dialog, [data-no-sheet-drag]";
+const NO_DRAG = "header, a, input, textarea, select, [contenteditable], [role='menu'], [role='listbox'], dialog, [data-no-sheet-drag]";
 /** 터치로 스스로 끌어 넘기는 곳(가사). 마우스 끌기는 받는다. */
 const TOUCH_SCROLL = "[data-touch-scroll]";
 
@@ -134,7 +136,8 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
   useLayoutEffect(() => () => publishPlaying(null, false), []);
 
   // 미니 플레이어가 페이지 아래를 가리지 않도록 페이지가 그만큼 아래 여백을 두게 한다(globals.css의 --now-playing-space).
-  useEffect(() => {
+  // 첫 페인트 전에 동기 적용해 시작 시 하단 여백·스크롤 페이드 점프를 막는다.
+  useLayoutEffect(() => {
     const root = document.documentElement;
     root.dataset.nowPlaying = "";
     return () => {
@@ -143,7 +146,7 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
   }, []);
 
   // 펼친 동안은 창 옆의 패널까지 덮는다. 페이지 가운데에 맞춰 둔 것(알림)이 그동안은 창 가운데로 돌아오게 알린다(Toast.module.css).
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.toggleAttribute("data-player-expanded", expanded);
     return () => document.documentElement.removeAttribute("data-player-expanded");
   }, [expanded]);
@@ -262,9 +265,15 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
     if (dragRef.current) finishDrag(dragRef.current, event.timeStamp, true);
     suppressClickUntilRef.current = 0;
     if (!expanded || event.button !== 0 || !event.isPrimary) return;
+    // 상단 제목 표시줄(<header> 또는 상위 56px)에서는 창 드래그(bridge.ts)와 경합하지 않도록 시트 끌기를 시작하지 않는다.
+    if (event.clientY < TITLEBAR_HEIGHT_PX) return;
     if (event.target instanceof Element) {
       if (event.target.closest(NO_DRAG)) return;
       if (event.pointerType !== "mouse" && event.target.closest(TOUCH_SCROLL)) return;
+    }
+    if (event.clientY < TITLEBAR_HEIGHT_PX * 2) {
+      const topbarRect = document.querySelector("header")?.getBoundingClientRect();
+      if (topbarRect && topbarRect.height > 0 && event.clientY < topbarRect.bottom) return;
     }
     // 키가 낮은 창에서 내용을 내려 본 상태면 끌어내리기 대신 스크롤이다.
     if ((scrollRef.current?.scrollTop ?? 0) > 0) return;
@@ -307,8 +316,8 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
     if (elapsed > 0) drag.velocity = (event.clientY - drag.lastY) / elapsed;
     drag.lastY = event.clientY;
     drag.lastTime = event.timeStamp;
-    // 패널 윗변이 손가락을 따라온다.
-    setFold(foldForTop(dy, drag.metrics));
+    // 8px 임계값을 차감해 끌기가 시작되는 순간 시트가 갑자기 8px 점프하지 않게 패널 윗변이 손가락을 따라온다.
+    setFold(foldForTop(Math.max(0, dy - DRAG_SLOP_PX), drag.metrics));
   };
 
   const onPointerEnd = (event: PointerEvent<HTMLDivElement>, cancel: boolean) => {

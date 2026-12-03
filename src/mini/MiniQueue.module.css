@@ -89,6 +89,7 @@ body {
   z-index: 6;
   width: 0.625rem;
   cursor: ew-resize;
+  touch-action: none;
   pointer-events: auto;
 }
 
@@ -197,7 +198,13 @@ body {
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background-color var(--dur-sm) var(--ease-out);
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.queueRow:active {
+  transform: scale(0.985);
 }
 
 .queueItem[data-sep] > .queueRow,
@@ -319,10 +326,85 @@ body {
   }
 }
 
+/* Windows 고대비 테마(forced-colors): 패널 경계·재생 중인 곡 강조·지난 곡·구분선·썸네일을 시스템 색으로 명확히 구분한다. */
 @media (forced-colors: active) {
   .queuePanel {
+    background-color: Canvas;
+    border: 1px solid CanvasText;
+  }
+
+  .queueRow {
+    outline-color: transparent;
+  }
+
+  .queueRow:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .queueRow:hover {
+      outline: 1px solid CanvasText;
+      outline-offset: -1px;
+    }
+  }
+
+  .queueRow[aria-current="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .queueRow[aria-current="true"] .queueRowArtist,
+  .queueRow[aria-current="true"] .queueDuration {
+    color: HighlightText;
+  }
+
+  .queueRow[aria-current="true"]:focus-visible {
+    outline: 2px solid HighlightText;
+    outline-offset: -4px;
+  }
+
+  .queueItem[data-passed] {
+    opacity: 1;
+  }
+
+  .queueItem[data-passed] .queueRow,
+  .queueItem[data-passed] .queueRowArtist,
+  .queueItem[data-passed] .queueDuration {
+    color: GrayText;
+  }
+
+  .queueItem[data-passed]:focus-within .queueRow:not([aria-current="true"]),
+  .queueItem[data-passed]:focus-within .queueRow:not([aria-current="true"]) .queueRowArtist,
+  .queueItem[data-passed]:focus-within .queueRow:not([aria-current="true"]) .queueDuration {
+    color: CanvasText;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .queueItem[data-passed]:hover .queueRow:not([aria-current="true"]),
+    .queueItem[data-passed]:hover .queueRow:not([aria-current="true"]) .queueRowArtist,
+    .queueItem[data-passed]:hover .queueRow:not([aria-current="true"]) .queueDuration {
+      color: CanvasText;
+    }
+  }
+
+  .queueThumbWrap {
     outline: 1px solid CanvasText;
     outline-offset: -1px;
+  }
+
+  .queueSectionDivider::after {
+    forced-color-adjust: none;
+    background-image: none;
+    background-color: CanvasText;
+  }
+
+  .resizeHandle::after {
+    forced-color-adjust: none;
+    background-color: Highlight;
   }
 }
 
@@ -333,5 +415,9 @@ body {
   .queueRow,
   .resizeHandle::after {
     transition: none;
+  }
+
+  .queueRow:active {
+    transform: none;
   }
 }

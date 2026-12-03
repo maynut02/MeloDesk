@@ -394,6 +394,7 @@ export function DialogFooter({
             type="button"
             className={`${button.pill} ${button.primary} ${styles.save}`}
             aria-disabled={disabled || saving || undefined}
+            aria-busy={saving || undefined}
             data-saving={saving || undefined}
             onClick={(event) => {
               if (disabled || saving) return;

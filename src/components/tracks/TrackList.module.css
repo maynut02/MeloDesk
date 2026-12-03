@@ -56,7 +56,14 @@
   content-visibility: auto;
   contain-intrinsic-block-size: auto calc(var(--thumb) + 2 * var(--row-pad));
   overflow-clip-margin: border-box;
-  transition: background-color var(--dur-sm) ease;
+  transition: background-color var(--dur-sm) var(--ease-out);
+}
+
+/* 가상화 창 바깥의 높이를 채우는 투명 스페이서. 레이아웃·페인트를 완전히 격리한다. */
+.spacer {
+  pointer-events: none;
+  visibility: hidden;
+  contain: strict;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -69,7 +76,7 @@
   background-color: var(--glass-hover);
 }
 
-/* 끄는 줄이 지나가면 다른 줄들이 부드럽게 비켜난다. 끄는 줄 자신은 손가락을 바로 따라간다. */
+/* 끄는 줄이 지나가면 다른 줄들이 부드럽게 비켜난다. 끄는 줄 자신은 손가락을 바로 따라가며 살짝 떠오른다. */
 .list[data-dragging] .row {
   will-change: transform;
   transition: transform var(--dur-md) var(--ease-out);
@@ -78,8 +85,12 @@
 .list[data-dragging] .row[data-dragged] {
   z-index: 1;
   background-color: oklch(from var(--surface) calc(l + 0.08) c h / 1);
-  box-shadow: var(--shadow-md);
-  transition: none;
+  box-shadow: var(--shadow-lg);
+  scale: 1.015;
+  transition:
+    scale var(--dur-sm) var(--ease-out),
+    box-shadow var(--dur-sm) var(--ease-out),
+    background-color var(--dur-sm) var(--ease-out);
 }
 
 /*
@@ -102,6 +113,11 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
+  transition: transform var(--dur-xs) var(--ease-out);
+}
+
+.list:not([data-dragging]) .main:active {
+  transform: scale(0.985);
 }
 
 .main:not(:only-child) {
@@ -232,7 +248,62 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .list[data-dragging] .row {
+  .row,
+  .main,
+  .list[data-dragging] .row,
+  .list[data-dragging] .row[data-dragged] {
     transition: none;
+  }
+
+  .list:not([data-dragging]) .main:active {
+    transform: none;
+  }
+
+  .list[data-dragging] .row[data-dragged] {
+    scale: 1;
+  }
+}
+
+@media (forced-colors: active) {
+  .row {
+    outline: 1px solid transparent;
+    outline-offset: -1px;
+  }
+
+  .row:hover {
+    outline-color: Highlight;
+  }
+
+  .row[aria-current="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .row[aria-current="true"] .title,
+  .row[aria-current="true"] .rank {
+    color: Highlight;
+  }
+
+  .list[data-dragging] .row[data-dragged] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid CanvasText;
+    outline-offset: -2px;
+  }
+
+  .main {
+    outline: 1px solid transparent;
+    outline-offset: -2px;
+  }
+
+  .main:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .thumb {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
   }
 }

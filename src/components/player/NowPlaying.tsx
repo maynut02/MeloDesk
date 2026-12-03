@@ -101,23 +101,81 @@ function askFor(queue: Queue, upcoming: readonly Track[]): { from: string; exten
  * - 재생 화면이 아닌 곳에서 열리면(앱을 켰을 때): 듣던 곡을 미니 플레이어로 띄워만 둔다(재생은 누를 때 시작한다).
  * - 재생 화면(/play/영상ID)에서 열리면: 그 곡을 듣던 목록의 지금 곡으로 삼는다(목록에 없으면 지금 곡 다음에 끼운다).
  */
+type InitialBoot = {
+  playId: string | null;
+  queue: Queue;
+  song: Song | null;
+  autoplay: boolean;
+  wantedId: string | null;
+  shownId: string | null;
+  needsFetchId: string | null;
+};
+
+/**
+ * 첫 렌더 전에 localStorage 재생목록과 현재 주소를 동기적으로 읽어 초기 상태를 만든다.
+ * QueueDock이 첫 페인트 이후 1프레임 늦게 나타나 페이지를 336px 미는 CLS를 방지한다.
+ */
+function computeInitialBoot(): InitialBoot {
+  const playId = playVideoId(window.location.pathname);
+  const stored = readStoredQueue();
+
+  if (playId !== null) {
+    const nextQueue = withSelected(stored ?? EMPTY_QUEUE, unknownTrack(playId));
+    const selected = nextQueue.tracks[nextQueue.index];
+    const initialSong =
+      selected && selected.title !== selected.videoId ? previewSong(selected.videoId, selected) : null;
+    return {
+      playId,
+      queue: nextQueue,
+      song: initialSong,
+      autoplay: true,
+      wantedId: playId,
+      shownId: initialSong?.videoId ?? null,
+      needsFetchId: playId,
+    };
+  }
+
+  const track = stored?.tracks[stored.index];
+  if (stored && track) {
+    const initialSong = track.title !== track.videoId ? previewSong(track.videoId, track) : null;
+    return {
+      playId: null,
+      queue: stored,
+      song: initialSong,
+      autoplay: false,
+      wantedId: track.videoId,
+      shownId: initialSong?.videoId ?? null,
+      needsFetchId: track.videoId,
+    };
+  }
+
+  return {
+    playId: null,
+    queue: EMPTY_QUEUE,
+    song: null,
+    autoplay: true,
+    wantedId: null,
+    shownId: null,
+    needsFetchId: null,
+  };
+}
+
 export function NowPlayingProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
   const upNext = useUpNext();
-  const [song, setSong] = useState<Song | null>(null);
+  const [boot] = useState(computeInitialBoot);
+  const [song, setSong] = useState<Song | null>(boot.song);
   /** 주소가 재생 화면(/play/영상ID)인지. 곡이 있을 때만 패널이 덮는다(없는 영상의 404 화면은 덮지 않는다). */
-  const [onPlayPath, setOnPlayPath] = useState(false);
-  const [queue, setQueue] = useState<Queue>(EMPTY_QUEUE);
+  const [onPlayPath, setOnPlayPath] = useState(boot.playId !== null);
+  const [queue, setQueue] = useState<Queue>(boot.queue);
   const [repeat, setRepeat] = useState<RepeatMode>("off");
   /**
    * 플레이어를 만들자마자 재생할지. 되살린 목록을 미니 플레이어로 띄워 둘 때만 끈다(앱을 켠 것만으로 소리가 나지 않게).
    * 곡을 고르면 다시 켠다. 플레이어를 아직 만들기 전에 고른 곡도 바로 재생되게 하려는 것이다.
    */
-  const [autoplay, setAutoplay] = useState(true);
-  /** 처음 주소를 읽었는지. 듣던 목록은 앱을 켠 그때 한 번만 되살린다. */
-  const bootedRef = useRef(false);
+  const [autoplay, setAutoplay] = useState(boot.autoplay);
   /** 동작(play, skip 등)이 읽는 지금 값. 동작은 다시 만들지 않으므로 state 대신 여기서 읽는다. */
-  const queueRef = useRef<Queue>(EMPTY_QUEUE);
+  const queueRef = useRef<Queue>(boot.queue);
   const repeatRef = useRef<RepeatMode>("off");
   /** 지금 곡을 다시 틀어 달라고 한 횟수. 플레이어는 영상 ID가 바뀔 때만 스스로 재생을 시작한다. */
   const [playRequest, setPlayRequest] = useState(0);
@@ -130,9 +188,9 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   /** 자동 재생 곡을 받지 못한 물은 곡과 그때 띄운 곡. 같은 곡을 띄운 동안은 다시 묻지 않고, 곡이 바뀌면 묻는다. */
   const [suggestFailed, setSuggestFailed] = useState<{ from: string; shown: string | null } | null>(null);
   /** 지금 화면에 띄운 곡의 영상 ID */
-  const shownRef = useRef<string | null>(null);
+  const shownRef = useRef<string | null>(boot.shownId);
   /** 지금 재생하려는 영상 ID. 곡 데이터가 늦게 와도 그사이 다른 곡을 골랐으면 버린다. */
-  const wantedRef = useRef<string | null>(null);
+  const wantedRef = useRef<string | null>(boot.wantedId);
   /** 마지막으로 보낸 곡 데이터 요청 번호. 같은 곡을 여러 번 요청하면 마지막 응답만 쓴다. */
   const requestRef = useRef(0);
   /** 접기로 뒤로 가는 중이다. 주소가 바뀌기 전에 한 번 더 접으면 두 번 뒤로 가 아래 페이지까지 지나친다. */
@@ -327,20 +385,13 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
     [commitQueue],
   );
 
-  /**
-   * 저장해 둔 목록을 되살려 듣던 곡을 미니 플레이어로 띄워 둔다. 재생은 시키지 않는다(autoplay).
-   * 제목을 아직 모르는 줄이면 곡 데이터를 받은 뒤에 띄운다.
-   */
-  const restore = useCallback(() => {
-    const stored = readStoredQueue();
-    const track = stored?.tracks[stored.index];
-    if (!stored || !track) return;
-    setAutoplay(false);
-    commitQueue(stored);
-    want(track.videoId);
-    if (track.title !== track.videoId) display(previewSong(track.videoId, track));
-    fetchSong(track.videoId);
-  }, [commitQueue, want, display, fetchSong]);
+  // 첫 렌더에서 동기 복원한 곡의 전체 메타데이터·가사를 마운트 직후 가져온다.
+  useEffect(() => {
+    if (boot.playId !== null && boot.queue.index !== -1) storeQueue(boot.queue);
+    if (boot.needsFetchId !== null && wantedRef.current === boot.needsFetchId) {
+      fetchSong(boot.needsFetchId);
+    }
+  }, [boot, fetchSong]);
 
   const play = useCallback((videoId: string, preview?: SongPreview) => startNewQueue([trackOf(videoId, preview)], 0), [startNewQueue]);
 
@@ -504,16 +555,10 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
 
   const onLocation = useCallback(
     (pathname: string) => {
-      const first = !bootedRef.current;
-      bootedRef.current = true;
       collapsingRef.current = false;
       const videoId = playVideoId(pathname);
       setOnPlayPath(videoId !== null);
-      if (videoId === null) {
-        // 앱이 재생 화면이 아닌 곳에서 열렸다. 듣던 목록이 있으면 되살린다.
-        if (first && queueRef.current.index === -1) restore();
-        return;
-      }
+      if (videoId === null) return;
       // 뒤로·앞으로 가기로 다른 곡의 재생 화면 항목에 오면 그 곡을 튼다.
       if (wantedRef.current !== videoId) {
         want(videoId);
@@ -521,7 +566,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
         fetchSong(videoId);
       }
     },
-    [want, enter, restore, fetchSong],
+    [want, enter, fetchSong],
   );
 
   const expand = useCallback(() => {

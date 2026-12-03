@@ -36,6 +36,9 @@ export function useMenu(focusSelector = '[role^="menuitem"]'): MenuState {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       // 하위 메뉴가 Escape로 자기만 닫았으면(preventDefault) 메뉴는 그대로 둔다. 한글 조합을 취소하는 Escape도 건드리지 않는다.
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      // Escape를 여기서 소비해 아래 깔린 재생 서랍·가사 화면까지 동시에 닫히지 않게 한다.
+      event.preventDefault();
+      event.stopPropagation();
       setOpen(false);
       buttonRef.current?.focus();
     };

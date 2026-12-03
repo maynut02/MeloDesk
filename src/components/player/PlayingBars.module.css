@@ -82,3 +82,17 @@
     will-change: auto;
   }
 }
+
+@media (forced-colors: active) {
+  .bars {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .bar::after {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+}

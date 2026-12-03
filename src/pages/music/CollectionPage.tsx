@@ -18,13 +18,14 @@ import pillLink from "@/components/PillLink.module.css";
 import { Backdrop } from "@/components/player/Backdrop";
 import { useNowPlaying, useQueue } from "@/components/player/nowPlayingContext";
 import scrollFade from "@/components/ScrollFade.module.css";
+import skeleton from "@/components/Skeleton.module.css";
 import { PANEL_PAD_REM, type MenuOrigin } from "@/components/topbar/floatingPlace";
 import { useMorphDuration } from "@/components/topbar/morphDuration";
 import { revealOrder } from "@/components/topbar/reveal";
 import topbar from "@/components/topbar/TopBar.module.css";
 import { useFloating } from "@/components/topbar/useFloating";
 import { useMenu } from "@/components/topbar/useMenu";
-import { SkeletonRows } from "@/components/tracks/SkeletonRows";
+import { SkeletonRows, useContentFade } from "@/components/tracks/SkeletonRows";
 import { TrackList } from "@/components/tracks/TrackList";
 import { TrackMenu, type TrackMenuHandle } from "@/components/tracks/TrackMenu";
 import controls from "@/components/tracks/controls.module.css";
@@ -101,6 +102,7 @@ function CollectionView({ kind, id }: Props) {
   const loaded = useLoaded(kind === "album" ? loadAlbum : loadPlaylist, id, revision);
   const [deleted, setDeleted] = useState(false);
   useEffect(() => () => setDeleted(false), []);
+  const contentFadeRef = useContentFade(loaded.state === "loading", loaded.state === "ready" && !deleted);
 
   usePageTitle(loaded.state === "ready" && loaded.value.title ? loaded.value.title : KIND_NAMES[kind]);
 
@@ -109,11 +111,16 @@ function CollectionView({ kind, id }: Props) {
     return (
       <div aria-busy="true" aria-label="불러오는 중">
         <div className={styles.headerSkeleton} aria-hidden="true">
-          <span className={styles.coverSkeleton} />
+          <span className={`${skeleton.block} ${styles.coverSkeleton}`} />
           <div className={styles.infoSkeleton}>
-            <span className={`${styles.lineSkeleton} ${styles.titleSkeleton}`} />
-            <span className={`${styles.lineSkeleton} ${styles.metaSkeleton}`} />
-            <span className={styles.actionsSkeleton} />
+            <span className={`${skeleton.block} ${styles.lineSkeleton} ${styles.titleSkeleton}`} />
+            <span className={`${skeleton.block} ${skeleton.subtle} ${styles.lineSkeleton} ${styles.metaSkeleton}`} />
+            <span className={`${skeleton.block} ${skeleton.subtle} ${styles.lineSkeleton} ${styles.metaSkeletonShort}`} />
+            <div className={styles.actionsSkeleton}>
+              <span className={`${skeleton.block} ${styles.actionPillPrimary}`} />
+              <span className={`${skeleton.block} ${skeleton.subtle} ${styles.actionPillMiddle}`} />
+              <span className={`${skeleton.block} ${skeleton.subtle} ${styles.actionPillEnd}`} />
+            </div>
           </div>
         </div>
         <SkeletonRows count={6} />
@@ -136,7 +143,11 @@ function CollectionView({ kind, id }: Props) {
       </div>
     );
   }
-  return <Found collection={loaded.value} onDelete={() => setDeleted(true)} />;
+  return (
+    <div ref={contentFadeRef}>
+      <Found collection={loaded.value} onDelete={() => setDeleted(true)} />
+    </div>
+  );
 }
 
 function Found({ collection, onDelete }: { collection: MusicCollection; onDelete: () => void }) {

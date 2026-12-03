@@ -38,6 +38,12 @@
   outline: var(--focus-ring);
 }
 
+.link:active::before {
+  opacity: 1;
+  background-color: var(--glass-hover);
+  transform: scale(0.97);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .link:hover {
     color: var(--fg);
@@ -57,7 +63,38 @@
 
   .link::before,
   .link:hover::before,
+  .link:active::before,
   .link:focus-visible::before {
     transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .link {
+    color: LinkText;
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
+  }
+
+  .link::before {
+    background-color: transparent;
+    border: 1px solid transparent;
+  }
+
+  .link:hover::before,
+  .link:active::before {
+    opacity: 1;
+    border-color: LinkText;
+  }
+
+  .link:focus-visible {
+    color: LinkText;
+  }
+
+  .link:focus-visible::before {
+    opacity: 1;
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
   }
 }

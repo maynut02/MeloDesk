@@ -181,7 +181,7 @@ export const NavMenu = memo(function NavMenu({ current, compact = false }: Props
       <button
         ref={buttonRef}
         type="button"
-        className={`${button.icon} ${button.filled} ${button.muted} ${styles.menuButton}`}
+        className={`${button.icon} ${button.filled} ${button.muted} ${styles.menuButton} ${styles.navButton}`}
         aria-label="메뉴"
         data-tooltip=""
         aria-haspopup={docking ? undefined : "menu"}

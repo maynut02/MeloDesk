@@ -87,8 +87,35 @@
   font-weight: 600;
   cursor: pointer;
   transition:
-    background-color var(--dur-sm) ease,
-    color var(--dur-sm) ease;
+    background-color var(--dur-sm) var(--ease-out),
+    color var(--dur-sm) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.chip:active {
+  transform: scale(0.97);
+}
+
+.chips[data-dragging] .chip:active {
+  transform: none;
+}
+
+/* 초기 로딩 중 칩 줄 자리(2.25rem 높이 + 1.5rem 아래 여백 = 60px)를 유지해 선반 점프를 막는다. */
+.chipsSkeleton {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.5rem;
+  margin-bottom: 1.5rem;
+  padding: 0 var(--row-pad);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to right in oklab, #000 0, #000 calc(100% - 2.5rem), transparent 100%);
+  mask-image: linear-gradient(to right in oklab, #000 0, #000 calc(100% - 2.5rem), transparent 100%);
+}
+
+.chipSkeleton {
+  flex: none;
+  height: 2.25rem;
+  border-radius: 999px;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -159,8 +186,8 @@
   font: inherit;
   font-size: var(--text-meta);
   transition:
-    background-color var(--dur-sm) ease,
-    box-shadow var(--dur-sm) ease;
+    background-color var(--dur-sm) var(--ease-out),
+    box-shadow var(--dur-sm) var(--ease-out);
 }
 
 .filterInput::placeholder {
@@ -199,5 +226,52 @@
   .chip,
   .filterInput {
     transition: none;
+  }
+
+  .chip:active {
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .chip {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+
+  .chip:hover,
+  .chip:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .chipActive,
+  .chip[aria-selected="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .chipActive:focus-visible,
+  .chip[aria-selected="true"]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  .filterInput {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+
+  .filterInput:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .chipsSkeleton {
+    -webkit-mask-image: none;
+    mask-image: none;
   }
 }

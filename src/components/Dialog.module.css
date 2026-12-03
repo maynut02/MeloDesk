@@ -295,8 +295,9 @@
 /* 저장 버튼 옆에 생기는 취소는 패널이 펼쳐진 뒤에 나타난다. 버튼의 전환(Button.module.css)을 바꾸므로 부모를 붙여 쓴다. */
 .actions .cancel {
   transition:
-    background-color var(--dur-sm) ease,
-    opacity var(--dur-md) ease var(--dur-xs);
+    background-color var(--dur-sm) var(--ease-out),
+    opacity var(--dur-md) var(--ease-out) var(--dur-xs),
+    transform var(--dur-xs) var(--ease-out);
 }
 
 @starting-style {
@@ -394,5 +395,55 @@
     .dialog[open] {
       transform: none;
     }
+  }
+}
+
+@media (forced-colors: active) {
+  .dialog {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+    background-color: Canvas;
+    color: CanvasText;
+    box-shadow: none;
+  }
+
+  .dialog::before {
+    background-color: Canvas;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .closeAnchor > .closePanel,
+  .saveAnchor > .savePanel {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+    background-color: Canvas;
+    color: CanvasText;
+    box-shadow: none;
+  }
+
+  .textareaBox {
+    border: 1px solid ButtonBorder;
+    background-color: Field;
+    color: FieldText;
+  }
+
+  .textareaBox:focus-within {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    box-shadow: none;
+  }
+
+  .save[data-saving] {
+    forced-color-adjust: none;
+    border-color: ButtonBorder;
+    background-color: ButtonFace;
+    color: GrayText;
+  }
+
+  .saveError {
+    color: CanvasText;
+    font-weight: 700;
   }
 }

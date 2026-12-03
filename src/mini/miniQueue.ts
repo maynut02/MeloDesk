@@ -17,6 +17,4 @@ export type MiniQueueEvent = {
 
 export const MINI_QUEUE_STATE_EVENT = "mini:queueState";
 
-export function prefersReducedMotion(): boolean {
-  return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
+export { prefersReducedMotion } from "@/lib/motion";

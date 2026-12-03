@@ -9,7 +9,8 @@ import { Backdrop } from "@/components/player/Backdrop";
 import { useNowPlaying } from "@/components/player/nowPlayingContext";
 import scrollFade from "@/components/ScrollFade.module.css";
 import { Section, SECTION_ROWS, SectionMore } from "@/components/Section";
-import { SkeletonRows } from "@/components/tracks/SkeletonRows";
+import skeleton from "@/components/Skeleton.module.css";
+import { SkeletonRows, useContentFade } from "@/components/tracks/SkeletonRows";
 import { SongRows } from "@/components/tracks/SongRows";
 import { api } from "@/lib/api";
 import { loadCollection, useAccountEpoch } from "@/lib/library";
@@ -19,7 +20,7 @@ import { SEARCH_PAGE_SIZE, type SongSearchPage } from "@/lib/song";
 import { usePageTitle } from "@/lib/title";
 import { showToast } from "@/lib/toast";
 import { useHorizontalDrag } from "@/lib/useDragScroll";
-import { useLoaded } from "@/lib/useLoaded";
+import { useLoaded, type Loaded } from "@/lib/useLoaded";
 import { smallThumbnailUrl } from "@/lib/youtube";
 import { Link, useRouter } from "@/router";
 import { SearchResultList } from "./SearchResultList";
@@ -77,24 +78,23 @@ function Results({ query, songsOnly }: Props) {
   const first = useLoaded(loadFirstPage, query);
   // songsOnly 화면에서는 동영상·아티스트·앨범·플레이리스트를 쓰지 않으므로 불필요한 music:search IPC를 보내지 않는다.
   const music = useLoaded(loadMusic, songsOnly ? "" : query);
+  const songsOnlyFadeRef = useContentFade(first.state === "loading", songsOnly && first.state === "ready");
 
-  if (first.state === "loading") return <ResultsSkeleton />;
-  if (first.state === "failed") {
-    return (
-      <div className={styles.errorBox}>
-        <p className={styles.message}>일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.</p>
-        <button type="button" className={`${button.pill} ${button.quiet}`} onClick={first.retry}>
-          <RefreshIcon />
-          다시 시도
-        </button>
-      </div>
-    );
-  }
   if (songsOnly) {
     return (
       <>
         <h1 className={styles.heading}>‘{query}’ 노래</h1>
-        <SearchResultList key={query} query={query} initial={first.value} />
+        {first.state === "loading" ? (
+          <div aria-busy="true" aria-label="검색 중">
+            <SkeletonRows count={6} />
+          </div>
+        ) : first.state === "failed" ? (
+          <SearchError onRetry={first.retry} />
+        ) : (
+          <div ref={songsOnlyFadeRef}>
+            <SearchResultList key={query} query={query} initial={first.value} />
+          </div>
+        )}
       </>
     );
   }
@@ -122,95 +122,153 @@ function Results({ query, songsOnly }: Props) {
           </button>
         ))}
       </div>
-      <FilteredResults
-        query={query}
-        filter={filter}
-        songs={first.value}
-        music={music.state === "ready" ? music.value : null}
-        musicLoading={music.state === "loading"}
-      />
+      <FilteredResults query={query} filter={filter} first={first} music={music} />
     </>
+  );
+}
+
+function SearchError({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className={styles.errorBox}>
+      <p className={styles.message}>일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.</p>
+      <button type="button" className={`${button.pill} ${button.quiet}`} onClick={onRetry}>
+        <RefreshIcon />
+        다시 시도
+      </button>
+    </div>
   );
 }
 
 function FilteredResults({
   query,
   filter,
-  songs,
+  first,
   music,
-  musicLoading,
 }: {
   query: string;
   filter: SearchFilter;
-  songs: SongSearchPage;
-  music: MusicSearch | null;
-  musicLoading: boolean;
+  first: Loaded<SongSearchPage>;
+  music: Loaded<MusicSearch | null>;
 }) {
+  const songs = first.state === "ready" ? first.value : null;
+  const musicValue = music.state === "ready" ? music.value : null;
+  const musicLoading = music.state === "loading";
+  // 전체 탭에서는 songs와 music(상위 결과 포함)이 모두 끝날 때까지 통합 스켈레톤을 유지해,
+  // 노래 목록이 먼저 뜬 뒤 TopResultCard 삽입으로 200~450px 밀려 오클릭되는 CLS를 막는다.
+  const allLoading = first.state === "loading" || musicLoading;
+  const allReady = filter === "all" && first.state === "ready" && !musicLoading;
+  const allFadeRef = useContentFade(filter === "all" && allLoading, allReady);
+
   const topSongs = useMemo<SongSearchPage>(
-    () => ({ results: songs.results.slice(0, SECTION_ROWS), hasMore: false }),
-    [songs.results],
+    () => ({ results: songs ? songs.results.slice(0, SECTION_ROWS) : [], hasMore: false }),
+    [songs],
   );
-  const topVideos = useMemo(() => (music ? music.videos.slice(0, SECTION_ROWS) : []), [music]);
+  const topVideos = useMemo(() => (musicValue ? musicValue.videos.slice(0, SECTION_ROWS) : []), [musicValue]);
 
   if (filter === "songs") {
-    return <SearchResultList key={query} query={query} initial={songs} />;
+    if (first.state === "loading") {
+      return (
+        <div aria-busy="true" aria-label="검색 중">
+          <SkeletonRows count={6} />
+        </div>
+      );
+    }
+    if (first.state === "failed") return <SearchError onRetry={first.retry} />;
+    return <SearchResultList key={query} query={query} initial={first.value} />;
   }
 
   if (filter === "videos") {
-    if (musicLoading) return <SkeletonRows count={6} />;
-    const videos = music?.videos ?? [];
+    if (musicLoading) {
+      return (
+        <div aria-busy="true" aria-label="검색 중">
+          <SkeletonRows count={6} />
+        </div>
+      );
+    }
+    if (music.state === "failed") return <SearchError onRetry={music.retry} />;
+    const videos = musicValue?.videos ?? [];
     if (videos.length === 0) return <p className={styles.message}>동영상 검색 결과가 없습니다.</p>;
     return <SongRows tracks={videos} label={`‘${query}’ 동영상`} />;
   }
 
   if (filter === "artists") {
-    if (musicLoading) return <ShelfSkeleton />;
-    const artists = music?.artists ?? [];
+    if (musicLoading) {
+      return (
+        <div aria-busy="true" aria-label="검색 중">
+          <ShelfSkeleton grid round headingWidth="6.5rem" />
+        </div>
+      );
+    }
+    if (music.state === "failed") return <SearchError onRetry={music.retry} />;
+    const artists = musicValue?.artists ?? [];
     if (artists.length === 0) return <p className={styles.message}>아티스트 검색 결과가 없습니다.</p>;
     return <Shelf title="아티스트" cards={artists} grid />;
   }
 
   if (filter === "albums") {
-    if (musicLoading) return <ShelfSkeleton />;
-    const albums = music?.albums ?? [];
+    if (musicLoading) {
+      return (
+        <div aria-busy="true" aria-label="검색 중">
+          <ShelfSkeleton grid headingWidth="5.5rem" />
+        </div>
+      );
+    }
+    if (music.state === "failed") return <SearchError onRetry={music.retry} />;
+    const albums = musicValue?.albums ?? [];
     if (albums.length === 0) return <p className={styles.message}>앨범 검색 결과가 없습니다.</p>;
     return <Shelf title="앨범" cards={albums} grid />;
   }
 
   if (filter === "playlists") {
-    if (musicLoading) return <ShelfSkeleton />;
-    const playlists = music?.playlists ?? [];
+    if (musicLoading) {
+      return (
+        <div aria-busy="true" aria-label="검색 중">
+          <ShelfSkeleton grid headingWidth="8rem" />
+        </div>
+      );
+    }
+    if (music.state === "failed") return <SearchError onRetry={music.retry} />;
+    const playlists = musicValue?.playlists ?? [];
     if (playlists.length === 0) return <p className={styles.message}>플레이리스트 검색 결과가 없습니다.</p>;
     return <Shelf title="플레이리스트" cards={playlists} grid />;
   }
 
+  if (first.state === "failed") {
+    return (
+      <SearchError
+        onRetry={() => {
+          first.retry();
+          if (music.state === "failed") music.retry();
+        }}
+      />
+    );
+  }
+
+  if (allLoading || !songs) return <AllResultsSkeleton />;
+
   const { results, hasMore } = songs;
   return (
-    <>
-      {music?.topResult ? <TopResultCard top={music.topResult} /> : null}
+    <div ref={allFadeRef}>
+      {musicValue?.topResult ? <TopResultCard top={musicValue.topResult} /> : null}
       <Section
         title="노래"
         action={results.length > SECTION_ROWS || hasMore ? <SectionMore title="노래" href={songSearchHref(query)} /> : undefined}
       >
         <SearchResultList key={query} query={query} initial={topSongs} />
       </Section>
-      {musicLoading ? (
-        <div className={styles.others} aria-busy="true" aria-label="검색 중">
-          <ShelfSkeleton />
-        </div>
-      ) : music ? (
+      {musicValue ? (
         <>
           {topVideos.length > 0 ? (
             <Section title="동영상">
               <SongRows tracks={topVideos} label={`‘${query}’ 동영상`} />
             </Section>
           ) : null}
-          {music.artists.length > 0 ? <Shelf title="아티스트" cards={music.artists} /> : null}
-          {music.albums.length > 0 ? <Shelf title="앨범" cards={music.albums} /> : null}
-          {music.playlists.length > 0 ? <Shelf title="플레이리스트" cards={music.playlists} /> : null}
+          {musicValue.artists.length > 0 ? <Shelf title="아티스트" cards={musicValue.artists} /> : null}
+          {musicValue.albums.length > 0 ? <Shelf title="앨범" cards={musicValue.albums} /> : null}
+          {musicValue.playlists.length > 0 ? <Shelf title="플레이리스트" cards={musicValue.playlists} /> : null}
         </>
       ) : null}
-    </>
+    </div>
   );
 }
 
@@ -316,11 +374,36 @@ function TopResultCard({ top }: { top: MusicTopResult }) {
   );
 }
 
-function ResultsSkeleton() {
+function AllResultsSkeleton() {
   return (
     <div aria-busy="true" aria-label="검색 중">
-      <span className={`${styles.skeleton} ${styles.headingSkeleton}`} />
-      <SkeletonRows count={6} />
+      <div className={styles.skeletonSection} aria-hidden="true">
+        <div className={styles.sectionTopSkeleton}>
+          <span className={`${skeleton.block} ${styles.sectionHeadingSkeleton}`} />
+        </div>
+        <div className={styles.topResultSkeleton}>
+          <div className={styles.topHero}>
+            <span className={`${skeleton.block} ${styles.topCoverSkeleton}`} />
+            <div className={styles.topMeta}>
+              <span className={`${skeleton.block} ${styles.topTitleSkeleton}`} />
+              <span className={`${skeleton.block} ${skeleton.subtle} ${styles.topSubtitleSkeleton}`} />
+              <div className={styles.topActionsSkeleton}>
+                <span className={`${skeleton.block} ${styles.topActionPrimary}`} />
+                <span className={`${skeleton.block} ${skeleton.subtle} ${styles.topActionSecondary}`} />
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div className={styles.skeletonSection} aria-hidden="true">
+        <div className={styles.sectionTopSkeleton}>
+          <span className={`${skeleton.block} ${styles.sectionHeadingSkeleton}`} style={{ width: "4.5rem" }} />
+        </div>
+        <SkeletonRows count={SECTION_ROWS} />
+      </div>
+      <div className={styles.others}>
+        <ShelfSkeleton headingWidth="7rem" variant={1} />
+      </div>
     </div>
   );
 }

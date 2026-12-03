@@ -254,4 +254,12 @@
 
     transition: none;
   }
+
+  .root :is(.sheet, .full, .mini),
+  .root[data-expanded] :is(.sheet, .full, .mini),
+  .root:not([data-expanded]) .full,
+  .root:not([data-expanded], [data-dragging]) .mini,
+  .root[data-expanded]:not([data-dragging]) .mini {
+    transition: none;
+  }
 }

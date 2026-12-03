@@ -3,7 +3,7 @@ import button from "@/components/Button.module.css";
 import { RefreshIcon } from "@/components/icons";
 import { ConnectNotice } from "@/components/music/ConnectNotice";
 import { Section } from "@/components/Section";
-import { SkeletonRows } from "@/components/tracks/SkeletonRows";
+import { SkeletonRows, useContentFade } from "@/components/tracks/SkeletonRows";
 import { SongRows } from "@/components/tracks/SongRows";
 import { useAccountStatus } from "@/lib/account";
 import { api } from "@/lib/api";
@@ -52,6 +52,7 @@ function Sections() {
   // 기록에서 지우면(계정의 것을 고치면) 새로 받는다. 이 화면으로 돌아올 때도 새로 받는다(useLoaded).
   const revision = useLibraryRevision();
   const loaded = useLoaded(loadHistory, "", revision);
+  const contentFadeRef = useContentFade(loaded.state === "loading", loaded.state === "ready");
   /** 여기서 지운 줄의 표. 새로 받기 전에도 그 줄이 바로 사라지게 한다. */
   const [removed, setRemoved] = useState<ReadonlySet<string>>(EMPTY_REMOVED);
 
@@ -96,9 +97,13 @@ function Sections() {
   if (!sections || sections.length === 0) {
     return <p className={page.message}>재생 기록이 없습니다. 재생한 곡이 여기에 표시됩니다.</p>;
   }
-  return sections.map((section) => (
-    <Section key={section.title} title={section.title}>
-      <SongRows tracks={section.tracks} label={`재생 기록: ${section.title}`} onRemoveFromHistory={remove} />
-    </Section>
-  ));
+  return (
+    <div ref={contentFadeRef}>
+      {sections.map((section) => (
+        <Section key={section.title} title={section.title}>
+          <SongRows tracks={section.tracks} label={`재생 기록: ${section.title}`} onRemoveFromHistory={remove} />
+        </Section>
+      ))}
+    </div>
+  );
 }

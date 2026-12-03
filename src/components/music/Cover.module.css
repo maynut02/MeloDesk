@@ -23,3 +23,10 @@
   min-height: 0;
   object-fit: cover;
 }
+
+@media (forced-colors: active) {
+  .cover {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+}

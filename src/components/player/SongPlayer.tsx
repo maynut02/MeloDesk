@@ -21,6 +21,7 @@ import { LikeButton } from "@/components/tracks/LikeButton";
 import { api } from "@/lib/api";
 import { locate, nextLyricCueMs } from "@/lib/lyrics";
 import { markLyricsSaved } from "@/lib/lyricsPresence";
+import { prefersReducedMotion } from "@/lib/motion";
 import type { BackdropColors } from "@/lib/palette";
 import { useNarrowPlayer } from "@/lib/sidePanels";
 import type { LyricLine, Song } from "@/lib/song";
@@ -56,8 +57,15 @@ const DRAWER_TABS: readonly TabOption<DrawerTab>[] = [
   { value: "related", label: "관련 항목" },
 ];
 
-const FLIP_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+const FLIP_EASING = "cubic-bezier(0.23, 1, 0.32, 1)";
 const FLIP_DURATION_MS = 420;
+
+type ClosingBox = {
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+};
 
 const loadRelated = (videoId: string) => api.related(videoId);
 
@@ -346,10 +354,15 @@ export const SongPlayer = memo(function SongPlayer({
   const tabsId = useId();
   const narrow = useNarrowPlayer();
   const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [lyricsClosingBox, setLyricsClosingBox] = useState<ClosingBox | null>(null);
   const [lyricsFadeIn, setLyricsFadeIn] = useState(false);
   if ((!active || !narrow || drawerOpen) && lyricsOpen) {
     setLyricsOpen(false);
   }
+  if ((!active || !narrow || drawerOpen || lyricsOpen) && lyricsClosingBox !== null) {
+    setLyricsClosingBox(null);
+  }
+  const lyricsClosing = lyricsClosingBox !== null;
   const compact = drawerOpen || (narrow && lyricsOpen);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("queue");
   const [drawerEnter, setDrawerEnter] = useState<"forward" | "back">();
@@ -367,6 +380,7 @@ export const SongPlayer = memo(function SongPlayer({
   if (shownVideoId !== song.videoId) {
     setShownVideoId(song.videoId);
     setShowTranslation(true);
+    if (lyricsClosingBox !== null) setLyricsClosingBox(null);
   }
   const hasTranslation = useMemo(() => song.lines.some((line) => line.translation), [song.lines]);
   const toggleTranslation = useCallback(() => setShowTranslation((value) => !value), []);
@@ -386,6 +400,7 @@ export const SongPlayer = memo(function SongPlayer({
   // 상단 4요소 GPU FLIP: 앨범아트·제목/아티스트·진행 막대·재생 버튼이 한 몸처럼 함께 이동·모핑한다.
   // 좁은 창에서 1줄 가사를 여닫을 때는 현재 가사 줄도 같은 타이밍으로 이어서 펼치거나 되돌린다.
   // 하단 음량·재생목록 줄(.extras)은 그리드 변형 및 FLIP 합성층에서 완전히 분리해 WebView2에서도 절대 가려지거나 사라지지 않게 둔다.
+  const sideRef = useRef<HTMLElement>(null);
   const artRef = useRef<HTMLDivElement>(null);
   const metaRef = useRef<HTMLDivElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
@@ -402,6 +417,13 @@ export const SongPlayer = memo(function SongPlayer({
 
   const captureFlip = useCallback(() => {
     const artNode = artRef.current;
+    const artRect = artNode?.getBoundingClientRect() ?? null;
+    const rawArtRadius = artNode ? parseFloat(getComputedStyle(artNode).borderTopLeftRadius) || 0 : 0;
+    // 진행 중인 FLIP을 중단하고 재실행할 때 getComputedStyle의 borderRadius는 scale 보정된 로컬 좌표 값이므로,
+    // 현재 화면 표시 배율(artRect.width / offsetWidth)을 곱해 실제 화면 반지름으로 정규화해 이중 보정을 막는다.
+    const artScaleX = artNode && artRect && artNode.offsetWidth > 0 ? artRect.width / artNode.offsetWidth : 1;
+    const visualArtRadius =
+      artRect && artRect.width > 0 ? Math.min(artRect.width / 2, Math.max(0, rawArtRadius * artScaleX)) : rawArtRadius;
     const teaserNode = teaserRef.current;
     const lyricsDrawerNode = lyricsDrawerRef.current;
     const activeLyricTextNode = findAnchorLyricTextEl(lyricsDrawerNode);
@@ -415,8 +437,8 @@ export const SongPlayer = memo(function SongPlayer({
         ? activeLyricTextRect
         : null;
     prevRectsRef.current = {
-      art: artNode?.getBoundingClientRect() ?? null,
-      artRadius: artNode ? parseFloat(getComputedStyle(artNode).borderTopLeftRadius) || 0 : 0,
+      art: artRect,
+      artRadius: visualArtRadius,
       meta: metaRef.current?.getBoundingClientRect() ?? null,
       progress: progressRef.current?.getBoundingClientRect() ?? null,
       buttons: buttonsRef.current?.getBoundingClientRect() ?? null,
@@ -426,6 +448,25 @@ export const SongPlayer = memo(function SongPlayer({
     };
   }, []);
 
+  const startCloseLyrics = useCallback(() => {
+    setLyricsFadeIn(false);
+    captureFlip();
+    const sideRect = sideRef.current?.getBoundingClientRect();
+    const drawerRect = lyricsDrawerRef.current?.getBoundingClientRect();
+    const reduceMotion = prefersReducedMotion();
+    if (!reduceMotion && sideRect && drawerRect && drawerRect.width > 0 && drawerRect.height > 0) {
+      setLyricsClosingBox({
+        top: drawerRect.top - sideRect.top,
+        left: drawerRect.left - sideRect.left,
+        width: drawerRect.width,
+        height: drawerRect.height,
+      });
+    } else {
+      setLyricsClosingBox(null);
+    }
+    setLyricsOpen(false);
+  }, [captureFlip]);
+
   const toggleDrawer = useCallback(() => {
     if (!active) {
       onToggleQueue();
@@ -433,11 +474,13 @@ export const SongPlayer = memo(function SongPlayer({
     }
     if (narrow && lyricsOpen) {
       // 가사 → 재생목록 전환: 상단 컴팩트 바가 유지되므로 FLIP 없이 내용만 교체한다.
+      setLyricsClosingBox(null);
       setLyricsFadeIn(false);
       setLyricsOpen(false);
       onToggleDrawer();
       return;
     }
+    setLyricsClosingBox(null);
     captureFlip();
     onToggleDrawer();
   }, [active, narrow, lyricsOpen, captureFlip, onToggleDrawer, onToggleQueue]);
@@ -446,26 +489,30 @@ export const SongPlayer = memo(function SongPlayer({
     if (!active || !narrow) return;
     if (drawerOpen) {
       // 재생목록 → 가사 전환: 상단 컴팩트 바가 유지되므로 FLIP 없이 부드러운 페이드로 교체한다.
+      setLyricsClosingBox(null);
       setLyricsFadeIn(true);
       onToggleDrawer();
       setLyricsOpen(true);
       return;
     }
+    if (lyricsOpen) {
+      startCloseLyrics();
+      return;
+    }
+    setLyricsClosingBox(null);
     setLyricsFadeIn(false);
     captureFlip();
-    setLyricsOpen((value) => !value);
-  }, [active, narrow, drawerOpen, captureFlip, onToggleDrawer]);
+    setLyricsOpen(true);
+  }, [active, narrow, drawerOpen, lyricsOpen, captureFlip, onToggleDrawer, startCloseLyrics]);
 
   const closeCompact = useCallback(() => {
     if (drawerOpen) {
       captureFlip();
       onToggleDrawer();
     } else if (narrow && lyricsOpen) {
-      setLyricsFadeIn(false);
-      captureFlip();
-      setLyricsOpen(false);
+      startCloseLyrics();
     }
-  }, [drawerOpen, narrow, lyricsOpen, captureFlip, onToggleDrawer]);
+  }, [drawerOpen, narrow, lyricsOpen, captureFlip, onToggleDrawer, startCloseLyrics]);
 
   useLayoutEffect(() => {
     const snap = prevRectsRef.current;
@@ -473,7 +520,7 @@ export const SongPlayer = memo(function SongPlayer({
     for (const anim of animsRef.current) anim.cancel();
     animsRef.current = [];
     if (!snap || !active) return;
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (prefersReducedMotion()) return;
 
     const run = (
       node: HTMLElement | null,
@@ -556,10 +603,59 @@ export const SongPlayer = memo(function SongPlayer({
       }
     }
 
-    // 전체 가사 → 1~2줄 가사 접힘: 보고 있던 현재 줄의 글자가 아래 미리보기 글자 자리로 부드럽게 내려앉는다.
+    // 전체 가사 → 1~2줄 가사 접힘: 보고 있던 현재 줄은 아래 미리보기 자리로 내려앉고,
+    // 전체 가사 서랍은 펼침의 대칭 역재생(clipPath 수렴 + 페이드 + 수직 추종)으로 닫힌다.
     if (!compact && snap.activeLyricText && teaserRef.current) {
-      const teaserTextEl = teaserRef.current.firstElementChild as HTMLElement | null;
-      run(teaserTextEl ?? teaserRef.current, snap.activeLyricText, "translate");
+      const teaserTextEl = (teaserRef.current.firstElementChild as HTMLElement | null) ?? teaserRef.current;
+      run(teaserTextEl, snap.activeLyricText, "translate");
+      const teaserFade = teaserTextEl.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: 180,
+        easing: FLIP_EASING,
+        fill: "backwards",
+      });
+      teaserFade.onfinish = () => teaserFade.cancel();
+      animsRef.current.push(teaserFade);
+    }
+
+    if (!compact && lyricsDrawerRef.current?.hasAttribute("data-closing")) {
+      const drawerEl = lyricsDrawerRef.current;
+      const innerEl = lyricsInnerRef.current;
+      const teaserEl = teaserRef.current;
+      const drawerRect = drawerEl.getBoundingClientRect();
+      const teaserRect = teaserEl?.getBoundingClientRect() ?? null;
+      const teaserTextRect = teaserEl?.firstElementChild?.getBoundingClientRect() ?? teaserRect;
+      if (drawerRect.height > 0 && teaserRect && teaserRect.height > 0) {
+        const clipTop = Math.max(0, Math.min(drawerRect.height - 1, teaserRect.top - drawerRect.top));
+        const clipBottom = Math.max(0, Math.min(drawerRect.height - clipTop - 1, drawerRect.bottom - teaserRect.bottom));
+        const closeDuration = Math.round(FLIP_DURATION_MS * 0.72);
+        const clipAnim = drawerEl.animate(
+          [
+            { clipPath: "inset(0px 0px 0px 0px)", opacity: 1 },
+            { clipPath: `inset(${clipTop}px 0px ${clipBottom}px 0px)`, opacity: 0 },
+          ],
+          { duration: closeDuration, easing: FLIP_EASING, fill: "forwards" },
+        );
+        clipAnim.onfinish = () => {
+          clipAnim.cancel();
+          setLyricsClosingBox(null);
+        };
+        animsRef.current.push(clipAnim);
+
+        if (innerEl && snap.activeLyricText && teaserTextRect) {
+          const dy = teaserTextRect.top - snap.activeLyricText.top;
+          if (Math.abs(dy) >= 1) {
+            const slideAnim = innerEl.animate([{ transform: "none" }, { transform: `translateY(${dy}px)` }], {
+              duration: closeDuration,
+              easing: FLIP_EASING,
+              fill: "forwards",
+            });
+            slideAnim.onfinish = () => slideAnim.cancel();
+            animsRef.current.push(slideAnim);
+          }
+        }
+      } else {
+        setLyricsClosingBox(null);
+      }
     }
 
     // 서랍·가사 모드를 닫아 전체 플레이어로 돌아올 때, 보조 요소(좋아요·메뉴·시간·번역·반복)는 이동 중반에 자연스럽게 떠오른다.
@@ -666,11 +762,13 @@ export const SongPlayer = memo(function SongPlayer({
     song.lines.length > 0 ? (
       song.lyricsSynced ? (
         <LyricsView
+          key={song.videoId}
           lines={song.lines}
           clock={clock}
           showTranslation={showTranslation && hasTranslation}
           onSeek={player.seek}
-          active={active}
+          active={active && !lyricsClosing}
+          playing={player.advancing}
         />
       ) : (
         // 곡이 바뀌면 맨 위부터 다시 보인다.
@@ -684,7 +782,8 @@ export const SongPlayer = memo(function SongPlayer({
           clock={clock}
           showTranslation={false}
           onSeek={player.seek}
-          active={active}
+          active={active && !lyricsClosing}
+          playing={player.advancing}
           note={musicLyricsNote}
         />
       ) : (
@@ -713,7 +812,7 @@ export const SongPlayer = memo(function SongPlayer({
         <ChevronDownIcon />
       </button>
       <main className={styles.layout}>
-        <section className={styles.side} data-compact={compact || undefined} aria-label="플레이어">
+        <section ref={sideRef} className={styles.side} data-compact={compact || undefined} aria-label="플레이어">
           <div className={styles.top}>
             <div className={styles.artSlot}>
               <div ref={artRef} className={styles.art}>
@@ -802,13 +901,26 @@ export const SongPlayer = memo(function SongPlayer({
                 </div>
               </div>
             </div>
-          ) : narrow && lyricsOpen ? (
+          ) : narrow && (lyricsOpen || lyricsClosing) ? (
             <section
               ref={lyricsDrawerRef}
               className={styles.lyricsDrawer}
-              aria-label="가사"
+              aria-label={lyricsClosing ? undefined : "가사"}
+              aria-hidden={lyricsClosing || undefined}
+              inert={lyricsClosing || undefined}
+              data-closing={lyricsClosing || undefined}
               data-touch-scroll=""
               data-no-sheet-drag=""
+              style={
+                lyricsClosingBox
+                  ? {
+                      top: lyricsClosingBox.top,
+                      left: lyricsClosingBox.left,
+                      width: lyricsClosingBox.width,
+                      height: lyricsClosingBox.height,
+                    }
+                  : undefined
+              }
             >
               <div ref={lyricsInnerRef} className={styles.lyricsDrawerInner} data-fade-in={lyricsFadeIn || undefined}>
                 {lyricsContent}

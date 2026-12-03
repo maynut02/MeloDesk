@@ -424,6 +424,14 @@ const TransportProgress = memo(function TransportProgress({
     seek(target);
   }, [seek]);
 
+  /** 제스처 취소(pointercancel·캡처 상실) 시 탐색을 확정하지 않고 현재 실제 재생 위치로 막대를 되돌린다. */
+  const cancelScrub = useCallback(() => {
+    if (scrubRef.current === null) return;
+    scrubRef.current = null;
+    setScrubbing(false);
+    paintScrub(clock.readMs());
+  }, [clock, paintScrub]);
+
   const formatSeekTip = useCallback((ratio: number) => formatTime(ratio * durationMs), [durationMs]);
 
   return (
@@ -439,6 +447,7 @@ const TransportProgress = memo(function TransportProgress({
         defaultValue={0}
         aria-label="재생 위치"
         onPointerDown={(event) => {
+          if (event.button !== 0) return;
           scrubRef.current = Number(event.currentTarget.value);
           setScrubbing(true);
         }}
@@ -453,7 +462,8 @@ const TransportProgress = memo(function TransportProgress({
           paintScrub(ms);
         }}
         onPointerUp={commitScrub}
-        onLostPointerCapture={commitScrub}
+        onPointerCancel={cancelScrub}
+        onLostPointerCapture={cancelScrub}
       />
       {!compact ? (
         <div className={styles.times} data-full-only="">
@@ -555,7 +565,9 @@ export const VolumeControl = memo(function VolumeControl({ player, className }: 
         value={shown}
         aria-label="볼륨"
         aria-valuetext={muted ? "음소거" : `${shown}%`}
-        onPointerDown={() => setScrubbing(true)}
+        onPointerDown={(event) => {
+          if (event.button === 0) setScrubbing(true);
+        }}
         onPointerUp={() => setScrubbing(false)}
         onPointerCancel={() => setScrubbing(false)}
         onLostPointerCapture={() => setScrubbing(false)}
@@ -646,10 +658,11 @@ function Slider({ tip, ratio, ghostRatio, muted, smoothFill, scrubbing, fillRef,
       style={sliderStyle}
       onPointerDown={(event) => {
         // 끄는 동안에는 포인터가 막대를 벗어나도 입력이 계속 받는다. 놓을 때까지 떠난 것으로 치지 않아 말풍선도 남는다.
-        if (event.target instanceof HTMLInputElement) event.target.setPointerCapture(event.pointerId);
+        if (event.button === 0 && event.target instanceof HTMLInputElement) event.target.setPointerCapture(event.pointerId);
         aim(event);
       }}
       onPointerMove={aim}
+      onPointerCancel={hideTip}
       onPointerLeave={hideTip}
     >
       <div className={styles.track} aria-hidden="true">

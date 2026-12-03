@@ -37,11 +37,13 @@
 @media (prefers-reduced-motion: reduce) {
   .createButton svg,
   .createClose,
-  .createClose svg {
+  .createClose svg,
+  .row {
     transition: none;
   }
 
-  .createClose:active {
+  .createClose:active,
+  .row:active {
     transform: none;
   }
 }
@@ -68,7 +70,13 @@
   background-clip: padding-box;
   color: inherit;
   text-decoration: none;
-  transition: background-color var(--dur-sm) ease;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.row:active {
+  transform: scale(0.985);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -124,4 +132,25 @@
   top: 50%;
   right: var(--row-pad);
   translate: 0 -50%;
+}
+
+@media (forced-colors: active) {
+  .row {
+    outline: 1px solid transparent;
+    outline-offset: -1px;
+  }
+
+  .item:hover .row {
+    outline-color: Highlight;
+  }
+
+  .row:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .rowCover {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
 }

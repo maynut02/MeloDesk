@@ -126,7 +126,8 @@ export function TooltipLayer() {
     };
   }, []);
 
-  // 요소 아래에 띄우되, 화면 아래쪽 절반에 있는 요소(미니 플레이어 등)는 위에 띄운다. 좌우는 화면 안으로 당긴다.
+  // 요소 아래에 띄우되, 화면 아래쪽 절반에 있는 요소(미니 플레이어 등)는 위에 띄운다.
+  // 공간이 모자라면 반대쪽으로 뒤집고, 가로·세로 모두 화면 가장자리 안쪽(EDGE_PX)으로 당긴다.
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
@@ -135,14 +136,23 @@ export function TooltipLayer() {
       return;
     }
     const { anchor } = tip;
-    const below = anchor.top + anchor.height / 2 < window.innerHeight / 2;
-    element.dataset.side = below ? "below" : "above";
-    // 크기를 재려면 먼저 떠 있어야 한다. 위치는 같은 프레임 안에 정하므로 엉뚱한 자리가 보이지 않는다.
+    const preferBelow = anchor.top + anchor.height / 2 < window.innerHeight / 2;
+    element.dataset.side = preferBelow ? "below" : "above";
+    // 크기를 재려면 먼저 떠 있어야 한다. 위치와 방향은 같은 프레임 안에 정하므로 엉뚱한 자리가 보이지 않는다.
     if (!element.matches(":popover-open")) element.showPopover();
     const width = element.offsetWidth;
     const height = element.offsetHeight;
-    const left = Math.min(Math.max(anchor.left + anchor.width / 2 - width / 2, EDGE_PX), window.innerWidth - width - EDGE_PX);
-    const top = below ? anchor.bottom + GAP_PX : anchor.top - GAP_PX - height;
+    const spaceBelow = window.innerHeight - EDGE_PX - (anchor.bottom + GAP_PX);
+    const spaceAbove = anchor.top - GAP_PX - EDGE_PX;
+    const below = preferBelow
+      ? spaceBelow >= height || spaceBelow >= spaceAbove
+      : !(spaceAbove >= height || spaceAbove >= spaceBelow);
+    element.dataset.side = below ? "below" : "above";
+    const maxLeft = Math.max(EDGE_PX, window.innerWidth - width - EDGE_PX);
+    const left = Math.min(Math.max(anchor.left + anchor.width / 2 - width / 2, EDGE_PX), maxLeft);
+    const rawTop = below ? anchor.bottom + GAP_PX : anchor.top - GAP_PX - height;
+    const maxTop = Math.max(EDGE_PX, window.innerHeight - height - EDGE_PX);
+    const top = Math.min(Math.max(rawTop, EDGE_PX), maxTop);
     element.style.left = `${left}px`;
     element.style.top = `${top}px`;
   }, [tip, open]);
@@ -159,7 +169,7 @@ export function TooltipLayer() {
       data-instant={open && tip?.instant ? "" : undefined}
       aria-hidden="true"
     >
-      {tip?.text}
+      <span className={styles.text}>{tip?.text}</span>
       {tip?.shortcut ? <kbd className={styles.shortcut}>{tip.shortcut}</kbd> : null}
     </div>
   );

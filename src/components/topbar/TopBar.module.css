@@ -301,7 +301,7 @@
   box-shadow: var(--shadow-lg);
 }
 
-/* 스포트라이트 모달은 입력칸과 결과 카드 전체가 하나의 유리 덩어리로 열리고 닫히므로 안쪽 clip-path 모핑을 끈다. */
+/* 스포트라이트 모달은 입력칸과 결과 카드 전체가 하나의 유리 덩어리로 열리고 닫히므로 안쪽 clip-path 모핑과 행 등장 전환을 끈다. */
 .search[data-compact-spotlight] .searchPanel {
   clip-path: none;
   transition: none;
@@ -310,9 +310,7 @@
 .search[data-compact-spotlight] .reveal {
   filter: none;
   transform: none;
-  transition:
-    background-color var(--dur-md) ease,
-    color var(--dur-md) ease;
+  transition: none;
 }
 
 .search[data-compact-spotlight] .resultList {
@@ -498,6 +496,25 @@
 .menuButton[aria-expanded="true"] {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
+}
+
+/*
+ * 상단 막대의 메뉴 버튼(≡): 왼쪽 고정 탐색 패널이 열려 있어도(aria-pressed="true")
+ * 같은 줄의 설정(⚙)·창 버튼과 톤을 맞춰 혼자 밝게 튀지 않게 둔다(호버·초점·드롭다운 펼침 시에만 또렷해진다).
+ */
+.menuButton.navButton[aria-pressed="true"] > :is(svg, [data-icon-swap]) {
+  opacity: var(--fg-muted-alpha);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .menuButton.navButton[aria-pressed="true"]:hover:not(:disabled, [aria-disabled="true"]) > :is(svg, [data-icon-swap]) {
+    opacity: 1;
+  }
+}
+
+.menuButton.navButton[aria-pressed="true"]:focus-visible:not([aria-disabled="true"]) > :is(svg, [data-icon-swap]),
+.menuButton.navButton[aria-expanded="true"] > :is(svg, [data-icon-swap]) {
+  opacity: 1;
 }
 
 /*
@@ -901,6 +918,7 @@
 /*
  * 메뉴 안의 화면 전환(드릴다운, useDrilldown). 처음 화면과 하위 화면을 같은 칸에 겹쳐 두고,
  * 보이지 않는 쪽은 옆으로 밀어 투명하게 둔다(처음 화면은 왼쪽, 하위 화면은 오른쪽).
+ * 나가는 화면이 먼저 빠르게 사라진 뒤(90ms) 들어오는 화면이 60ms 지연으로 나타나 글자 겹침을 없앤다.
  * 바깥 칸 높이는 useDrilldown이 보이는 화면 높이로 정하고, 그 사이를 부드럽게 늘이고 줄인다.
  */
 .menuViewport {
@@ -917,6 +935,14 @@
   opacity: 0;
 }
 
+/* 열림 직후·재열림 측정 중에는 드릴다운 전환 없이 첫 화면 높이와 위치를 즉시 맞춘다. */
+.menuViewport[data-drill-reset],
+.menuViewport[data-drill-reset] > .menuView,
+.morph[data-morph-measure] .menuViewport,
+.morph[data-morph-measure] .menuView {
+  transition: none;
+}
+
 .menuView {
   --fade: 2.5rem;
 
@@ -928,17 +954,24 @@
   overscroll-behavior: contain;
   transition:
     transform var(--dur-xl) var(--ease-out),
-    opacity var(--dur-md) ease;
+    opacity 180ms var(--ease-out) 60ms;
+}
+
+.menuView[data-state="behind"],
+.menuView[data-state="ahead"] {
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 260ms var(--ease-out),
+    opacity 100ms var(--ease-out) 0ms;
 }
 
 .menuView[data-state="behind"] {
   transform: translateX(-30%);
-  opacity: 0;
 }
 
 .menuView[data-state="ahead"] {
   transform: translateX(30%);
-  opacity: 0;
 }
 
 /* 하위 화면 맨 윗줄: 처음 화면의 제목줄과 같은 높이·자리. 오른쪽은 위에 겹쳐 남는 메뉴 버튼 자리라 비운다. */
@@ -1111,6 +1144,14 @@
   }
 }
 
+/* 검색 자동완성·최근 검색어 줄은 등장 시 흐림·스프링 안착을 유지하되, 화살표 탐색 시 0ms 즉시 반응하도록 배경·글자색 전환만 뺀다. */
+.result.reveal {
+  transition:
+    opacity var(--dur-md) var(--ease-out) var(--reveal-delay),
+    filter var(--dur-lg) var(--ease-out) var(--reveal-delay),
+    transform var(--dur-xl) var(--spring) var(--reveal-delay);
+}
+
 .result[aria-selected="true"] {
   background-color: var(--glass-hover);
 }
@@ -1232,29 +1273,20 @@
   min-width: 0;
 }
 
-/* 불러오는 동안 글자 자리 */
+/* 불러오는 동안 글자 자리 (공용 Skeleton.module.css의 .block과 함께 쓴다). */
 .skeleton {
-  display: block;
-  height: 0.8em;
-  border-radius: var(--skeleton-radius);
-  background-color: var(--skeleton);
-  animation: skeleton-pulse 1.2s ease-in-out infinite alternate;
+  height: 0.85em;
 }
 
+.skeletonSub {
+  height: 0.72em;
+  border-radius: 4px;
+}
+
+/* 업데이트 알림 점·불확정 진행 막대의 은은한 깜빡임 */
 @keyframes skeleton-pulse {
   to {
     opacity: 0.4;
-  }
-}
-
-:root[data-doc-hidden] .skeleton,
-:is([inert], [hidden]) .skeleton {
-  animation-play-state: paused;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .skeleton {
-    animation: none;
   }
 }
 
@@ -2355,9 +2387,306 @@ svg.itemCheck {
   opacity: var(--fg-muted-alpha);
 }
 
+/* Windows 고대비 테마(forced-colors): 배경색만으로 그리는 스위치·EQ·진행 막대·활성 항목·패널 경계를 시스템 색으로 뚜렷하게 세운다. */
+@media (forced-colors: active) {
+  .morph,
+  .menu,
+  .searchPanel {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+    background-color: Canvas;
+    color: CanvasText;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .input {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+    background-color: Canvas;
+    color: CanvasText;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .input:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  .search[data-compact-spotlight] .input,
+  .search[data-compact-spotlight]:has(.searchPanel[hidden]) .input {
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  .menuButton,
+  .floatingClose {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .floatingClose {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  .searchCompactTrigger[aria-pressed="true"] {
+    forced-color-adjust: none;
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .searchCompactTrigger[aria-pressed="true"]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  .menuButton.navButton[aria-pressed="true"] > :is(svg, [data-icon-swap]),
+  .itemIcon,
+  svg.itemEnd,
+  .itemChevron,
+  .suggestionIcon,
+  .searchLeadingIcon {
+    opacity: 1;
+  }
+
+  .item[aria-disabled="true"] {
+    color: GrayText;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .item:not([aria-disabled="true"]):not(:focus-visible):hover,
+    .menuBack:not(:focus-visible):hover,
+    .airplayDevice:not(:focus-visible):hover,
+    .airplayLatencyOption:not(:focus-visible):hover,
+    .eqPreset:not(:focus-visible):hover,
+    .result:hover {
+      outline: 1px solid Highlight;
+      outline-offset: -1px;
+    }
+  }
+
+  .item:focus-visible,
+  .menuBack:focus-visible,
+  .airplayDevice:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .item[aria-current="page"],
+  .item[aria-current="page"]:hover,
+  .item[aria-current="page"]:focus-visible,
+  .item[aria-checked="true"]:not(:has(.switch)),
+  .item[aria-checked="true"]:not(:has(.switch)):hover,
+  .item[aria-checked="true"]:not(:has(.switch)):focus-visible,
+  .airplayDevice[aria-checked="true"],
+  .airplayDevice[aria-checked="true"]:hover,
+  .airplayDevice[aria-checked="true"]:focus-visible,
+  .result[aria-selected="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .item[aria-current="page"] :is(.itemIcon, .itemDescription),
+  .item[aria-checked="true"]:not(:has(.switch)) :is(.itemIcon, .itemDescription, svg.itemCheck),
+  .airplayDevice[aria-checked="true"] :is(.airplayDeviceMeta, svg.itemCheck),
+  .result[aria-selected="true"] :is(.resultMeta, .suggestionIcon) {
+    color: HighlightText;
+    opacity: 1;
+  }
+
+  .item[aria-current="page"]:focus-visible,
+  .item[aria-checked="true"]:not(:has(.switch)):focus-visible,
+  .airplayDevice[aria-checked="true"]:focus-visible {
+    outline: 2px solid HighlightText;
+    outline-offset: -3px;
+  }
+
+  .switch {
+    forced-color-adjust: none;
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+  }
+
+  .switch::after {
+    top: calc(var(--inset) - 1px);
+    left: calc(var(--inset) - 1px);
+    background-color: CanvasText;
+  }
+
+  .item[aria-checked="true"] .switch {
+    border-color: Highlight;
+    background-color: Highlight;
+  }
+
+  .item[aria-checked="true"] .switch::after {
+    background-color: HighlightText;
+  }
+
+  .airplayBadge {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  .airplayDevice[aria-checked="true"] .airplayBadge {
+    forced-color-adjust: none;
+    border-color: HighlightText;
+    background-color: HighlightText;
+    color: Highlight;
+  }
+
+  .airplayLatencyGrid {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+  }
+
+  .airplayLatencyOption,
+  .eqPreset {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  .airplayLatencyOption:focus-visible,
+  .eqPreset:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .airplayLatencyOptionActive,
+  .airplayLatencyOptionActive:hover,
+  .airplayLatencyOptionActive:focus-visible,
+  .eqPresetActive,
+  .eqPresetActive:hover,
+  .eqPresetActive:focus-visible {
+    forced-color-adjust: none;
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .airplayLatencyOptionActive:focus-visible,
+  .eqPresetActive:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  .eqTrack {
+    forced-color-adjust: none;
+    height: 8px;
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    clip-path: none;
+  }
+
+  .eqSlider:is(:hover, :has(.eqRange:active), :has(.eqRange:focus-visible)) .eqTrack {
+    border-color: Highlight;
+    clip-path: none;
+  }
+
+  .eqCenter {
+    background-color: CanvasText;
+    opacity: 1;
+  }
+
+  .eqFill,
+  .eqFill[data-zero] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    opacity: 1;
+  }
+
+  .eqSlider:has(.eqRange:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: 4px;
+  }
+
+  .aboutProgressTrack {
+    forced-color-adjust: none;
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+  }
+
+  .aboutProgressFill {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .menuDivider,
+  .suggestionDivider,
+  .airplayDivider {
+    border-top: 1px solid ButtonBorder;
+    background-image: none;
+  }
+
+  .aboutCard,
+  .accountCard,
+  .aboutNotes,
+  .aboutProgressBlock,
+  .airplayEmpty,
+  .airplayError,
+  .aboutError {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  .slashHint,
+  .enterHint,
+  .accountBadge,
+  .aboutVersionPill {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
+  .aboutVersionPill {
+    border-color: Highlight;
+  }
+
+  .result[aria-selected="true"] .enterHint {
+    forced-color-adjust: none;
+    border-color: HighlightText;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .aboutDot,
+  .updateButtonDot,
+  .airplayDot,
+  .aboutStatusDot {
+    forced-color-adjust: none;
+    border: 1px solid Canvas;
+    background-color: Highlight;
+    box-shadow: none;
+  }
+
+  .skeleton {
+    forced-color-adjust: none;
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+  }
+
+  .thumb {
+    outline: 1px solid ButtonBorder;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .menuViewport,
   .menuView,
+  .menuView[data-state="behind"],
+  .menuView[data-state="ahead"],
   .floating,
   .searchBackdrop,
   .searchBackdrop[hidden],
@@ -2377,6 +2706,12 @@ svg.itemCheck {
   .switch,
   .switch::after {
     transition-duration: 0ms;
+    transition-delay: 0ms;
+  }
+
+  .menuView[data-state="behind"],
+  .menuView[data-state="ahead"] {
+    transform: none;
   }
 
   .aboutStatusDot[data-status="busy"],
@@ -2395,6 +2730,7 @@ svg.itemCheck {
   .floating[data-side] > .morph,
   .floating[data-side] > .morph[hidden],
   .reveal,
+  .result.reveal,
   .morph[hidden] .reveal,
   .floating[data-side] > .morph .reveal,
   .floating[data-side] > .morph[hidden] .reveal {

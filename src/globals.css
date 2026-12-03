@@ -60,9 +60,10 @@
   /* 그림 위에 글자·아이콘을 올릴 때 까는 어두운 막(지금 곡 표시, 표지 위의 아이콘)과, 대화상자 뒤 화면을 덮는 막 */
   --cover-scrim: rgb(0 0 0 / 0.55);
   --scrim: rgb(0 0 0 / 0.6);
-  /* 불러오는 동안의 글자·그림 자리(스켈레톤). 어디서나 같은 밝기로 깜빡인다. 글자 자리의 모서리는 --skeleton-radius다. */
-  --skeleton: rgb(255 255 255 / 0.12);
-  --skeleton-radius: 4px;
+  /* 불러오는 동안의 글자·그림 자리(스켈레톤). 본문·표지(--skeleton)와 부제·보조 자리(--skeleton-subtle)의 밝기를 차분하게 나눠 실제 위계를 닮는다. */
+  --skeleton: rgb(255 255 255 / 0.07);
+  --skeleton-subtle: rgb(255 255 255 / 0.045);
+  --skeleton-radius: 6px;
   /*
    * 글자 크기 단계. 화면의 글자는 이 여섯 가운데 하나를 쓴다(가사만 화면 폭을 따르는 제 크기다).
    * 조금씩 다른 크기가 섞이면 뜻 없는 차이로 읽히므로 단계를 줄이고, 한 묶음 안의 위아래는 굵기와 색(--fg-muted)으로 가른다.
@@ -269,25 +270,55 @@
   [role="menu"],
   [role="dialog"],
   [role="status"][popover],
+  [role="alert"][popover],
   [data-surface][popover] {
     outline: 1px solid oklch(1 0 0 / 0.28);
     outline-offset: -1px;
   }
 }
 
-/* Windows 고대비 테마(forced-colors): 일반 화면의 테두리 없는 유리 스타일은 그대로 두고, 시스템 고대비에서만 경계를 세운다. */
+/* Windows 고대비 테마(forced-colors): 일반 화면의 테두리 없는 유리 스타일은 그대로 두고, 시스템 고대비에서만 경계와 상태를 세운다. */
 @media (forced-colors: active) {
+  :root {
+    --surface-filter: none;
+    --glass-blur: none;
+    --photo-outline: 1px solid CanvasText;
+  }
+
+  :root,
+  [data-surface] {
+    --divider: ButtonBorder;
+    --divider-line: linear-gradient(to right, transparent, ButtonBorder 2rem, ButtonBorder calc(100% - 2rem), transparent);
+    --focus-ring: 2px solid Highlight;
+    --focus-inset: inset 0 0 0 2px Highlight;
+  }
+
   dialog,
   [role="menu"],
   [role="dialog"],
   [role="status"][popover],
-  [data-surface][popover],
+  [role="alert"][popover],
+  [data-surface][popover] {
+    background-color: Canvas;
+    color: CanvasText;
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+
   button,
   input:not([type="range"]),
   textarea,
   select {
     outline: 1px solid ButtonBorder;
     outline-offset: -1px;
+  }
+
+  :root :is(button, input, textarea, select):disabled,
+  :root [aria-disabled="true"] {
+    color: GrayText;
+    border-color: GrayText;
+    outline-color: GrayText;
+    opacity: 1;
   }
 
   :focus-visible {

@@ -33,3 +33,16 @@
   border-start-end-radius: var(--inner);
   border-end-end-radius: var(--inner);
 }
+
+@media (forced-colors: active) {
+  .group > * {
+    border: 1px solid ButtonBorder;
+  }
+
+  .group > :focus-visible {
+    position: relative;
+    z-index: 1;
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

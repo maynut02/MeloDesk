@@ -268,11 +268,12 @@ export const QueueList = memo(function QueueList({
 
   const hasTracks = tracks.length > 0;
 
-  // 실제 렌더된 줄 높이(배율·글꼴 크기 반영)와 뷰포트 높이를 ResizeObserver로 보정해 긴 목록에서도 드리프트가 없다.
+  // 실제 렌더된 줄 높이(배율·글꼴 크기 반영)와 뷰포트 높이를 rAF 병합 ResizeObserver로 보정해 긴 목록에서도 드리프트가 없다.
   // `.queuePanel`이 열리기 전 `transform: scale(0.975)` 상태여도 왜곡되지 않도록 scroller의 실측 scaleY로 역보정한다.
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
+    let rafId = 0;
 
     const calibrate = () => {
       const style = getComputedStyle(scroller);
@@ -309,9 +310,20 @@ export const QueueList = memo(function QueueList({
       });
     };
 
-    const observer = new ResizeObserver(calibrate);
+    const scheduleCalibrate = () => {
+      if (rafId !== 0) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        calibrate();
+      });
+    };
+
+    const observer = new ResizeObserver(scheduleCalibrate);
     observer.observe(scroller);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+    };
   }, [hasTracks]);
 
   // 패시브 스크롤 + rAF 병합으로 보이는 슬라이스 경계를 넘을 때만 React 상태를 갱신한다(줄 내부 스크롤 중 0회 리렌더).
@@ -358,7 +370,7 @@ export const QueueList = memo(function QueueList({
               const passed = currentIndex >= 0 && idx < currentIndex;
               return (
                 <QueueRow
-                  key={item.videoId}
+                  key={`${item.videoId}-${idx}`}
                   track={item}
                   isCurrent={isCurrent}
                   passed={passed}
@@ -381,7 +393,7 @@ export const QueueList = memo(function QueueList({
               const idx = win.uStart + offset;
               return (
                 <QueueRow
-                  key={item.videoId}
+                  key={`upcoming-${item.videoId}-${idx}`}
                   track={item}
                   isCurrent={false}
                   passed={false}

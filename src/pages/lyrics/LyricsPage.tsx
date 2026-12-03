@@ -2,7 +2,7 @@ import button from "@/components/Button.module.css";
 import { RefreshIcon } from "@/components/icons";
 import { PageScroll } from "@/components/PageScroll";
 import { Backdrop } from "@/components/player/Backdrop";
-import { SkeletonRows } from "@/components/tracks/SkeletonRows";
+import { SkeletonRows, useContentFade } from "@/components/tracks/SkeletonRows";
 import { SongRows } from "@/components/tracks/SongRows";
 import { api } from "@/lib/api";
 import { useLyricsRevision } from "@/lib/lyricsPresence";
@@ -37,6 +37,7 @@ export function LyricsPage() {
 
 function Songs() {
   const songs = useLoaded(loadSongs, "", useLyricsRevision());
+  const contentFadeRef = useContentFade(songs.state === "loading", songs.state === "ready");
   if (songs.state === "loading") {
     return (
       <div aria-busy="true" aria-label="불러오는 중">
@@ -58,5 +59,9 @@ function Songs() {
   if (songs.value.length === 0) {
     return <p className={styles.message}>가사가 있는 곡이 없습니다. 재생 화면에서 가사를 추가할 수 있습니다.</p>;
   }
-  return <SongRows tracks={songs.value} label="가사가 있는 곡" />;
+  return (
+    <div ref={contentFadeRef}>
+      <SongRows tracks={songs.value} label="가사가 있는 곡" />
+    </div>
+  );
 }

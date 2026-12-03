@@ -3,6 +3,7 @@ import { RefreshIcon } from "@/components/icons";
 import { Shelf, ShelvesSkeleton } from "@/components/music/Shelf";
 import { PageScroll } from "@/components/PageScroll";
 import { Backdrop } from "@/components/player/Backdrop";
+import { useContentFade } from "@/components/tracks/SkeletonRows";
 import { api } from "@/lib/api";
 import { usePageTitle } from "@/lib/title";
 import { useLoaded } from "@/lib/useLoaded";
@@ -28,6 +29,7 @@ const loadBrowse = (key: string) => {
  */
 export function BrowsePage({ id, params, title }: Props) {
   const browse = useLoaded(loadBrowse, `${id}?${params}`);
+  const contentFadeRef = useContentFade(browse.state === "loading", browse.state === "ready");
   const heading = title ?? (browse.state === "ready" ? browse.value.title : "");
   usePageTitle(heading || "둘러보기");
   return (
@@ -54,9 +56,11 @@ export function BrowsePage({ id, params, title }: Props) {
           ) : browse.value.shelves.length === 0 ? (
             <p className={page.message}>표시할 음악이 없습니다.</p>
           ) : (
-            browse.value.shelves.map((shelf, index) => (
-              <Shelf key={`${index}:${shelf.title}`} title={shelf.title} cards={shelf.cards} more={shelf.more} grid={shelf.grid} />
-            ))
+            <div ref={contentFadeRef}>
+              {browse.value.shelves.map((shelf, index) => (
+                <Shelf key={`${index}:${shelf.title}`} title={shelf.title} cards={shelf.cards} more={shelf.more} grid={shelf.grid} />
+              ))}
+            </div>
           )}
         </main>
       </PageScroll>

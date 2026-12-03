@@ -128,3 +128,42 @@
   background-color: var(--control-on);
   color: var(--control-hole);
 }
+
+@media (forced-colors: active) {
+  .input,
+  .privacyRow {
+    outline: 1px solid ButtonBorder;
+    outline-offset: -1px;
+  }
+
+  .input:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .privacyOption {
+    outline: 1px solid transparent;
+    outline-offset: -1px;
+  }
+
+  .privacyOption:hover,
+  .privacyOption:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .privacyActive,
+  .privacyOption[aria-checked="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .privacyActive:focus-visible,
+  .privacyOption[aria-checked="true"]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 1px;
+  }
+}

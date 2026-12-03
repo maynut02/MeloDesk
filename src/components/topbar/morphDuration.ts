@@ -1,4 +1,5 @@
 import { useLayoutEffect, type RefObject } from "react";
+import { prefersReducedMotion } from "@/lib/motion";
 
 /**
  * 펼침 패널(.morph)의 펼침·접힘 시간을 실제 이동 거리(px)의 제곱근(sub-linear) 곡선으로 보정한다.
@@ -31,12 +32,6 @@ type MorphDurations = {
   openMs: number;
   closeMs: number;
 };
-
-const reducedMotionQuery = typeof window !== "undefined" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
-
-function prefersReducedMotion(): boolean {
-  return reducedMotionQuery?.matches ?? false;
-}
 
 /**
  * 패널이 트리거(또는 한 점)에서 펼쳐지는 실제 변위(px)로부터 체감 균일 열림·닫힘 시간을 계산한다.

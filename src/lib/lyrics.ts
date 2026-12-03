@@ -74,16 +74,30 @@ export function nextLyricCueMs(lines: readonly LyricLine[], ms: number): number 
   return cue;
 }
 
+/**
+ * 밀리초를 재생 시각 문자열로 바꾼다("m:ss", 1시간 이상이면 "h:mm:ss").
+ * NaN·Infinity·음수는 안전하게 "0:00"으로 돌려준다.
+ */
 export function formatTime(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(total / 60);
+  if (!Number.isFinite(ms) || ms <= 0) return "0:00";
+  const total = Math.floor(ms / 1000);
   const s = total % 60;
+  if (total >= 3600) {
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  const m = Math.floor(total / 60);
   return s < 10 ? `${m}:0${s}` : `${m}:${s}`;
 }
 
-/** 100분의 1초까지 적은 시각 "분:초.xx". 가사의 시각을 손으로 맞출 때 보인다. */
+/**
+ * 100분의 1초까지 적은 LRC 호환 시각 "분:초.xx". 가사의 시각을 손으로 맞추거나 LRC로 직렬화할 때 쓴다.
+ * NaN·Infinity·음수는 안전하게 "0:00.00"으로 돌려준다.
+ */
 export function formatStamp(ms: number): string {
-  const cs = Math.max(0, Math.round(ms / 10));
+  if (!Number.isFinite(ms) || ms <= 0) return "0:00.00";
+  const cs = Math.round(ms / 10);
   const m = Math.floor(cs / 6000);
   return `${m}:${((cs % 6000) / 100).toFixed(2).padStart(5, "0")}`;
 }

@@ -55,7 +55,12 @@
   cursor: pointer;
   transition:
     background-color var(--dur-md) var(--ease-out),
-    color var(--dur-lg) var(--ease-out);
+    color var(--dur-lg) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.tab:not([aria-selected="true"]):active {
+  transform: scale(0.97);
 }
 
 /* 툴바 검색칸(2.25rem)과 높이를 맞춘 컴팩트 단계 */
@@ -92,5 +97,54 @@
   .indicator,
   .tab {
     transition: none;
+  }
+
+  .tab:not([aria-selected="true"]):active {
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .tabs {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+  }
+
+  .blur {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .indicator {
+    display: none;
+  }
+
+  .tab {
+    border: 1px solid transparent;
+    background-color: Canvas;
+    color: ButtonText;
+    outline: none;
+  }
+
+  .tab:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .tab:hover {
+    border-color: Highlight;
+    color: Highlight;
+  }
+
+  .tab[aria-selected="true"] {
+    forced-color-adjust: none;
+    border-color: Highlight;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .tab[aria-selected="true"]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: -3px;
   }
 }

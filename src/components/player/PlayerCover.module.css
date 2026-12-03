@@ -97,3 +97,14 @@
     transition: none;
   }
 }
+
+.shield:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .shield:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

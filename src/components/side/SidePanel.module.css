@@ -63,6 +63,16 @@
   }
 }
 
+@media (forced-colors: active) {
+  .panel {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    color: CanvasText;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .panel {
     transition: none;

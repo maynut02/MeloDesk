@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import button from "@/components/Button.module.css";
 import { MoreHorizontalIcon } from "@/components/icons";
 import { LyricsMark } from "@/components/LyricsMark";
@@ -18,6 +18,11 @@ import { Link } from "@/router";
 import styles from "./search.module.css";
 
 type Props = { query: string; initial: SongSearchPage };
+
+/** 검색 결과 등장 시차 스타일(0~10줄 상한)을 미리 만들어 줄 렌더마다 객체를 새로 할당하지 않는다. */
+const REVEAL_DELAY_STYLES: readonly CSSProperties[] = Array.from({ length: 11 }, (_, step) => ({
+  animationDelay: `${step * 22}ms`,
+}));
 
 /**
  * 검색 결과 목록. 줄을 누르면(Enter 포함) 이 화면에 남은 채 그 곡을 재생한다(미니 플레이어).
@@ -110,9 +115,22 @@ export function SearchResultList({ query, initial }: Props) {
   return (
     <>
       <ol ref={listRef} className={styles.list}>
-        {results.map((result, index) => (
-          <ResultRow key={result.videoId} result={result} index={index} onPlay={play} onOpenMenu={openMenu} />
-        ))}
+        {(() => {
+          const seen = new Map<string, number>();
+          return results.map((result, index) => {
+            const occ = seen.get(result.videoId) ?? 0;
+            seen.set(result.videoId, occ + 1);
+            return (
+              <ResultRow
+                key={`${result.videoId}:${occ}`}
+                result={result}
+                index={index}
+                onPlay={play}
+                onOpenMenu={openMenu}
+              />
+            );
+          });
+        })()}
       </ol>
       {hasMore && (
         <div ref={sentinelRef} className={styles.more}>
@@ -150,10 +168,10 @@ const ResultRow = memo(function ResultRow({ result, index, onPlay, onOpenMenu }:
       origin,
     );
   return (
-    // 새로 붙은 묶음도 그 묶음의 첫 줄부터 차례로 나타나게 한다.
+    // 새로 붙은 묶음도 그 묶음의 첫 줄부터 차례로 나타나되 첫 화면 10줄까지만 시차를 둔다.
     <li
       className={`${styles.item} ${styles.reveal}`}
-      style={{ animationDelay: `${(index % SEARCH_PAGE_SIZE) * 24}ms` }}
+      style={REVEAL_DELAY_STYLES[Math.min(index % SEARCH_PAGE_SIZE, 10)]}
       onContextMenu={(event) => {
         event.preventDefault();
         triggerMenu({ x: event.clientX, y: event.clientY });

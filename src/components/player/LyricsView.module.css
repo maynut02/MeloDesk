@@ -77,7 +77,7 @@
 }
 
 :where(.viewport:not([data-browsing])) .line:not([data-active]) :is(.text, .translation) {
-  filter: blur(calc(var(--distance) * 0.55px));
+  filter: blur(calc(var(--distance, 0) * 0.55px));
 }
 
 :where(.viewport[data-browsing]) .line:not([data-active]) {
@@ -141,26 +141,41 @@
   word-break: keep-all;
 }
 
-/* 간주: 다음 줄 앞에서 점 세 개가 진행률만큼 차오른다. */
+/*
+ * 간주: 다음 줄 앞에서 점 세 개가 진행률만큼 차오른다.
+ * 레이아웃 높이(grid-template-rows)를 애니메이션하면 매 프레임 ResizeObserver가 발화해 레이아웃 스래싱을 일으키므로,
+ * 고정 높이 슬롯을 유지하고 닫혀 있을 때도 흐린 간주 표시(…)로 드러낸 뒤 열릴 때 내부(.clip)만 순수 GPU opacity + transform으로 밝힌다.
+ */
 .interlude {
-  --interlude-dur: 400ms;
-
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transition:
-    grid-template-rows var(--interlude-dur) var(--ease-out),
-    opacity 320ms var(--ease-out);
-}
-
-.interlude[data-open] {
-  grid-template-rows: 1fr;
-  opacity: 1;
+  display: flex;
+  align-items: center;
+  height: 1.2em;
+  pointer-events: none;
 }
 
 .clip {
-  min-height: 0;
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  opacity: 0.34;
+  transform: scale(0.92);
+  transform-origin: 0.5em center;
+  transition:
+    opacity 280ms var(--ease-out),
+    transform 280ms var(--ease-out),
+    filter 360ms var(--ease-out);
+}
+
+:where(.viewport:not([data-browsing])) .interlude:not([data-open]) .clip {
+  filter: blur(calc(var(--distance, 0) * 0.55px));
+}
+
+:where(.viewport[data-browsing]) .interlude:not([data-open]) .clip {
+  opacity: 0.55;
+}
+
+.interlude[data-open] .clip {
+  opacity: 1;
+  transform: none;
 }
 
 .dots {
@@ -172,11 +187,16 @@
 
 .interlude[data-open] .dots {
   animation: breathe 2.4s ease-in-out infinite alternate;
+  animation-play-state: paused;
+}
+
+.viewport[data-playing] .interlude[data-open] .dots {
+  animation-play-state: running;
   will-change: transform;
 }
 
-:root[data-doc-hidden] .interlude[data-open] .dots,
-:is([inert], [hidden]) .interlude[data-open] .dots {
+:root[data-doc-hidden] .viewport .interlude[data-open] .dots,
+:is([inert], [hidden]) .viewport .interlude[data-open] .dots {
   animation-play-state: paused;
   will-change: auto;
 }
@@ -186,6 +206,10 @@
   height: 0.3em;
   border-radius: 50%;
   background: var(--fg);
+  opacity: 1;
+}
+
+.interlude[data-open] .dot {
   opacity: calc(0.22 + 0.78 * clamp(0, var(--progress, 0) * 3 - var(--n), 1));
 }
 
@@ -263,18 +287,87 @@
 
 @media (prefers-reduced-motion: reduce) {
   .list[data-motion="follow"],
+  .list[data-motion="browse"],
   .line,
   .text,
   .translation,
-  .interlude {
-    transition-duration: 1ms;
+  .clip {
+    transition: none;
   }
 
-  .viewport .line :is(.text, .translation) {
+  .viewport .line :is(.text, .translation),
+  .viewport .interlude .clip {
     filter: none;
   }
 
   .interlude[data-open] .dots {
     animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .viewport {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .viewport .line :is(.text, .translation),
+  .viewport .interlude .clip {
+    filter: none;
+  }
+
+  .line {
+    color: CanvasText;
+    opacity: 1;
+    outline: 1px solid transparent;
+  }
+
+  .line:not([data-active]) {
+    color: CanvasText;
+    opacity: 0.72;
+  }
+
+  .line:hover {
+    opacity: 1;
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .line:focus-visible {
+    opacity: 1;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .line[data-active] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+    opacity: 1;
+  }
+
+  .line[data-active]:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+  }
+
+  .line[data-active] .text {
+    text-shadow: none;
+  }
+
+  .interlude:not([data-open]) .clip {
+    opacity: 0.72;
+  }
+
+  .dot {
+    forced-color-adjust: none;
+    background-color: CanvasText;
+    border: 1px solid ButtonBorder;
+  }
+
+  .interlude[data-open] .dot {
+    background-color: Highlight;
   }
 }

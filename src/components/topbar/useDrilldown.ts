@@ -39,6 +39,9 @@ export function useDrilldown(open: boolean, onMenuKeyDown: (event: KeyboardEvent
   /** 화면을 바꾼 뒤 초점을 둘 곳을 정하는 방법. 메뉴를 처음 열 때는 useMenu가 맡으므로 비워 둔다. */
   const focusAfterSwitch = useRef<"enter" | "back" | null>(null);
 
+  /** 직전 렌더의 열림 상태. 열림 직후(또는 닫힘 도중 재열림)에는 드릴다운 전환 없이 즉시 depth 0 높이를 맞춘다. */
+  const prevOpenRef = useRef(false);
+
   // 다시 열 때 처음 화면부터 보인다. 닫는 동안에는 보던 화면을 그대로 두어, 처음 화면으로 밀려 돌아가며 닫히지 않게 한다.
   // 닫혀 있는 동안(display: none) 바꾸므로 화면 전환 효과도 보이지 않는다.
   const [wasOpen, setWasOpen] = useState(open);
@@ -51,10 +54,18 @@ export function useDrilldown(open: boolean, onMenuKeyDown: (event: KeyboardEvent
   // 보이는 화면의 내용이 늘거나 줄어도(플레이리스트를 새로 만듦) 따라간다.
   // 처음 화면의 높이는 --first-height로 알려, 긴 목록을 담은 하위 화면이 그 높이까지 쓰게 한다(TopBar.module.css의 .menuListView).
   useLayoutEffect(() => {
+    if (!open) {
+      prevOpenRef.current = false;
+      return;
+    }
+    const justOpened = !prevOpenRef.current;
+    prevOpenRef.current = true;
+
     const viewport = viewportRef.current;
     const active = viewport?.querySelector<HTMLElement>(':scope > [data-state="active"]');
     const first = viewport?.querySelector<HTMLElement>(":scope > [data-state]");
-    if (!open || !viewport || !active || !first) return;
+    if (!viewport || !active || !first) return;
+    if (justOpened) viewport.setAttribute("data-drill-reset", "");
     let lastFirstH = -1;
     let lastActiveH = -1;
     const fit = () => {
@@ -70,6 +81,10 @@ export function useDrilldown(open: boolean, onMenuKeyDown: (event: KeyboardEvent
       }
     };
     fit();
+    if (justOpened) {
+      void viewport.offsetHeight;
+      viewport.removeAttribute("data-drill-reset");
+    }
     const observer = new ResizeObserver(fit);
     observer.observe(active);
     if (first !== active) observer.observe(first);
@@ -97,9 +112,10 @@ export function useDrilldown(open: boolean, onMenuKeyDown: (event: KeyboardEvent
   }, []);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (depth > 0 && (event.key === "ArrowLeft" || event.key === "Escape")) {
-      // Escape가 메뉴 전체를 닫지 않도록 표시한다(useMenu 참고).
+    if (depth > 0 && !event.nativeEvent.isComposing && (event.key === "ArrowLeft" || event.key === "Escape")) {
+      // Escape가 메뉴 전체나 아래 화면까지 닫지 않도록 소비한다(useMenu 참고).
       event.preventDefault();
+      event.stopPropagation();
       back();
       return;
     }

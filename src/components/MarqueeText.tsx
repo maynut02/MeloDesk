@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type FocusEvent, type ReactNode } from "react";
+import { prefersReducedMotion } from "@/lib/motion";
 import styles from "./MarqueeText.module.css";
 
 /** 반복되는 두 글자 사이 간격(px). */
@@ -14,11 +15,6 @@ const ROW_HOLD_MS = 800;
 
 const BOX_STYLE = { "--fade": `${FADE_PX}px` } as CSSProperties;
 const TRACK_STYLE = { "--gap": `${GAP_PX}px` } as CSSProperties;
-const reducedMotionQuery = typeof window !== "undefined" ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
-
-function prefersReducedMotion(): boolean {
-  return reducedMotionQuery?.matches ?? false;
-}
 
 const resizeHandlers = new WeakMap<Element, (entry: ResizeObserverEntry) => void>();
 let sharedResizeObserver: ResizeObserver | null = null;

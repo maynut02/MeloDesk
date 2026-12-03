@@ -8,7 +8,8 @@ import { PageScroll } from "@/components/PageScroll";
 import { Backdrop } from "@/components/player/Backdrop";
 import { useNowPlaying } from "@/components/player/nowPlayingContext";
 import { Section, SectionMore } from "@/components/Section";
-import { SkeletonRows } from "@/components/tracks/SkeletonRows";
+import skeleton from "@/components/Skeleton.module.css";
+import { SkeletonRows, useContentFade } from "@/components/tracks/SkeletonRows";
 import { SongRows } from "@/components/tracks/SongRows";
 import { api } from "@/lib/api";
 import { setSubscribed } from "@/lib/library";
@@ -28,6 +29,7 @@ const loadArtist = (id: string) => api.artist(id);
  */
 export function ArtistPage({ id }: { id: string }) {
   const artist = useLoaded(loadArtist, id);
+  const contentFadeRef = useContentFade(artist.state === "loading", artist.state === "ready");
   usePageTitle(artist.state === "ready" && artist.value.name ? artist.value.name : "아티스트");
   return (
     <>
@@ -37,11 +39,15 @@ export function ArtistPage({ id }: { id: string }) {
           {artist.state === "loading" ? (
             <div aria-busy="true" aria-label="불러오는 중">
               <div className={styles.headerSkeleton} aria-hidden="true">
-                <span className={`${styles.coverSkeleton} ${styles.coverSkeletonRound}`} />
+                <span className={`${skeleton.block} ${styles.coverSkeleton} ${styles.coverSkeletonRound}`} />
                 <div className={styles.infoSkeleton}>
-                  <span className={`${styles.lineSkeleton} ${styles.titleSkeleton}`} />
-                  <span className={`${styles.lineSkeleton} ${styles.metaSkeleton}`} />
-                  <span className={styles.actionsSkeleton} />
+                  <span className={`${skeleton.block} ${styles.lineSkeleton} ${styles.titleSkeleton}`} />
+                  <span className={`${skeleton.block} ${skeleton.subtle} ${styles.lineSkeleton} ${styles.metaSkeleton}`} />
+                  <div className={styles.actionsSkeleton}>
+                    <span className={`${skeleton.block} ${styles.actionPillPrimary}`} />
+                    <span className={`${skeleton.block} ${skeleton.subtle} ${styles.actionPillMiddle}`} />
+                    <span className={`${skeleton.block} ${skeleton.subtle} ${styles.actionPillEnd}`} />
+                  </div>
                 </div>
               </div>
               <SkeletonRows count={6} />
@@ -55,7 +61,9 @@ export function ArtistPage({ id }: { id: string }) {
               </button>
             </div>
           ) : (
-            <Found artist={artist.value} />
+            <div ref={contentFadeRef}>
+              <Found artist={artist.value} />
+            </div>
           )}
         </main>
       </PageScroll>
