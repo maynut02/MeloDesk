@@ -14,7 +14,7 @@
   <a href="https://github.com/maynut02/MeloDesk/releases/latest">
     <img src="https://img.shields.io/github/v/release/maynut02/MeloDesk?label=release&color=ef4da8" alt="Latest Release" />
   </a>
-  <a href="#download">
+  <a href="#다운로드-및-실행">
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4" alt="Windows x64" />
   </a>
   <a href="./LICENSE">
@@ -23,27 +23,20 @@
 </p>
 
 <p>
-  <a href="#preview">미리보기</a>
+  <a href="#미리보기">미리보기</a>
   &nbsp;·&nbsp;
-  <a href="#features">주요 기능</a>
+  <a href="#주요-기능">주요 기능</a>
   &nbsp;·&nbsp;
-  <a href="#download">다운로드</a>
+  <a href="#다운로드-및-실행">다운로드</a>
   &nbsp;·&nbsp;
-  <a href="#docs">개발 및 문서</a>
+  <a href="#개발-및-기술-문서">개발 및 문서</a>
 </p>
 
 </div>
 
-<br />
+---
 
-<a id="preview"></a>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/section-preview-dark.webp" />
-  <source media="(prefers-color-scheme: light)" srcset="./assets/readme/section-preview-light.webp" />
-  <img alt="01 미리보기" src="./assets/readme/section-preview-dark.webp" width="100%" />
-</picture>
-
-<br />
+## 미리보기
 
 <div align="center">
   <img src="./assets/screenshots/home.webp" alt="MeloDesk 메인 화면 — 홈 추천, 고정형 재생목록, 실시간 가사 미니 바" width="100%" />
@@ -64,16 +57,9 @@
   <p><sub><strong>플로팅 미니 플레이어 (<code>Alt+M</code>)</strong> · Windows 11 네이티브 Gaussian Blur · 위/아래 자동 배치 분리형 재생목록 (<code>Q</code>)</sub></p>
 </div>
 
-<br />
+---
 
-<a id="features"></a>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/section-features-dark.webp" />
-  <source media="(prefers-color-scheme: light)" srcset="./assets/readme/section-features-light.webp" />
-  <img alt="02 주요 기능" src="./assets/readme/section-features-dark.webp" width="100%" />
-</picture>
-
-<br />
+## 주요 기능
 
 - **🎵 YouTube Music 네이티브 탐색 및 보관함 관리**
   연결한 Google 계정의 홈 추천, 둘러보기, 검색(자동완성·검색 기록), 보관함, 좋아요·싫어요, 플레이리스트 생성·편집·순서 변경, 아티스트·앨범, 재생 기록, 동적 목록(`upNext`)을 앱 안에서 바로 다룹니다.
@@ -93,16 +79,9 @@
 - **🪶 저메모리 트레이 & 인앱 자동 업데이트**
   최소화·트레이 숨김 시 WebView2 `TrySuspend()` 저메모리 모드로 백그라운드 재생을 유지하며, Windows DPAPI 암호화 쿠키 영구 저장, 앱 시작 시 자동 업데이트 감지·`SHA256SUMS.txt` 상수 시간 무결성 검증·단일 실행 파일 자동 교체를 지원합니다.
 
-<br />
+---
 
-<a id="download"></a>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/section-download-dark.webp" />
-  <source media="(prefers-color-scheme: light)" srcset="./assets/readme/section-download-light.webp" />
-  <img alt="03 다운로드 및 실행" src="./assets/readme/section-download-dark.webp" width="100%" />
-</picture>
-
-<br />
+## 다운로드 및 실행
 
 <a href="https://github.com/maynut02/MeloDesk/releases/latest">
   <img src="./assets/readme/download-banner.webp" alt="MeloDesk.exe 최신 버전 다운로드" width="100%" />
@@ -117,16 +96,9 @@
 > [!NOTE]
 > **Windows SmartScreen 안내**: 별도의 상용 코드 서명 인증서 없이 GitHub Actions에서 오픈소스 소스 코드로부터 직접 빌드됩니다. 처음 실행 시 "Windows의 PC 보호" 안내가 표시되면 **추가 정보 → 실행**을 선택해 주세요.
 
-<br />
+---
 
-<a id="docs"></a>
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/section-docs-dark.webp" />
-  <source media="(prefers-color-scheme: light)" srcset="./assets/readme/section-docs-light.webp" />
-  <img alt="04 개발 및 기술 문서" src="./assets/readme/section-docs-dark.webp" width="100%" />
-</picture>
-
-<br />
+## 개발 및 기술 문서
 
 <details>
 <summary><strong>🛠️ 개발, 빌드 및 릴리즈 가이드</strong></summary>
