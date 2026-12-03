@@ -57,6 +57,7 @@ import {
 import { showToast } from "@/lib/toast";
 import {
   checkForUpdates,
+  checkForUpdatesOnAboutOpen,
   FALLBACK_RELEASES_URL,
   FALLBACK_REPOSITORY_URL,
   formatBytesMb,
@@ -940,10 +941,14 @@ export function SettingsDrilldownViews({
   const enterSub = (which: SettingsSub) => ({
     onClick: (event: MouseEvent<HTMLElement>) => {
       setSub(which);
+      if (which === "about") void checkForUpdatesOnAboutOpen();
       enter1.onClick(event);
     },
     onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
-      if (event.key === "ArrowRight") setSub(which);
+      if (event.key === "ArrowRight") {
+        setSub(which);
+        if (which === "about") void checkForUpdatesOnAboutOpen();
+      }
       enter1.onKeyDown(event);
     },
   });

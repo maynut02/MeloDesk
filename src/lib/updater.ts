@@ -39,15 +39,23 @@ let snapshot: UpdaterSnapshot = {
   error: null,
 };
 
+type ActiveCheck = {
+  promise: Promise<UpdateCheckResult | null>;
+  silent: boolean;
+};
+
 const listeners = new Set<() => void>();
 let appInfoInFlight: Promise<AppInfo | null> | null = null;
-let checkInFlight: Promise<UpdateCheckResult | null> | null = null;
+let activeCheck: ActiveCheck | null = null;
 let installInFlight: Promise<boolean> | null = null;
 let progressUnlisten: (() => void) | null = null;
 let startupCheckScheduled = false;
+let lastInteractiveCheckAt = 0;
 
 /** 콜드 스타트·홈 피드 로딩을 방해하지 않도록 앱 시작 후 여유를 두고 백그라운드 확인한다. */
 const STARTUP_CHECK_DELAY_MS = 2500;
+/** 정보 화면을 짧은 시간 안에 반복 출입할 때 GitHub API 재호출을 막는 쿨다운(ms). */
+const ABOUT_AUTO_CHECK_COOLDOWN_MS = 10_000;
 
 function setSnapshot(patch: Partial<UpdaterSnapshot>): void {
   const next: UpdaterSnapshot = { ...snapshot, ...patch };
@@ -104,17 +112,27 @@ export function loadAppInfo(): Promise<AppInfo | null> {
 export function checkForUpdates(options?: { silent?: boolean }): Promise<UpdateCheckResult | null> {
   const silent = options?.silent === true;
   if (isBusyTransfer(snapshot.status)) return Promise.resolve(snapshot.updateInfo);
-  if (silent && (snapshot.status !== "idle" || checkInFlight)) {
+  if (silent && (snapshot.status !== "idle" || activeCheck)) {
     return Promise.resolve(snapshot.updateInfo);
   }
-  if (checkInFlight) return checkInFlight;
+  if (activeCheck) {
+    // 백그라운드 조용한 확인이 진행 중일 때 사용자가 직접 확인(또는 정보 진입)하면 중복 요청 없이 대화형 상태로 승격한다.
+    if (!silent && activeCheck.silent) {
+      activeCheck.silent = false;
+      lastInteractiveCheckAt = Date.now();
+      setSnapshot({ status: "checking", error: null, progress: null });
+    }
+    return activeCheck.promise;
+  }
 
   void loadAppInfo();
   if (!silent) {
+    lastInteractiveCheckAt = Date.now();
     setSnapshot({ status: "checking", error: null, progress: null });
   }
 
-  const request = api
+  const entry: ActiveCheck = { silent, promise: Promise.resolve(null) };
+  entry.promise = api
     .checkUpdate()
     .then(
       (result) => {
@@ -128,7 +146,7 @@ export function checkForUpdates(options?: { silent?: boolean }): Promise<UpdateC
         return result;
       },
       (error: unknown) => {
-        if (silent) return null;
+        if (entry.silent) return null;
         const message = apiErrorMessage(error, "업데이트를 확인하지 못했습니다. 네트워크 연결을 확인해 주세요.");
         setSnapshot({
           status: "error",
@@ -139,11 +157,11 @@ export function checkForUpdates(options?: { silent?: boolean }): Promise<UpdateC
       },
     )
     .finally(() => {
-      if (checkInFlight === request) checkInFlight = null;
+      if (activeCheck === entry) activeCheck = null;
     });
 
-  checkInFlight = request;
-  return request;
+  activeCheck = entry;
+  return entry.promise;
 }
 
 /** 앱 실행 직후 1회만 백그라운드로 새 버전을 조용히 감지한다. */
@@ -153,6 +171,29 @@ export function scheduleStartupUpdateCheck(): void {
   window.setTimeout(() => {
     void checkForUpdates({ silent: true });
   }, STARTUP_CHECK_DELAY_MS);
+}
+
+/**
+ * 설정 → 정보 화면에 진입할 때 자동으로 최신 버전을 확인한다.
+ * - 이미 새 버전이 감지됐거나(`available`) 확인·다운로드·검증·설치 중이면 화면을 방해하지 않고 유지한다.
+ * - 직전 확인으로부터 10초 이내에 `up-to-date`로 다시 들어온 경우 중복 호출을 건너뛴다.
+ */
+export function checkForUpdatesOnAboutOpen(): Promise<UpdateCheckResult | null> {
+  if (
+    isBusyTransfer(snapshot.status) ||
+    snapshot.status === "checking" ||
+    snapshot.status === "available"
+  ) {
+    return Promise.resolve(snapshot.updateInfo);
+  }
+  if (
+    snapshot.status === "up-to-date" &&
+    lastInteractiveCheckAt > 0 &&
+    Date.now() - lastInteractiveCheckAt < ABOUT_AUTO_CHECK_COOLDOWN_MS
+  ) {
+    return Promise.resolve(snapshot.updateInfo);
+  }
+  return checkForUpdates();
 }
 
 /** 확인된 최신 업데이트를 내려받아 SHA-256 무결성 검증 후 설치를 시작한다. */
