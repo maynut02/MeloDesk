@@ -259,22 +259,34 @@ export function formatPublishedDate(iso: string | null): string | null {
   return `${y}. ${m}. ${d}.`;
 }
 
-/** GitHub 릴리즈 본문의 마크다운 기호(`##`, `- `, `**`, `` ` ``)를 읽기 좋은 일반 텍스트로 정리한다. */
+/** GitHub 릴리즈 본문의 배너 이미지·HTML·마크다운 기호를 앱 내 미리보기용 일반 텍스트로 정리한다. */
 export function formatReleaseNotes(raw: string | null | undefined): string {
   if (!raw) return "";
   return raw
     .replace(/\r\n/g, "\n")
     .split("\n")
-    .map((line) =>
-      line
-        .replace(/^\s{0,3}#{1,6}\s+/, "")
-        .replace(/^\s*[-*]\s+/, "• ")
+    .map((line) => {
+      const stripped = line
+        .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
+        .replace(/<[^>]+>/g, "")
+        .trim();
+      if (
+        !stripped ||
+        /^[-*]$/.test(stripped) ||
+        /^[-*_]{3,}$/.test(stripped) ||
+        /^(?:\*\*)?(?:전체 변경 내역|전체 커밋|Full Changelog)(?:\*\*)?:\s*https?:\/\//i.test(stripped)
+      ) {
+        return "";
+      }
+      return stripped
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^[-*]\s+/, "• ")
         .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
         .replace(/\*\*([^*]+)\*\*/g, "$1")
         .replace(/__([^_]+)__/g, "$1")
         .replace(/`([^`]+)`/g, "$1")
-        .trimEnd(),
-    )
+        .trimEnd();
+    })
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

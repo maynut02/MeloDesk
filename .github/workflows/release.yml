@@ -182,7 +182,8 @@ jobs:
             "**전체 커밋**: https://github.com/$repo/commits/$tag"
           }
 
-          $notes = "$changelogBody`n`n---`n$footer`n"
+          $banner = "<p align=`"center`"><img src=`"https://github.com/$repo/blob/main/assets/readme/release-banner.webp?raw=true`" alt=`"MeloDesk Release`" width=`"100%`" /></p>"
+          $notes = "$banner`n`n$changelogBody`n`n---`n$footer`n"
           Set-Content -Path $notesFile -Value $notes -Encoding utf8 -NoNewline
 
           $assets = (Get-ChildItem "release-assets" -File | Sort-Object Name).FullName

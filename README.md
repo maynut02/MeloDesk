@@ -1,108 +1,132 @@
 <div align="center">
 
-<img src="./assets/icon.svg" alt="MeloDesk 아이콘" width="104" height="104" />
+<a href="https://github.com/maynut02/MeloDesk/releases/latest">
+  <img src="./assets/readme/hero.webp" alt="MeloDesk — 가사·번역·AirPlay 2를 품은 Windows용 경량 YouTube Music 데스크톱 플레이어" width="100%" />
+</a>
 
-<h1>MeloDesk</h1>
-
-<p>
-  <strong>가사·번역·AirPlay 2를 품은 Windows용 경량 YouTube Music 데스크톱 플레이어</strong><br />
-  <sub>Tauri v2 · React 19 · Native Rust Audio · AirPlay 2 · Windows 11 Native Blur</sub>
-</p>
+<br />
+<br />
 
 <p>
   <a href="https://github.com/maynut02/MeloDesk/actions/workflows/ci.yml">
     <img src="https://github.com/maynut02/MeloDesk/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>
   <a href="https://github.com/maynut02/MeloDesk/releases/latest">
-    <img src="https://img.shields.io/github/v/release/maynut02/MeloDesk?label=release&color=6366f1" alt="Latest Release" />
+    <img src="https://img.shields.io/github/v/release/maynut02/MeloDesk?label=release&color=ef4da8" alt="Latest Release" />
   </a>
-  <a href="#다운로드-및-실행">
+  <a href="#download">
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-0078D4" alt="Windows x64" />
   </a>
   <a href="./LICENSE">
-    <img src="https://img.shields.io/badge/license-MIT-3b82f6" alt="MIT License" />
+    <img src="https://img.shields.io/badge/license-MIT-8b5cf6" alt="MIT License" />
   </a>
 </p>
 
 <p>
-  <a href="https://github.com/maynut02/MeloDesk/releases/latest"><strong>⬇️ 최신 버전 다운로드 (MeloDesk.exe)</strong></a>
+  <a href="#preview">미리보기</a>
   &nbsp;·&nbsp;
-  <a href="#미리보기">미리보기</a>
+  <a href="#features">주요 기능</a>
   &nbsp;·&nbsp;
-  <a href="#주요-기능">주요 기능</a>
+  <a href="#download">다운로드</a>
   &nbsp;·&nbsp;
-  <a href="#개발-및-기술-문서">개발 및 문서</a>
+  <a href="#docs">개발 및 문서</a>
 </p>
 
 </div>
 
----
+<br />
 
-## 미리보기
+<a id="preview"></a>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/section-preview-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/readme/section-preview-light.webp" />
+  <img alt="01 미리보기" src="./assets/readme/section-preview-dark.webp" width="100%" />
+</picture>
+
+<br />
 
 <div align="center">
-  <img src="./assets/screenshots/home.webp" alt="MeloDesk 메인 화면 — 홈, 재생목록, 실시간 가사 바" width="100%" />
-  <p><sub>메인 화면 · 홈 추천 · 고정형 재생목록 · 실시간 가사 미니 바</sub></p>
+  <img src="./assets/screenshots/home.webp" alt="MeloDesk 메인 화면 — 홈 추천, 고정형 재생목록, 실시간 가사 미니 바" width="100%" />
+  <p><sub><strong>메인 화면</strong> · 홈 추천 · 사이드바 &amp; 현재 재생목록 · 실시간 가사 미니 바</sub></p>
 </div>
 
-| 확장 재생 & 실시간 싱크 가사 | 플로팅 미니 플레이어 & 분리형 재생목록 (`Alt+M`) |
-| :---: | :---: |
-| ![MeloDesk 확장 재생 및 싱크 가사 화면](./assets/screenshots/player-lyrics.webp) | ![MeloDesk 플로팅 미니 플레이어 및 분리형 재생목록](./assets/screenshots/mini-player.webp) |
+<br />
 
----
+<div align="center">
+  <img src="./assets/screenshots/player-lyrics.webp" alt="MeloDesk 확장 재생 및 실시간 싱크 가사 화면" width="100%" />
+  <p><sub><strong>확장 재생 &amp; 싱크 가사</strong> · 앨범 아트 기반 배경색 · 실시간 싱크 가사·번역 · AirPlay 출력 전환</sub></p>
+</div>
 
-## 주요 기능
+<br />
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🎵 YouTube Music 네이티브 탐색</h3>
-      연결한 Google 계정의 홈 추천, 둘러보기, 검색(자동완성·기록), 보관함, 좋아요·싫어요, 플레이리스트 생성·편집·정렬, 아티스트·앨범, 재생 기록, 동적 목록(<code>upNext</code>)을 앱 안에서 바로 다룹니다.
-    </td>
-    <td width="50%" valign="top">
-      <h3>⚡ 네이티브 Rust 오디오 엔진</h3>
-      숨겨진 브라우저 없이 Rust에서 직접 스트림을 해석·디코딩(<code>Symphonia</code> + <code>opus-pure</code> → WASAPI)합니다. 256kbps Premium(Opus 774 / AAC 141), 음질 3단계, 크로스페이드, 음량 평준화, 5밴드 EQ, Windows SMTC를 지원합니다.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>📡 네이티브 AirPlay 2 무선 송출</h3>
-      Windows DNS-SD 자동 장치 탐색 및 9종 기기 아이콘 표시, HAP 암호화 RTSP + ChaCha20-Poly1305 RTP 스트리밍, PTP 클록 동기화(8단계 지연 설정), 양방향 볼륨 및 HomePod 터치 원격 제어를 제공합니다.
-    </td>
-    <td width="50%" valign="top">
-      <h3>🪟 플로팅 미니 플레이어 (<code>Alt+M</code>)</h3>
-      Windows 11 네이티브 Gaussian Blur(<code>Windows.UI.Composition</code>)가 적용된 항상 위 알약 플레이어(360~720px 리사이즈, 실시간 싱크 가사)와 위/아래 자동 배치 분리형 재생목록(<code>Q</code>)을 지원합니다.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>📝 다중 가사 제공자 & 싱크 편집기</h3>
-      YouTube Music · LRCLIB · NetEase · QQ Music 병렬 검색과 로컬 SQLite 캐싱을 제공하며, 실시간 탭 싱크 편집, 전체 오프셋 보정, 줄별 번역(<code>T</code>), 변경 기록 조회·복원을 지원합니다.
-    </td>
-    <td width="50%" valign="top">
-      <h3>🪶 저메모리 트레이 & 인앱 업데이트</h3>
-      최소화·트레이 숨김 시 WebView2 <code>TrySuspend()</code> 저메모리 모드로 백그라운드 재생을 유지하며, Windows DPAPI 암호화 쿠키, 앱 시작 시 자동 업데이트 감지·SHA-256 검증·자동 교체를 지원합니다.
-    </td>
-  </tr>
-</table>
+<div align="center">
+  <img src="./assets/screenshots/mini-player.webp" alt="MeloDesk 플로팅 미니 플레이어 및 분리형 재생목록" width="520" />
+  <p><sub><strong>플로팅 미니 플레이어 (<code>Alt+M</code>)</strong> · Windows 11 네이티브 Gaussian Blur · 위/아래 자동 배치 분리형 재생목록 (<code>Q</code>)</sub></p>
+</div>
 
----
+<br />
 
-## 다운로드 및 실행
+<a id="features"></a>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/section-features-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/readme/section-features-light.webp" />
+  <img alt="02 주요 기능" src="./assets/readme/section-features-dark.webp" width="100%" />
+</picture>
 
-[Releases 페이지](https://github.com/maynut02/MeloDesk/releases/latest)에서 GitHub Actions로 자동 빌드된 Windows x64 단일 실행 파일을 받을 수 있습니다.
+<br />
 
-- **`MeloDesk.exe`**: 별도 설치 없이 바로 실행하는 단일 실행 파일 (새 버전 출시 시 앱 내 자동 감지 · SHA-256 무결성 검증 · 원클릭 교체 업데이트)
-- **`SHA256SUMS.txt`**: 배포 파일의 SHA-256 체크섬
+- **🎵 YouTube Music 네이티브 탐색 및 보관함 관리**
+  연결한 Google 계정의 홈 추천, 둘러보기, 검색(자동완성·검색 기록), 보관함, 좋아요·싫어요, 플레이리스트 생성·편집·순서 변경, 아티스트·앨범, 재생 기록, 동적 목록(`upNext`)을 앱 안에서 바로 다룹니다.
 
-**요구 사항**: Windows 10 / 11 (64-bit) · Microsoft Edge WebView2 Runtime (Windows 11 기본 포함) · AirPlay 2 사용 시 동일 로컬 네트워크(LAN) 연결
+- **⚡ 네이티브 Rust 오디오 엔진**
+  숨겨진 브라우저 없이 Rust에서 직접 스트림을 해석(QuickJS 샌드박스 cipher + 선택적 로컬 `yt-dlp` 폴백)하고 디코딩(`Symphonia` + `opus-pure`, 256kbps Premium Opus 774 / AAC 141 포함)해 WASAPI로 출력합니다. 오디오 품질 3단계, 듀얼 덱 크로스페이드, `loudnessDb` 음량 평준화, 5밴드 그래픽 EQ, Windows SMTC 연동을 지원합니다.
+
+- **📡 네이티브 AirPlay 2 무선 출력**
+  Windows DNS-SD 자동 탐색 및 9종 기기 아이콘 표시, HAP 암호화 RTSP + ChaCha20-Poly1305 RTP 스트리밍, PTP(IEEE 1588) 클록 동기화 및 8단계 지연 설정, 앱 ↔ 기기 양방향 볼륨 동기화와 HomePod 터치·원격 제어를 제공합니다.
+
+- **🪟 플로팅 미니 플레이어 & 분리형 재생목록 (`Alt+M`)**
+  Windows 11 네이티브 Gaussian Blur(`Windows.UI.Composition`)가 적용된 항상 위 알약 플레이어(좌우 리사이즈 360~720px, 실시간 싱크 가사, 호버 재생·모핑 볼륨바)와 화면 여유 공간에 따라 위/아래로 자동 배치되는 분리형 재생목록(`Q`)을 지원합니다.
+
+- **📝 다중 가사 제공자 & 인터랙티브 싱크 편집기**
+  YouTube Music · LRCLIB · NetEase · QQ Music 병렬 검색과 로컬 SQLite 캐싱을 제공하며, LRC/일반 가사 편집, 실시간 탭 싱크 입력, 전체 오프셋 보정, 줄별 번역(`T`), 변경 기록 조회·복원을 지원합니다.
+
+- **🪶 저메모리 트레이 & 인앱 자동 업데이트**
+  최소화·트레이 숨김 시 WebView2 `TrySuspend()` 저메모리 모드로 백그라운드 재생을 유지하며, Windows DPAPI 암호화 쿠키 영구 저장, 앱 시작 시 자동 업데이트 감지·`SHA256SUMS.txt` 상수 시간 무결성 검증·단일 실행 파일 자동 교체를 지원합니다.
+
+<br />
+
+<a id="download"></a>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/section-download-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/readme/section-download-light.webp" />
+  <img alt="03 다운로드 및 실행" src="./assets/readme/section-download-dark.webp" width="100%" />
+</picture>
+
+<br />
+
+<a href="https://github.com/maynut02/MeloDesk/releases/latest">
+  <img src="./assets/readme/download-banner.webp" alt="MeloDesk.exe 최신 버전 다운로드" width="100%" />
+</a>
+
+<br />
+<br />
+
+- **배포 파일**: [GitHub Releases](https://github.com/maynut02/MeloDesk/releases/latest)에서 단일 실행 파일(`MeloDesk.exe`)과 체크섬(`SHA256SUMS.txt`)을 제공합니다.
+- **요구 사항**: Windows 10 / 11 (64-bit) · Microsoft Edge WebView2 Runtime (Windows 11 기본 포함) · AirPlay 2 사용 시 동일 로컬 네트워크(LAN) 연결
 
 > [!NOTE]
 > **Windows SmartScreen 안내**: 별도의 상용 코드 서명 인증서 없이 GitHub Actions에서 오픈소스 소스 코드로부터 직접 빌드됩니다. 처음 실행 시 "Windows의 PC 보호" 안내가 표시되면 **추가 정보 → 실행**을 선택해 주세요.
 
----
+<br />
 
-## 개발 및 기술 문서
+<a id="docs"></a>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/section-docs-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/readme/section-docs-light.webp" />
+  <img alt="04 개발 및 기술 문서" src="./assets/readme/section-docs-dark.webp" width="100%" />
+</picture>
+
+<br />
 
 <details>
 <summary><strong>🛠️ 개발, 빌드 및 릴리즈 가이드</strong></summary>
@@ -210,8 +234,4 @@ MeloDesk 자체의 원격 텔레메트리·분석·크래시 리포팅 서버는
 
 ---
 
-## 면책 조항 및 라이선스
-
-MeloDesk는 독립적으로 개발된 비공식 서드파티 데스크톱 클라이언트이며, Google / YouTube / YouTube Music, Apple / AirPlay / HomePod, NetEase(NetEase Cloud Music), Tencent(QQ Music) 및 각 권리자와 제휴하거나 공식 보증을 받지 않습니다. 언급된 모든 제품명, 서비스명 및 상표는 각 소유자의 자산입니다.
-
-소스 코드는 [MIT License](./LICENSE) (`Copyright (c) 2026 MayNut`)에 따라 배포됩니다. 번들된 폰트(Pretendard — SIL OFL 1.1), 오디오 디코더(Symphonia — MPL-2.0, `opus-pure` — BSD-3-Clause), 아이콘(UI8 / IconMCP — MIT) 등 오픈소스 저작권 고지는 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)를 참고해 주세요.
+<sub>MeloDesk는 독립적으로 개발된 비공식 서드파티 데스크톱 클라이언트이며, Google / YouTube / YouTube Music, Apple / AirPlay / HomePod, NetEase, Tencent 및 각 권리자와 제휴하거나 공식 보증을 받지 않습니다. 소스 코드는 <a href="./LICENSE">MIT License</a>로 배포되며, 오픈소스 고지는 <a href="./THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>를 참고해 주세요.</sub>
