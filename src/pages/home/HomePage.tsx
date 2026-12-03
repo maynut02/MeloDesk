@@ -70,6 +70,8 @@ function Shelves() {
     setCachedChips(incomingChips);
   }
 
+  const hasExactChipMatch = chipParams !== "" && chips.some((chip) => chip.params === chipParams);
+
   return (
     <>
       {chips.length > 0 ? (
@@ -81,7 +83,9 @@ function Shelves() {
           {...drag}
         >
           {chips.map((chip) => {
-            const active = chipParams !== "" && (chip.selected || chip.params === chipParams);
+            const active =
+              chipParams !== "" &&
+              (hasExactChipMatch ? chip.params === chipParams : home.state === "ready" && chip.selected);
             return (
               <button
                 key={chip.label}
