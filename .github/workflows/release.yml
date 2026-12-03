@@ -126,7 +126,7 @@ jobs:
 
           $prevTag = (git tag --list "v*" --merged HEAD --sort=-v:refname | Where-Object { $_ -and $_ -ne $tag } | Select-Object -First 1)
           $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
-          $rawCommits = @(git log $range --no-merges --format="%h%x09%s")
+          $rawCommits = @(git log $range --no-merges --format="%H%x09%h%x09%s")
 
           $groups = [ordered]@{
             feat     = [System.Collections.Generic.List[string]]::new()
@@ -145,10 +145,11 @@ jobs:
 
           foreach ($line in $rawCommits) {
             if (-not $line) { continue }
-            $parts = $line -split "`t", 2
-            if ($parts.Length -lt 2) { continue }
-            $sha = $parts[0].Trim()
-            $subject = $parts[1].Trim()
+            $parts = $line -split "`t", 3
+            if ($parts.Length -lt 3) { continue }
+            $fullSha = $parts[0].Trim()
+            $shortSha = $parts[1].Trim()
+            $subject = $parts[2].Trim()
             if ($subject -match '^chore\(release\):') { continue }
 
             $bucket = "other"
@@ -160,7 +161,7 @@ jobs:
               if ($groups.Contains($type)) { $bucket = $type }
               $display = if ($scope) { "**$scope**: $desc" } else { $desc }
             }
-            $groups[$bucket].Add("- $display ($sha)")
+            $groups[$bucket].Add("- $display ([``$shortSha``](https://github.com/$repo/commit/$fullSha))")
           }
 
           $sections = [System.Collections.Generic.List[string]]::new()
@@ -177,9 +178,9 @@ jobs:
           }
 
           $footer = if ($prevTag) {
-            "**전체 변경 내역**: https://github.com/$repo/compare/$prevTag...$tag"
+            "**전체 변경 내역**: [``$prevTag...$tag``](https://github.com/$repo/compare/$prevTag...$tag)"
           } else {
-            "**전체 커밋**: https://github.com/$repo/commits/$tag"
+            "**전체 커밋**: [``$tag``](https://github.com/$repo/commits/$tag)"
           }
 
           $banner = "<p align=`"center`"><img src=`"https://github.com/$repo/blob/main/assets/readme/release-banner.webp?raw=true`" alt=`"MeloDesk Release`" width=`"100%`" /></p>"
