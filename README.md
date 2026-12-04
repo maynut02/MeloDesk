@@ -71,6 +71,7 @@ npm run tauri:build    # 릴리즈 단일 실행 파일 생성 (src-tauri/target
 ```bash
 npm run typecheck
 npm run lint
+npm test
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
@@ -98,6 +99,7 @@ npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
 | `src-tauri/src/mini_backdrop.rs` | Windows 11 네이티브 `Windows.UI.Composition` + D2D1 Gaussian Blur 배경(미니 플레이어 알약·큐 패널) |
 | `src-tauri/src/account.rs` | 격리된 Google 로그인 WebView2 창, Windows DPAPI 암호화 쿠키 영구 저장(`account_cookies.dat`) 및 로그아웃 세션 정리 |
 | `src-tauri/src/tray.rs` | 시스템 트레이 아이콘 및 사전 예열(pre-warmed) 프레임리스 트레이 팝업 메뉴 |
+| `src-tauri/src/taskbar.rs` | Windows 작업 표시줄 썸네일 미리보기·재생 컨트롤 버튼(`ITaskbarList3`) 및 동적 창 제목 |
 | `src-tauri/src/suspend.rs` | WebView2 보안 설정(권한 차단, 외부 링크 허용 목록, 다운로드 차단) 및 최소화/트레이 시 `TrySuspend()` 저메모리 모드 |
 | `src-tauri/src/audio/` | 네이티브 Rust 오디오 엔진(`engine.rs`, `eq.rs`, `resolver.rs`, `cipher.rs`, `http_source.rs`, `opus_decoder.rs`, `smtc.rs`, `tracking.rs`) |
 | `src-tauri/src/audio/airplay/` | 네이티브 AirPlay 2 스택(DNS-SD 탐색·기기 분류, SRP/HAP 페어링, RTSP, PTP/NTP 클록, RTP 전송, DACP/MediaRemote 원격 제어) |

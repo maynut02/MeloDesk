@@ -48,8 +48,14 @@ jobs:
       - name: Frontend typecheck
         run: npm run typecheck
 
+      - name: Frontend test typecheck
+        run: npx tsc -p tsconfig.test.json --noEmit
+
       - name: Frontend lint
         run: npm run lint
+
+      - name: Frontend tests
+        run: npm test
 
       - name: Frontend production build
         run: npm run build
