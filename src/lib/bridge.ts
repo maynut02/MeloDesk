@@ -205,8 +205,8 @@ export type Requests = {
   "library:movePlaylistTrack": (id: string, videoId: string, target: MoveTarget) => null;
   /** 재생 엔진의 지금 상태. 그 뒤의 변화는 onPlayerState로 온다. */
   "player:state": () => PlayerState;
-  /** 곡을 넣는다. `autoplay`가 아니면 넣어만 두고 재생(player:play)을 기다린다. `startMs`로 시작 위치를 지정할 수 있다. */
-  "player:load": (videoId: string, autoplay: boolean, startMs?: number) => null;
+  /** 곡을 넣는다. `autoplay`가 아니면 넣어만 두고 재생(player:play)을 기다린다. `startMs`/`durationMs`로 복원 위치와 길이를 미리 알릴 수 있다. */
+  "player:load": (videoId: string, autoplay: boolean, startMs?: number, durationMs?: number) => null;
   /** 멈춘 곡을 잇거나, 넣어 둔 곡·끝난 곡의 재생을 시작한다. */
   "player:play": () => null;
   "player:pause": () => null;
@@ -251,7 +251,7 @@ export type Requests = {
   /** 창이 화면에 꽉 차 있는지 */
   "window:isMaximized": () => boolean;
   /** 항상-위 데스크톱 미니 플레이어 모드를 켜거나 끈다. 최종 적용된 상태를 돌려준다. */
-  "window:setMiniMode": (enabled: boolean) => boolean;
+  "window:setMiniMode": (enabled: boolean, reducedMotion?: boolean) => boolean;
   /** 현재 항상-위 미니 플레이어 모드인지 */
   "window:isMiniMode": () => boolean;
   /** 앱 버전·설치 형태·저장소 링크 */

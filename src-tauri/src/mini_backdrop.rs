@@ -53,6 +53,15 @@ mod imp {
     const BLUR_SATURATION: f32 = 1.45;
     /// 100ns ticks per millisecond for `Windows::Foundation::TimeSpan`.
     const TICKS_PER_MS: i64 = 10_000;
+    /// Pure-opacity choreography for `PillBackdrop`:
+    /// - Enter waits `PILL_FADE_IN_DELAY_MS` (after `MiniApp` already confirmed 2 visible `.shell`
+    ///   frames) and uses a gentle zero-slope ease-in-out curve so WinRT Gaussian blur NEVER leads
+    ///   WebView2's tinted glass UI.
+    /// - Exit dissolves faster (`140ms` vs CSS `.shell`'s `180ms`) with 0ms delay so bare blur
+    ///   NEVER lingers on screen after the pill UI fades away.
+    const PILL_FADE_IN_DELAY_MS: i64 = 16;
+    const PILL_FADE_IN_MS: i64 = 180;
+    const PILL_FADE_OUT_MS: i64 = 140;
     const QUEUE_FADE_IN_MS: i64 = 180;
     const QUEUE_FADE_OUT_MS: i64 = 150;
     const QUEUE_TRANSFORM_IN_MS: i64 = 240;
@@ -146,6 +155,10 @@ mod imp {
         offset_prop: HSTRING,
         scale_prop: HSTRING,
         ease: Option<CubicBezierEasingFunction>,
+        pill_in_ease: Option<CubicBezierEasingFunction>,
+        pill_out_ease: Option<CubicBezierEasingFunction>,
+        pill_fade_in_anim: Option<ScalarKeyFrameAnimation>,
+        pill_fade_out_anim: Option<ScalarKeyFrameAnimation>,
         fade_in_anim: Option<ScalarKeyFrameAnimation>,
         fade_out_anim: Option<ScalarKeyFrameAnimation>,
         scale_in_anim: Option<Vector3KeyFrameAnimation>,
@@ -178,9 +191,14 @@ mod imp {
 
     impl Drop for SharedCompositor {
         fn drop(&mut self) {
-            for anim in [&self.fade_in_anim, &self.fade_out_anim]
-                .into_iter()
-                .flatten()
+            for anim in [
+                &self.pill_fade_in_anim,
+                &self.pill_fade_out_anim,
+                &self.fade_in_anim,
+                &self.fade_out_anim,
+            ]
+            .into_iter()
+            .flatten()
             {
                 let _ = anim.Close();
             }
@@ -194,7 +212,10 @@ mod imp {
             {
                 let _ = anim.Close();
             }
-            if let Some(ref ease) = self.ease {
+            for ease in [&self.ease, &self.pill_in_ease, &self.pill_out_ease]
+                .into_iter()
+                .flatten()
+            {
                 let _ = ease.Close();
             }
             let _ = self.effect_brush.Close();
@@ -259,9 +280,19 @@ mod imp {
     }
 
     struct PillBackdrop {
+        opacity_prop: HSTRING,
         core: BackdropVisualCore,
         last_scale: f32,
         last_pill_w_px: f32,
+        last_pill_h_px: f32,
+        visible: bool,
+        target_open: bool,
+    }
+
+    impl Drop for PillBackdrop {
+        fn drop(&mut self) {
+            self.stop_animations();
+        }
     }
 
     struct QueueBackdrop {
@@ -422,6 +453,35 @@ mod imp {
         let ease = compositor
             .CreateCubicBezierEasingFunction(Vector2::new(0.23, 1.0), Vector2::new(0.32, 1.0))
             .ok();
+        let pill_in_ease = compositor
+            .CreateCubicBezierEasingFunction(Vector2::new(0.42, 0.0), Vector2::new(0.20, 1.0))
+            .ok();
+        let pill_out_ease = compositor
+            .CreateCubicBezierEasingFunction(Vector2::new(0.22, 1.0), Vector2::new(0.36, 1.0))
+            .ok();
+        let pill_fade_in_anim = (|| -> windows_core::Result<_> {
+            let anim = compositor.CreateScalarKeyFrameAnimation()?;
+            anim.SetDelayTime(TimeSpan {
+                Duration: PILL_FADE_IN_DELAY_MS * TICKS_PER_MS,
+            })?;
+            anim.SetDuration(TimeSpan {
+                Duration: PILL_FADE_IN_MS * TICKS_PER_MS,
+            })?;
+            if let Some(ref e) = pill_in_ease {
+                anim.InsertKeyFrameWithEasingFunction(1.0, 1.0, e)?;
+            } else {
+                anim.InsertKeyFrame(1.0, 1.0)?;
+            }
+            Ok(anim)
+        })()
+        .ok();
+        let pill_fade_out_anim = create_kf_anim!(
+            compositor,
+            CreateScalarKeyFrameAnimation,
+            pill_out_ease.as_ref(),
+            PILL_FADE_OUT_MS,
+            0.0
+        );
         let fade_in_anim = create_kf_anim!(
             compositor,
             CreateScalarKeyFrameAnimation,
@@ -460,6 +520,10 @@ mod imp {
             offset_prop: HSTRING::from("Offset"),
             scale_prop: HSTRING::from("Scale"),
             ease,
+            pill_in_ease,
+            pill_out_ease,
+            pill_fade_in_anim,
+            pill_fade_out_anim,
             fade_in_anim,
             fade_out_anim,
             scale_in_anim,
@@ -544,19 +608,30 @@ mod imp {
                 &shared.compositor,
                 &shared.effect_brush,
                 hwnd,
-                |_, _| Ok(()),
+                |root, visual| {
+                    // Start completely hidden until WebView2 presents its first live frame,
+                    // preventing the bare Gaussian-blur pill from flashing ahead of UI content.
+                    root.SetOffset(Vector3::new(0.0, 0.0, 0.0))?;
+                    visual.SetOpacity(0.0)?;
+                    visual.SetScale(Vector3::new(1.0, 1.0, 1.0))?;
+                    visual.SetIsVisible(false)
+                },
             )?;
             let mut pill = Self {
+                opacity_prop: shared.opacity_prop.clone(),
                 core,
                 last_scale: 0.0,
                 last_pill_w_px: -1.0,
+                last_pill_h_px: 0.0,
+                visible: false,
+                target_open: false,
             };
             pill.apply_geometry(pill_width_logical, scale);
             Ok(pill)
         }
 
         fn apply_geometry(&mut self, pill_width_logical: f64, scale: f64) -> u8 {
-            apply_rounded_geometry(
+            let (writes, h_px) = apply_rounded_geometry(
                 &self.core,
                 &mut self.last_scale,
                 &mut self.last_pill_w_px,
@@ -566,8 +641,77 @@ mod imp {
                 MINI_PAD_TOP,
                 None,
                 scale,
-            )
-            .0
+            );
+            if let Some(pill_h) = h_px {
+                self.last_pill_h_px = pill_h;
+            }
+            writes
+        }
+
+        fn stop_animations(&self) {
+            let _ = self.core.visual.StopAnimation(&self.opacity_prop);
+        }
+
+        fn set_visual_state(&self, opacity: f32, visible: bool) {
+            let _ = self.core.root.SetOffset(Vector3::new(0.0, 0.0, 0.0));
+            let _ = self.core.visual.SetScale(Vector3::new(1.0, 1.0, 1.0));
+            let _ = self.core.visual.SetOpacity(opacity);
+            let _ = self.core.visual.SetIsVisible(visible);
+        }
+
+        fn hide_immediately(&mut self) {
+            self.stop_animations();
+            self.set_visual_state(0.0, false);
+            self.visible = false;
+            self.target_open = false;
+        }
+
+        fn animate(&mut self, shared: &SharedCompositor, open: bool, reduced_motion: bool) {
+            if open {
+                if self.visible && self.target_open {
+                    return;
+                }
+                if reduced_motion {
+                    self.stop_animations();
+                    self.set_visual_state(1.0, true);
+                    self.visible = true;
+                    self.target_open = true;
+                    return;
+                }
+                if !self.visible {
+                    self.stop_animations();
+                    self.set_visual_state(0.0, true);
+                }
+                start_anim_or(
+                    shared.pill_fade_in_anim.as_ref(),
+                    |a| self.core.visual.StartAnimation(&self.opacity_prop, a),
+                    || {
+                        let _ = self.core.visual.SetOpacity(1.0);
+                    },
+                );
+                self.visible = true;
+                self.target_open = true;
+            } else {
+                if !self.visible {
+                    self.target_open = false;
+                    return;
+                }
+                if reduced_motion {
+                    self.hide_immediately();
+                    return;
+                }
+                if !self.target_open {
+                    return;
+                }
+                start_anim_or(
+                    shared.pill_fade_out_anim.as_ref(),
+                    |a| self.core.visual.StartAnimation(&self.opacity_prop, a),
+                    || {
+                        let _ = self.core.visual.SetOpacity(0.0);
+                    },
+                );
+                self.target_open = false;
+            }
         }
     }
 
@@ -914,6 +1058,26 @@ mod imp {
         });
     }
 
+    /// Launches pure-opacity GPU animation on `mini-player`'s pill visual (or snaps immediately
+    /// when `reduced_motion == true`), staying pixel-locked to `.shell` with zero bare-blur lead.
+    pub fn animate_pill_on_ui_thread(open: bool, reduced_motion: bool) {
+        let _ = with_active_backdrop_mut(|rt| {
+            if let Some(ref mut pill) = rt.pill {
+                pill.animate(&rt.shared, open, reduced_motion);
+            }
+        });
+    }
+
+    /// Stops pill animations and immediately hides the pill backdrop (`Opacity = 0`, `IsVisible = false`).
+    #[cfg(test)]
+    pub(crate) fn hide_pill_on_ui_thread() {
+        let _ = with_active_backdrop_mut(|rt| {
+            if let Some(ref mut pill) = rt.pill {
+                pill.hide_immediately();
+            }
+        });
+    }
+
     /// Launches fused GPU `Opacity` + `Offset` + `Scale` animation on `mini-queue`'s visual
     /// (or snaps immediately when `reduced_motion == true`).
     pub fn animate_queue_on_ui_thread(open: bool, side_up: bool, reduced_motion: bool) {
@@ -1011,6 +1175,12 @@ mod imp {
 
                     let pill = rt.pill.as_mut().unwrap();
                     let queue = rt.queue.as_mut().unwrap();
+                    // Both pill and queue backdrops MUST start completely hidden so bare Gaussian
+                    // blur never flashes ahead of WebView2's first rendered frame.
+                    assert!(!pill.visible);
+                    assert!(!pill.target_open);
+                    assert!(!pill.core.visual.IsVisible().unwrap());
+                    assert_eq!(pill.core.visual.Opacity().unwrap(), 0.0);
                     assert!(!queue.visible);
                     assert!(!queue.target_open);
                     assert!(!queue.core.visual.IsVisible().unwrap());
@@ -1034,9 +1204,61 @@ mod imp {
                     assert_eq!(pill.apply_geometry(600.0, 1.5), 4);
                     assert_eq!(queue.apply_geometry(600.0, 1.5), 4);
                     let expected_w = (600.0_f32 - 1.0) * 1.5;
+                    let expected_pill_h = (MINI_PILL_HEIGHT as f32 - 1.0) * 1.5;
                     let expected_h = (MINI_QUEUE_PANEL_HEIGHT as f32 - 1.0) * 1.5;
+                    assert!((pill.last_pill_w_px - expected_w).abs() < 0.01);
+                    assert!((pill.last_pill_h_px - expected_pill_h).abs() < 0.01);
                     assert!((queue.last_pill_w_px - expected_w).abs() < 0.01);
                     assert!((queue.last_queue_h_px - expected_h).abs() < 0.01);
+
+                    // Verify pure-opacity delayed/ease-in-out pill animation timings so WinRT blur
+                    // never leads WebView2 on enter and always finishes before WebView2 on exit.
+                    let fade_in_anim = rt.shared.pill_fade_in_anim.as_ref().expect("pill_fade_in_anim");
+                    assert_eq!(
+                        fade_in_anim.DelayTime().unwrap().Duration,
+                        PILL_FADE_IN_DELAY_MS * TICKS_PER_MS
+                    );
+                    assert_eq!(
+                        fade_in_anim.Duration().unwrap().Duration,
+                        PILL_FADE_IN_MS * TICKS_PER_MS
+                    );
+                    let fade_out_anim = rt.shared.pill_fade_out_anim.as_ref().expect("pill_fade_out_anim");
+                    assert_eq!(fade_out_anim.DelayTime().unwrap().Duration, 0);
+                    assert_eq!(
+                        fade_out_anim.Duration().unwrap().Duration,
+                        PILL_FADE_OUT_MS * TICKS_PER_MS
+                    );
+
+                    // Pure-opacity open/close on pill backdrop keeps Offset=(0,0,0) and Scale=(1,1,1) locked.
+                    pill.animate(&rt.shared, true, false);
+                    assert!(pill.visible);
+                    assert!(pill.target_open);
+                    assert_eq!(pill.core.root.Offset().unwrap(), Vector3::new(0.0, 0.0, 0.0));
+                    assert_eq!(
+                        pill.core.visual.Scale().unwrap(),
+                        Vector3::new(1.0, 1.0, 1.0)
+                    );
+
+                    pill.animate(&rt.shared, false, false);
+                    assert!(pill.visible);
+                    assert!(!pill.target_open);
+                    assert_eq!(pill.core.root.Offset().unwrap(), Vector3::new(0.0, 0.0, 0.0));
+                    assert_eq!(
+                        pill.core.visual.Scale().unwrap(),
+                        Vector3::new(1.0, 1.0, 1.0)
+                    );
+
+                    pill.animate(&rt.shared, true, true);
+                    assert!(pill.visible);
+                    assert!(pill.target_open);
+                    assert!(pill.core.visual.IsVisible().unwrap());
+                    assert_eq!(pill.core.visual.Opacity().unwrap(), 1.0);
+
+                    pill.animate(&rt.shared, false, true);
+                    assert!(!pill.visible);
+                    assert!(!pill.target_open);
+                    assert!(!pill.core.visual.IsVisible().unwrap());
+                    assert_eq!(pill.core.visual.Opacity().unwrap(), 0.0);
 
                     // Downward fused Opacity + Offset + Scale open animation: CenterPoint = (w/2, 0, 0).
                     queue.animate(&rt.shared, true, false, false);
@@ -1094,7 +1316,9 @@ mod imp {
                     assert!(!queue.core.visual.IsVisible().unwrap());
                 });
 
-                // Toggle WS_EX_LAYERED | WS_EX_TRANSPARENT click-through on BOTH HWNDs while attached.
+                // Toggle DWMWA_CLOAK + WS_EX_LAYERED | WS_EX_TRANSPARENT click-through while attached.
+                assert!(crate::suspend::set_hwnd_cloaked(pill_hwnd, true));
+                assert!(crate::suspend::set_hwnd_cloaked(pill_hwnd, false));
                 for &hwnd in &[pill_hwnd, queue_hwnd] {
                     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
                     assert_ne!(ex & WS_EX_NOREDIRECTIONBITMAP.0, 0);
@@ -1107,6 +1331,9 @@ mod imp {
 
                 // Public UI-thread wrappers + independent queue detach + re-attach + full reverse-order teardown.
                 assert!(try_update_both_on_current_thread(520.0, 1.0));
+                animate_pill_on_ui_thread(true, false);
+                hide_pill_on_ui_thread();
+                animate_pill_on_ui_thread(false, true);
                 animate_queue_on_ui_thread(true, true, false);
                 set_queue_side_on_ui_thread(false);
                 hide_queue_on_ui_thread();
@@ -1137,9 +1364,9 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    animate_queue_on_ui_thread, attach_pill_on_ui_thread, attach_queue_on_ui_thread,
-    detach_all_on_ui_thread, detach_queue_on_ui_thread, hide_queue_on_ui_thread,
-    set_queue_side_on_ui_thread, try_update_both_on_current_thread,
+    animate_pill_on_ui_thread, animate_queue_on_ui_thread, attach_pill_on_ui_thread,
+    attach_queue_on_ui_thread, detach_all_on_ui_thread, detach_queue_on_ui_thread,
+    hide_queue_on_ui_thread, set_queue_side_on_ui_thread, try_update_both_on_current_thread,
     try_update_queue_on_current_thread, update_pill_on_ui_thread, update_queue_on_ui_thread,
 };
 

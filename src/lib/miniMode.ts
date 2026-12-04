@@ -1,4 +1,5 @@
 import { api } from "./api";
+import { prefersReducedMotion } from "./motion";
 
 /**
  * 메인 창에서 항상-위 투명 알약 데스크톱 미니 플레이어 창으로 전환하는 제어 모듈.
@@ -38,7 +39,7 @@ function ensureInitialized(): void {
 export function setMiniMode(enabled: boolean): void {
   ensureInitialized();
   miniMode = enabled;
-  api.setWindowMiniMode(enabled).then(
+  api.setWindowMiniMode(enabled, prefersReducedMotion()).then(
     (confirmed) => {
       miniMode = confirmed;
     },

@@ -41,7 +41,10 @@ pub const MINI_QUEUE_CORNER_RADIUS: f64 = 28.0;
 const MINI_DEFAULT_MARGIN: f64 = 24.0;
 const MINI_SEEK_CORRIDOR_TOP: f64 = 40.0;
 const MINI_EDGE_HANDLE_PAD: f64 = 6.0;
-const MINI_REVEAL_FALLBACK: Duration = Duration::from_millis(450);
+const MAIN_FADE_OUT_MS: u64 = 190;
+const MAIN_FADE_IN_MS: u64 = 200;
+const MINI_FADE_OUT_MS: u64 = 190;
+const MINI_PREPARE_FALLBACK: Duration = Duration::from_millis(1500);
 const QUEUE_PREWARM_DELAY: Duration = Duration::from_millis(250);
 const QUEUE_READY_TIMEOUT: Duration = Duration::from_millis(600);
 const QUEUE_PREWARM_SUSPEND_DELAY: Duration = Duration::from_secs(3);
@@ -78,6 +81,53 @@ pub struct MiniQueueEvent {
     pub open: bool,
     pub side: QueueSide,
     pub reduced_motion: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MiniReadyStatus {
+    pub native_blur: bool,
+    pub reduced_motion: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MiniRevealEvent {
+    pub reduced_motion: bool,
+}
+
+/// Smooth C1 cosine ease-in-out progress in `[0.0, 1.0]` for window opacity fades.
+/// Zero derivative at both endpoints prevents any abrupt frame-1 pop or hard cutoff.
+pub(crate) fn smooth_fade_progress(t: f64) -> f64 {
+    if !t.is_finite() || t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    0.5 * (1.0 - (std::f64::consts::PI * t).cos())
+}
+
+/// Interpolates layered window alpha (`0..=255`) using `smooth_fade_progress`.
+pub(crate) fn interpolate_fade_alpha(from: u8, to: u8, t: f64) -> u8 {
+    if !t.is_finite() || t <= 0.0 {
+        return from;
+    }
+    if t >= 1.0 {
+        return to;
+    }
+    let eased = smooth_fade_progress(t);
+    let val = f64::from(from) + (f64::from(to) - f64::from(from)) * eased;
+    val.round().clamp(0.0, 255.0) as u8
+}
+
+/// Computes proportional fade duration when reversing mid-fade from an intermediate alpha.
+pub(crate) fn proportional_fade_duration_ms(from: u8, to: u8, full_ms: u64) -> u64 {
+    let delta = u64::from(from.abs_diff(to));
+    if delta == 0 || full_ms == 0 {
+        return 0;
+    }
+    ((full_ms.saturating_mul(delta) + 127) / 255).max(16)
 }
 
 /// Adaptive poll cadence for the unified dual-HWND click-through cursor tracker:
@@ -453,7 +503,11 @@ impl Drop for AtomicFlagGuard {
 
 struct WindowModeInner {
     mini: AtomicBool,
-    mini_ready: AtomicBool,
+    mini_prepared: AtomicBool,
+    mini_main_fade_done: AtomicBool,
+    mini_uncloaked: AtomicBool,
+    mini_commit_acked: AtomicBool,
+    mini_reduced_motion: AtomicBool,
     building: Arc<AtomicBool>,
     resizing: Arc<AtomicBool>,
     queue_open: AtomicBool,
@@ -494,7 +548,11 @@ impl WindowModeController {
         Self {
             inner: Arc::new(WindowModeInner {
                 mini: AtomicBool::new(false),
-                mini_ready: AtomicBool::new(false),
+                mini_prepared: AtomicBool::new(false),
+                mini_main_fade_done: AtomicBool::new(false),
+                mini_uncloaked: AtomicBool::new(false),
+                mini_commit_acked: AtomicBool::new(false),
+                mini_reduced_motion: AtomicBool::new(false),
                 building: Arc::new(AtomicBool::new(false)),
                 resizing: Arc::new(AtomicBool::new(false)),
                 queue_open: AtomicBool::new(false),
@@ -527,6 +585,33 @@ impl WindowModeController {
 
     pub fn is_mini(&self) -> bool {
         self.inner.mini.load(Ordering::SeqCst)
+    }
+
+    pub fn is_native_blur_active(&self) -> bool {
+        self.inner.native_blur.load(Ordering::SeqCst)
+    }
+
+    pub fn mini_ready_status(&self) -> MiniReadyStatus {
+        MiniReadyStatus {
+            native_blur: self.is_native_blur_active(),
+            reduced_motion: self.inner.mini_reduced_motion.load(Ordering::SeqCst)
+                || crate::suspend::os_prefers_reduced_motion(),
+        }
+    }
+
+    fn reset_mini_transition_flags(&self) {
+        self.inner.mini_prepared.store(false, Ordering::SeqCst);
+        self.inner.mini_main_fade_done.store(false, Ordering::SeqCst);
+        self.inner.mini_uncloaked.store(false, Ordering::SeqCst);
+        self.inner.mini_commit_acked.store(false, Ordering::SeqCst);
+        self.inner.mini_reduced_motion.store(false, Ordering::SeqCst);
+    }
+
+    fn should_begin_mini_reveal(&self, gen: u64) -> bool {
+        self.inner.mini_gen.load(Ordering::SeqCst) == gen
+            && self.is_mini()
+            && self.inner.mini_prepared.load(Ordering::SeqCst)
+            && self.inner.mini_main_fade_done.load(Ordering::SeqCst)
     }
 
     pub fn is_queue_open(&self) -> bool {
@@ -1536,13 +1621,16 @@ impl WindowModeController {
         &self,
         app: &AppHandle,
         enabled: bool,
+        reduced_motion: bool,
         suspend: &SuspendController,
         player: &NativeAudioEngine,
     ) -> bool {
         if enabled {
-            self.enter_mini_mode(app, suspend, player).await
+            self.enter_mini_mode(app, reduced_motion, suspend, player)
+                .await
         } else {
-            self.exit_mini_mode(app, suspend, Some(player.state()), true);
+            self.exit_mini_mode_smooth(app, suspend, Some(player.state()), reduced_motion)
+                .await;
             false
         }
     }
@@ -1550,6 +1638,7 @@ impl WindowModeController {
     async fn enter_mini_mode(
         &self,
         app: &AppHandle,
+        reduced_motion: bool,
         suspend: &SuspendController,
         player: &NativeAudioEngine,
     ) -> bool {
@@ -1557,9 +1646,11 @@ impl WindowModeController {
             return false;
         }
         if self.is_mini() {
-            if let Some(win) = app.get_webview_window(MINI_WINDOW_LABEL) {
-                let _ = win.show();
-                crate::suspend::raise_window_topmost(&win, false);
+            if self.inner.mini_uncloaked.load(Ordering::SeqCst) {
+                if let Some(win) = app.get_webview_window(MINI_WINDOW_LABEL) {
+                    let _ = win.show();
+                    crate::suspend::raise_window_topmost(&win, false);
+                }
             }
             return true;
         }
@@ -1568,9 +1659,10 @@ impl WindowModeController {
         }
         let _building_guard = AtomicFlagGuard(Arc::clone(&self.inner.building));
 
+        let effective_reduced = reduced_motion || crate::suspend::os_prefers_reduced_motion();
         let pill_width = self.saved_mini_pill_width();
 
-        // 1. Capture latest normal bounds before hiding `main`.
+        // 1. Capture latest normal bounds before fading out & hiding `main`.
         let target_pos = if let Some(main_win) = app.get_webview_window("main") {
             self.capture_bounds(&main_win);
             let scale = main_win.scale_factor().unwrap_or(1.0);
@@ -1606,17 +1698,20 @@ impl WindowModeController {
         };
 
         let gen = self.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.inner.mini_ready.store(false, Ordering::SeqCst);
+        self.reset_mini_transition_flags();
+        self.inner
+            .mini_reduced_motion
+            .store(effective_reduced, Ordering::SeqCst);
         self.inner.resizing.store(false, Ordering::SeqCst);
         self.reset_queue_flags();
         self.inner.mini.store(true, Ordering::SeqCst);
+        self.cloak_and_destroy_mini_window_handles(app);
 
-        if let Some(existing_q) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-            let _ = existing_q.destroy();
-        }
-        if let Some(existing) = app.get_webview_window(MINI_WINDOW_LABEL) {
-            let _ = existing.destroy();
-        }
+        // 2. Arm `main` fade-out on the idle UI thread BEFORE `build_mini_window` creates WebView2,
+        //    then run `main`'s vsync fade-out (255 -> 0) IN PARALLEL with building & cloaked
+        //    pre-rasterization of `mini-player`.
+        self.start_main_fade_out_for_mini(app, suspend, gen, effective_reduced)
+            .await;
 
         let app_for_build = app.clone();
         let ctrl_for_build = self.clone();
@@ -1634,22 +1729,40 @@ impl WindowModeController {
         })
         .await;
 
+        // If an exit/quit superseded this enter while `build_mini_window` was running, ensure no
+        // half-built mini window handle leaks before releasing `_building_guard`.
+        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            if !self.is_mini() {
+                self.cloak_and_destroy_mini_window_handles(app);
+            }
+            drop(_building_guard);
+            return false;
+        }
+
         drop(_building_guard);
 
         match built {
             Ok(Ok(())) => {
-                suspend.hide_and_schedule_suspend(app);
-                let _ = app.emit_to("main", "window:miniMode", true);
+                // Fast path: if both `main` fade-out and cloaked `MiniApp` prepare already finished.
+                self.try_begin_mini_reveal(app, suspend, gen);
 
+                // Generous safety fallback: never strand the user if `mini.html` hangs, while STILL
+                // refusing to reveal bare `PillBackdrop` without `MiniApp`'s `commit: true` ack.
                 let ctrl_fb = self.clone();
                 let app_fb = app.clone();
+                let suspend_fb = suspend.clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(MINI_REVEAL_FALLBACK).await;
+                    tokio::time::sleep(MINI_PREPARE_FALLBACK).await;
                     if ctrl_fb.inner.mini_gen.load(Ordering::SeqCst) == gen
                         && ctrl_fb.is_mini()
-                        && !ctrl_fb.inner.mini_ready.load(Ordering::SeqCst)
+                        && !ctrl_fb.inner.mini_uncloaked.load(Ordering::SeqCst)
                     {
-                        ctrl_fb.reveal_mini(&app_fb, gen);
+                        ctrl_fb.inner.mini_prepared.store(true, Ordering::SeqCst);
+                        ctrl_fb
+                            .inner
+                            .mini_main_fade_done
+                            .store(true, Ordering::SeqCst);
+                        ctrl_fb.try_begin_mini_reveal(&app_fb, &suspend_fb, gen);
                     }
                 });
                 true
@@ -1672,9 +1785,309 @@ impl WindowModeController {
         player_state: crate::models::PlayerState,
     ) -> bool {
         self.inner.mini.store(false, Ordering::SeqCst);
+        self.inner.mini_gen.fetch_add(1, Ordering::SeqCst);
+        self.reset_mini_transition_flags();
         let _ = app.emit_to("main", "window:miniMode", false);
         suspend.show_and_resume(app, Some(player_state));
         false
+    }
+
+    /// Arms `main` for smooth fade-out (`255 -> 0`) on the UI thread, then drives the non-blocking
+    /// `DwmFlush()` alpha ramp in parallel with `mini-player` creation and cloaked pre-rasterization.
+    async fn start_main_fade_out_for_mini(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        gen: u64,
+        reduced_motion: bool,
+    ) {
+        if self.inner.mini_gen.load(Ordering::SeqCst) != gen
+            || !self.is_mini()
+            || suspend.is_quitting()
+        {
+            return;
+        }
+
+        if reduced_motion {
+            suspend.hide_and_schedule_suspend(app);
+            let _ = app.emit_to("main", "window:miniMode", true);
+            self.inner.mini_main_fade_done.store(true, Ordering::SeqCst);
+            return;
+        }
+
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+
+            let fade_gen = suspend.next_main_fade_gen();
+            let app_ui = app.clone();
+            let suspend_ui = suspend.clone();
+            let prep = Self::run_on_main_async(app, move || -> Option<(isize, u8)> {
+                if suspend_ui.is_quitting() || suspend_ui.current_main_fade_gen() != fade_gen {
+                    return None;
+                }
+                let main_win = app_ui.get_webview_window("main")?;
+                let hwnd = main_win.hwnd().ok()?;
+                let visible = unsafe {
+                    IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+                };
+                if !visible {
+                    suspend_ui.hide_after_fade_on_ui_thread(&app_ui, &main_win, fade_gen);
+                    return None;
+                }
+                let _ = crate::suspend::set_hwnd_transitions_disabled(hwnd, true);
+                let start_alpha =
+                    crate::suspend::ensure_hwnd_layered_alpha_on_ui_thread(hwnd, 255);
+                suspend_ui.set_main_layered_active(true);
+                Some((hwnd.0 as isize, start_alpha))
+            })
+            .await
+            .flatten();
+
+            let Some((hwnd_raw, start_alpha)) = prep else {
+                if self.inner.mini_gen.load(Ordering::SeqCst) == gen && self.is_mini() {
+                    let _ = app.emit_to("main", "window:miniMode", true);
+                    self.inner.mini_main_fade_done.store(true, Ordering::SeqCst);
+                }
+                return;
+            };
+
+            let ctrl_fade = self.clone();
+            let app_fade = app.clone();
+            let suspend_fade = suspend.clone();
+            tauri::async_runtime::spawn(async move {
+                let dur_ms = proportional_fade_duration_ms(start_alpha, 0, MAIN_FADE_OUT_MS);
+                let ctrl_check = ctrl_fade.clone();
+                let suspend_check = suspend_fade.clone();
+                let completed = tauri::async_runtime::spawn_blocking(move || {
+                    run_layered_alpha_ramp(hwnd_raw, start_alpha, 0, dur_ms, 0, || {
+                        ctrl_check.inner.mini_gen.load(Ordering::SeqCst) == gen
+                            && ctrl_check.is_mini()
+                            && suspend_check.current_main_fade_gen() == fade_gen
+                            && !suspend_check.is_quitting()
+                    })
+                })
+                .await
+                .unwrap_or(false);
+
+                if !completed
+                    || ctrl_fade.inner.mini_gen.load(Ordering::SeqCst) != gen
+                    || !ctrl_fade.is_mini()
+                    || suspend_fade.current_main_fade_gen() != fade_gen
+                    || suspend_fade.is_quitting()
+                {
+                    return;
+                }
+
+                let app_hide = app_fade.clone();
+                let suspend_hide = suspend_fade.clone();
+                let hidden = Self::run_on_main_async(&app_fade, move || {
+                    if let Some(main_win) = app_hide.get_webview_window("main") {
+                        suspend_hide.hide_after_fade_on_ui_thread(&app_hide, &main_win, fade_gen)
+                    } else {
+                        true
+                    }
+                })
+                .await
+                .unwrap_or(false);
+
+                if hidden
+                    && ctrl_fade.inner.mini_gen.load(Ordering::SeqCst) == gen
+                    && ctrl_fade.is_mini()
+                {
+                    let _ = app_fade.emit_to("main", "window:miniMode", true);
+                    ctrl_fade
+                        .inner
+                        .mini_main_fade_done
+                        .store(true, Ordering::SeqCst);
+                    ctrl_fade.try_begin_mini_reveal(&app_fade, &suspend_fade, gen);
+                }
+            });
+        }
+
+        #[cfg(not(windows))]
+        {
+            suspend.hide_and_schedule_suspend(app);
+            let _ = app.emit_to("main", "window:miniMode", true);
+            self.inner.mini_main_fade_done.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Smoothly fades `main` in (`start_alpha -> 255`) after `prepare_resume_main_sync`, waiting
+    /// 2 vsync frames at `alpha = 0` so WebView2 presents its freshly-resumed surface before rising,
+    /// then cleanly strips `WS_EX_LAYERED` and re-enables DWM transitions once settled at `255`.
+    async fn fade_in_main_after_resume(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        exit_gen: u64,
+        latest_state: Option<crate::models::PlayerState>,
+        was_suspended: bool,
+        reduced_motion: bool,
+    ) {
+        if self.inner.mini_gen.load(Ordering::SeqCst) != exit_gen
+            || self.is_mini()
+            || suspend.is_quitting()
+        {
+            return;
+        }
+
+        if reduced_motion {
+            suspend.finish_show_main(app, latest_state, was_suspended);
+            return;
+        }
+
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongW, IsIconic, IsWindowVisible, ShowWindow, GWL_EXSTYLE, SW_SHOW,
+                WS_EX_LAYERED,
+            };
+
+            enum MainFadeInPlan {
+                Abort,
+                AlreadyOpaque,
+                Animate {
+                    hwnd_raw: isize,
+                    start_alpha: u8,
+                    warm_flushes: u8,
+                },
+            }
+
+            let fade_gen = suspend.next_main_fade_gen();
+            let app_ui = app.clone();
+            let suspend_ui = suspend.clone();
+            let ctrl_ui = self.clone();
+            let plan = Self::run_on_main_async(app, move || -> MainFadeInPlan {
+                if ctrl_ui.inner.mini_gen.load(Ordering::SeqCst) != exit_gen
+                    || ctrl_ui.is_mini()
+                    || suspend_ui.current_main_fade_gen() != fade_gen
+                    || suspend_ui.is_quitting()
+                {
+                    return MainFadeInPlan::Abort;
+                }
+                let Some(main_win) = app_ui.get_webview_window("main") else {
+                    return MainFadeInPlan::Abort;
+                };
+                let Ok(hwnd) = main_win.hwnd() else {
+                    let _ = main_win.unminimize();
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                    return MainFadeInPlan::AlreadyOpaque;
+                };
+                let _ = crate::suspend::set_hwnd_cloaked(hwnd, false);
+                let _ = crate::suspend::set_hwnd_transitions_disabled(hwnd, true);
+
+                let already_visible =
+                    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+                if already_visible {
+                    let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+                    if (ex & WS_EX_LAYERED.0) == 0 {
+                        let _ = crate::suspend::set_hwnd_transitions_disabled(hwnd, false);
+                        let _ = main_win.set_focus();
+                        return MainFadeInPlan::AlreadyOpaque;
+                    }
+                    // Mid-fade reversal (e.g. rapid Alt+M cancel): resume smoothly from current alpha.
+                    let start_alpha =
+                        crate::suspend::ensure_hwnd_layered_alpha_on_ui_thread(hwnd, 255);
+                    suspend_ui.set_main_layered_active(true);
+                    let _ = main_win.set_focus();
+                    return MainFadeInPlan::Animate {
+                        hwnd_raw: hwnd.0 as isize,
+                        start_alpha,
+                        warm_flushes: 0,
+                    };
+                }
+
+                if crate::suspend::ensure_hwnd_layered_alpha_on_ui_thread(hwnd, 0) != 0 {
+                    let _ = crate::suspend::set_hwnd_layered_alpha(hwnd, 0);
+                }
+                suspend_ui.set_main_layered_active(true);
+                if unsafe { IsIconic(hwnd).as_bool() } {
+                    let _ = main_win.unminimize();
+                }
+                // SW_SHOW (5) preserves WS_MAXIMIZE (unlike SW_SHOWNOACTIVATE which un-maximizes!).
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                let _ = main_win.set_focus();
+                MainFadeInPlan::Animate {
+                    hwnd_raw: hwnd.0 as isize,
+                    start_alpha: 0,
+                    warm_flushes: 2,
+                }
+            })
+            .await
+            .unwrap_or(MainFadeInPlan::Abort);
+
+            match plan {
+                MainFadeInPlan::Abort => {}
+                MainFadeInPlan::AlreadyOpaque => {
+                    suspend.emit_main_player_state(app, latest_state, was_suspended);
+                }
+                MainFadeInPlan::Animate {
+                    hwnd_raw,
+                    start_alpha,
+                    warm_flushes,
+                } => {
+                    suspend.emit_main_player_state(app, latest_state, was_suspended);
+                    let dur_ms = proportional_fade_duration_ms(start_alpha, 255, MAIN_FADE_IN_MS);
+                    let ctrl_check = self.clone();
+                    let suspend_check = suspend.clone();
+                    let completed = tauri::async_runtime::spawn_blocking(move || {
+                        run_layered_alpha_ramp(
+                            hwnd_raw,
+                            start_alpha,
+                            255,
+                            dur_ms,
+                            warm_flushes,
+                            || {
+                                ctrl_check.inner.mini_gen.load(Ordering::SeqCst) == exit_gen
+                                    && !ctrl_check.is_mini()
+                                    && suspend_check.current_main_fade_gen() == fade_gen
+                                    && !suspend_check.is_quitting()
+                            },
+                        )
+                    })
+                    .await
+                    .unwrap_or(false);
+
+                    if !completed
+                        || self.inner.mini_gen.load(Ordering::SeqCst) != exit_gen
+                        || self.is_mini()
+                        || suspend.current_main_fade_gen() != fade_gen
+                        || suspend.is_quitting()
+                    {
+                        return;
+                    }
+
+                    let app_settle = app.clone();
+                    let suspend_settle = suspend.clone();
+                    let ctrl_settle = self.clone();
+                    let _ = Self::run_on_main_async(app, move || {
+                        if ctrl_settle.inner.mini_gen.load(Ordering::SeqCst) != exit_gen
+                            || ctrl_settle.is_mini()
+                            || suspend_settle.current_main_fade_gen() != fade_gen
+                            || suspend_settle.is_quitting()
+                        {
+                            return;
+                        }
+                        if let Some(main_win) = app_settle.get_webview_window("main") {
+                            suspend_settle
+                                .restore_main_window_settled_on_ui_thread(&main_win, true);
+                        } else {
+                            suspend_settle.set_main_layered_active(false);
+                        }
+                    })
+                    .await;
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            suspend.finish_show_main(app, latest_state, was_suspended);
+        }
     }
 
     fn build_mini_window(
@@ -1702,6 +2115,11 @@ impl WindowModeController {
 
         let mini_win = builder.build()?;
 
+        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            let _ = mini_win.destroy();
+            return Err(tauri::Error::WindowNotFound);
+        }
+
         if let Some((tx, ty)) = target_pos {
             let _ = mini_win.set_position(PhysicalPosition::new(tx, ty));
             if let Some(ref mut s) = *lock_unpoison(&self.inner.state) {
@@ -1718,6 +2136,27 @@ impl WindowModeController {
 
         #[cfg(windows)]
         self.attach_pill_backdrop(app, &mini_win, pill_width, gen);
+
+        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            self.detach_all_mini_backdrops(app);
+            let _ = mini_win.destroy();
+            return Err(tauri::Error::WindowNotFound);
+        }
+
+        // Cloak (`DWMWA_CLOAK = TRUE`) and make click-through BEFORE `SW_SHOWNOACTIVATE` so
+        // WebView2 exits hidden-tab throttling and pre-rasterizes `.shell` (fonts, cover art, GPU
+        // tiles) at full vsync while remaining 100% invisible and non-interactive on screen!
+        #[cfg(windows)]
+        if let Ok(hwnd) = mini_win.hwnd() {
+            let hwnd_raw = hwnd.0 as isize;
+            Self::run_on_main_sync(app, move || {
+                let h = windows::Win32::Foundation::HWND(hwnd_raw as *mut core::ffi::c_void);
+                let _ = crate::suspend::set_hwnd_transitions_disabled(h, true);
+                let _ = crate::suspend::set_hwnd_cloaked(h, true);
+                set_hwnd_click_through(h, true);
+                show_mini_hwnd_no_activate(h);
+            });
+        }
 
         let ctrl_ev = self.clone();
         let app_ev = app.clone();
@@ -1778,7 +2217,7 @@ impl WindowModeController {
                     let _ = q_win.destroy();
                 }
                 ctrl_ev.inner.mini.store(false, Ordering::SeqCst);
-                ctrl_ev.inner.mini_ready.store(false, Ordering::SeqCst);
+                ctrl_ev.reset_mini_transition_flags();
                 ctrl_ev.inner.resizing.store(false, Ordering::SeqCst);
                 ctrl_ev.reset_queue_flags();
                 let _ = app_ev.emit_to("main", "window:miniMode", false);
@@ -1807,6 +2246,26 @@ impl WindowModeController {
         {
             let _ = rx.recv_timeout(Duration::from_secs(2));
         }
+    }
+
+    #[cfg(windows)]
+    async fn run_on_main_async<T: Send + 'static>(
+        app: &AppHandle,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel::<T>();
+        if app
+            .run_on_main_thread(move || {
+                let _ = tx.send(f());
+            })
+            .is_err()
+        {
+            return None;
+        }
+        tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .ok()?
+            .ok()
     }
 
     #[cfg(windows)]
@@ -1969,6 +2428,19 @@ impl WindowModeController {
     fn sync_both_backdrops(&self, _: &AppHandle, _: f64, _: f64) {}
 
     #[cfg(windows)]
+    fn animate_pill_backdrop(&self, app: &AppHandle, open: bool, reduced_motion: bool) {
+        if !self.inner.native_blur.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = app.run_on_main_thread(move || {
+            crate::mini_backdrop::animate_pill_on_ui_thread(open, reduced_motion);
+        });
+    }
+
+    #[cfg(not(windows))]
+    fn animate_pill_backdrop(&self, _: &AppHandle, _: bool, _: bool) {}
+
+    #[cfg(windows)]
     fn animate_queue_backdrop(
         &self,
         app: &AppHandle,
@@ -2025,19 +2497,71 @@ impl WindowModeController {
     #[cfg(not(windows))]
     fn detach_all_mini_backdrops(&self, _: &AppHandle) {}
 
-    pub fn notify_mini_ready(&self, app: &AppHandle) {
+    /// Stage 1 of mini-player reveal: invoked by `MiniApp.tsx` after cloaked pre-rasterization
+    /// (fonts, cover art, 2×rAF at `opacity: 1` behind `DWMWA_CLOAK = TRUE`) and priming (`opacity: 0`
+    /// for animated reveal, or `opacity: 1` for reduced motion).
+    pub fn notify_mini_ready(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        reduced_motion: bool,
+    ) -> MiniReadyStatus {
+        let status = self.mini_ready_status();
         if !self.is_mini() {
-            return;
+            return status;
+        }
+        if reduced_motion {
+            self.inner.mini_reduced_motion.store(true, Ordering::SeqCst);
         }
         let gen = self.inner.mini_gen.load(Ordering::SeqCst);
-        self.reveal_mini(app, gen);
+        self.inner.mini_prepared.store(true, Ordering::SeqCst);
+        if self.inner.mini_uncloaked.load(Ordering::SeqCst) {
+            // If `MINI_PREPARE_FALLBACK` already uncloaked before JS finished preparing,
+            // re-emit `mini:reveal` so React animates `.shell` and sends `commit: true`.
+            if let Some(win) = app.get_webview_window(MINI_WINDOW_LABEL) {
+                if self.inner.native_blur.load(Ordering::SeqCst) {
+                    let _ = win.eval("document.documentElement.dataset.nativeBlur = '';");
+                }
+                let effective_reduced = self.inner.mini_reduced_motion.load(Ordering::SeqCst)
+                    || crate::suspend::os_prefers_reduced_motion();
+                let _ = win.emit(
+                    "mini:reveal",
+                    MiniRevealEvent {
+                        reduced_motion: effective_reduced,
+                    },
+                );
+            }
+            return self.mini_ready_status();
+        }
+        self.try_begin_mini_reveal(app, suspend, gen);
+        self.mini_ready_status()
     }
 
-    fn reveal_mini(&self, app: &AppHandle, gen: u64) {
-        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+    /// Stage 2 of mini-player reveal: invoked by `MiniApp.tsx` **2×rAF AFTER `data-phase="shown"`**
+    /// so `.shell` is already visibly compositing onto DWM before `PillBackdrop` begins its
+    /// delayed/ease-in-out opacity bloom — making bare Gaussian blur physically impossible.
+    pub fn commit_mini_reveal(
+        &self,
+        app: &AppHandle,
+        _suspend: &SuspendController,
+        reduced_motion: bool,
+    ) -> MiniReadyStatus {
+        let status = self.mini_ready_status();
+        if !self.is_mini() {
+            return status;
+        }
+        let gen = self.inner.mini_gen.load(Ordering::SeqCst);
+        self.commit_mini_reveal_for_gen(app, gen, reduced_motion);
+        self.mini_ready_status()
+    }
+
+    /// Barrier that uncloaks `mini-player` ONLY after BOTH `main` has finished fading out
+    /// (`mini_main_fade_done`) AND `MiniApp` has pre-rasterized & primed (`mini_prepared`).
+    fn try_begin_mini_reveal(&self, app: &AppHandle, _suspend: &SuspendController, gen: u64) {
+        if !self.should_begin_mini_reveal(gen) {
             return;
         }
-        if self.inner.mini_ready.swap(true, Ordering::SeqCst) {
+        if self.inner.mini_uncloaked.swap(true, Ordering::SeqCst) {
             return;
         }
         let Some(win) = app.get_webview_window(MINI_WINDOW_LABEL) else {
@@ -2047,36 +2571,255 @@ impl WindowModeController {
         if self.inner.native_blur.load(Ordering::SeqCst) {
             let _ = win.eval("document.documentElement.dataset.nativeBlur = '';");
         }
-        let _ = win.show();
-        crate::suspend::raise_window_topmost(&win, false);
-        let _ = win.set_focus();
-        let _ = win.emit("mini:reveal", ());
+        let effective_reduced = self.inner.mini_reduced_motion.load(Ordering::SeqCst)
+            || crate::suspend::os_prefers_reduced_motion();
+        if effective_reduced {
+            // In reduced motion, `.shell` already painted at `opacity: 1` behind `DWMWA_CLOAK = TRUE`.
+            // Atomically snap `PillBackdrop` to `opacity: 1` and uncloak in one UI-thread turn.
+            self.inner.mini_commit_acked.store(true, Ordering::SeqCst);
+        }
+
+        // Uncloak, restore input, and emit `mini:reveal` atomically on the owning UI thread so
+        // `DWMWA_CLOAK = FALSE` is committed strictly before `.shell` begins fading `0 -> 1`.
         #[cfg(windows)]
         if let Ok(hwnd) = win.hwnd() {
-            self.spawn_click_through_tracker(hwnd.0 as isize, gen);
+            let hwnd_raw = hwnd.0 as isize;
+            let ctrl_ui = self.clone();
+            let win_ui = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if ctrl_ui.inner.mini_gen.load(Ordering::SeqCst) != gen || !ctrl_ui.is_mini() {
+                    return;
+                }
+                if effective_reduced && ctrl_ui.inner.native_blur.load(Ordering::SeqCst) {
+                    crate::mini_backdrop::animate_pill_on_ui_thread(true, true);
+                }
+                let h = windows::Win32::Foundation::HWND(hwnd_raw as *mut core::ffi::c_void);
+                let _ = crate::suspend::set_hwnd_cloaked(h, false);
+                set_hwnd_click_through(h, false);
+                crate::suspend::raise_window_topmost(&win_ui, false);
+                if effective_reduced {
+                    let _ = win_ui.set_focus();
+                }
+                ctrl_ui.spawn_click_through_tracker(hwnd_raw, gen);
+                let _ = win_ui.emit(
+                    "mini:reveal",
+                    MiniRevealEvent {
+                        reduced_motion: effective_reduced,
+                    },
+                );
+            });
+            if effective_reduced {
+                self.schedule_queue_prewarm(app, gen);
+            }
+            return;
         }
-        // Lazily pre-warm the separate owned `mini-queue` ~250ms after `mini-player` reveals
-        // so entering mini mode stays instantaneous.
+        #[cfg(not(windows))]
+        {
+            let _ = win.show();
+            if effective_reduced {
+                let _ = win.set_focus();
+            }
+        }
+        let _ = win.emit(
+            "mini:reveal",
+            MiniRevealEvent {
+                reduced_motion: effective_reduced,
+            },
+        );
+        if effective_reduced {
+            self.schedule_queue_prewarm(app, gen);
+        }
+    }
+
+    fn commit_mini_reveal_for_gen(&self, app: &AppHandle, gen: u64, reduced_motion: bool) {
+        if self.inner.mini_gen.load(Ordering::SeqCst) != gen
+            || !self.is_mini()
+            || !self.inner.mini_uncloaked.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if self.inner.mini_commit_acked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(win) = app.get_webview_window(MINI_WINDOW_LABEL) else {
+            return;
+        };
+        let effective_reduced = reduced_motion
+            || self.inner.mini_reduced_motion.load(Ordering::SeqCst)
+            || crate::suspend::os_prefers_reduced_motion();
+        #[cfg(windows)]
+        {
+            let ctrl_ui = self.clone();
+            let win_ui = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if ctrl_ui.inner.mini_gen.load(Ordering::SeqCst) != gen || !ctrl_ui.is_mini() {
+                    return;
+                }
+                if ctrl_ui.inner.native_blur.load(Ordering::SeqCst) {
+                    crate::mini_backdrop::animate_pill_on_ui_thread(true, effective_reduced);
+                }
+                crate::suspend::raise_window_topmost(&win_ui, false);
+                let _ = win_ui.set_focus();
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = effective_reduced;
+            let _ = win.set_focus();
+        }
+        // Lazily pre-warm the separate owned `mini-queue` ~250ms after `mini-player` commits
+        // so entering mini mode stays completely contention-free.
         self.schedule_queue_prewarm(app, gen);
     }
 
-    fn teardown_mini_windows(&self, app: &AppHandle) -> bool {
-        let was_mini = self.inner.mini.swap(false, Ordering::SeqCst);
-        self.inner.mini_ready.store(false, Ordering::SeqCst);
-        self.inner.resizing.store(false, Ordering::SeqCst);
-        self.inner.mini_gen.fetch_add(1, Ordering::SeqCst);
-        self.reset_queue_flags();
+    fn cloak_and_destroy_mini_window_handles(&self, app: &AppHandle) {
+        #[cfg(windows)]
+        {
+            if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
+                if let Ok(hwnd) = q_win.hwnd() {
+                    let _ = crate::suspend::set_hwnd_cloaked(hwnd, true);
+                }
+            }
+            if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
+                if let Ok(hwnd) = mini_win.hwnd() {
+                    let _ = crate::suspend::set_hwnd_cloaked(hwnd, true);
+                }
+            }
+        }
         self.detach_all_mini_backdrops(app);
-
         if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
             let _ = q_win.destroy();
         }
         if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
-            self.capture_mini_position_and_width(&mini_win);
-            self.persist_now();
             let _ = mini_win.destroy();
         }
+    }
+
+    fn teardown_mini_windows(&self, app: &AppHandle) -> bool {
+        let was_mini = self.inner.mini.swap(false, Ordering::SeqCst);
+        self.reset_mini_transition_flags();
+        self.inner.resizing.store(false, Ordering::SeqCst);
+        self.inner.mini_gen.fetch_add(1, Ordering::SeqCst);
+        self.reset_queue_flags();
+
+        if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
+            self.capture_mini_position_and_width(&mini_win);
+            self.persist_now();
+        }
+        self.cloak_and_destroy_mini_window_handles(app);
         was_mini
+    }
+
+    /// Smooth sequential exit from mini mode back to `main`:
+    /// 1. Immediately makes `mini-player` (& `mini-queue`) click-through and fades `mini-player`
+    ///    OUT (`PillBackdrop` 140ms + `.shell` 180ms so bare blur NEVER lingers on exit!) while
+    ///    pre-resuming `main` WebView2 and delivering the latest playback state in parallel.
+    /// 2. Cloaks and destroys `mini-player` & `mini-queue` cleanly once faded out (0 MB idle RAM).
+    /// 3. Shows `main` at `LWA_ALPHA = 0` (preserving `WS_MAXIMIZE`), settles 2 vsync frames so
+    ///    WebView2 commits a fresh live surface, smoothly fades `main` IN (`0 -> 255`, 200ms),
+    ///    and cleanly strips `WS_EX_LAYERED` + restores DWM transitions.
+    pub async fn exit_mini_mode_smooth(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        latest_state: Option<crate::models::PlayerState>,
+        reduced_motion: bool,
+    ) {
+        let effective_reduced = reduced_motion || crate::suspend::os_prefers_reduced_motion();
+        let was_mini = self.inner.mini.swap(false, Ordering::SeqCst);
+        if !was_mini {
+            if !suspend.is_quitting() {
+                let was_suspended = suspend.prepare_resume_main_sync(app).await;
+                suspend.finish_show_main(app, latest_state, was_suspended);
+            }
+            return;
+        }
+        let was_uncloaked = self.inner.mini_uncloaked.swap(false, Ordering::SeqCst);
+        self.reset_mini_transition_flags();
+        self.inner.resizing.store(false, Ordering::SeqCst);
+        let queue_was_open = self.is_queue_open();
+        let queue_side = self.queue_side();
+        let exit_gen = self.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.reset_queue_flags();
+
+        if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
+            self.capture_mini_position_and_width(&mini_win);
+            self.persist_now();
+            #[cfg(windows)]
+            if let Ok(hwnd) = mini_win.hwnd() {
+                set_hwnd_click_through(hwnd, true);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
+            if let Ok(hwnd) = q_win.hwnd() {
+                set_hwnd_click_through(hwnd, true);
+            }
+        }
+
+        if suspend.is_quitting() {
+            let _ = app.emit_to("main", "window:miniMode", false);
+            self.cloak_and_destroy_mini_window_handles(app);
+            return;
+        }
+
+        let animate_mini_exit = was_uncloaked && !effective_reduced;
+        let was_suspended = if animate_mini_exit {
+            // Start mini-player (and open queue) fade-out immediately while resuming `main` in parallel.
+            self.animate_pill_backdrop(app, false, false);
+            let _ = app.emit_to(MINI_WINDOW_LABEL, "mini:exit", false);
+            if queue_was_open {
+                self.animate_queue_backdrop(app, false, queue_side == QueueSide::Up, false);
+                self.emit_queue_state(app, false, queue_side, false);
+            }
+
+            let latest_for_warm = latest_state.clone();
+            let (ws, ()) = tokio::join!(
+                async {
+                    let ws = suspend.prepare_resume_main_sync(app).await;
+                    if self.inner.mini_gen.load(Ordering::SeqCst) == exit_gen
+                        && !self.is_mini()
+                        && !suspend.is_quitting()
+                    {
+                        let _ = app.emit_to("main", "window:miniMode", false);
+                        if let Some(ref st) = latest_for_warm {
+                            let _ = app.emit_to("main", "player:changed", st);
+                        }
+                    }
+                    ws
+                },
+                tokio::time::sleep(Duration::from_millis(MINI_FADE_OUT_MS))
+            );
+            if self.inner.mini_gen.load(Ordering::SeqCst) != exit_gen
+                || self.is_mini()
+                || suspend.is_quitting()
+            {
+                return;
+            }
+            self.cloak_and_destroy_mini_window_handles(app);
+            ws
+        } else {
+            self.cloak_and_destroy_mini_window_handles(app);
+            let ws = suspend.prepare_resume_main_sync(app).await;
+            if self.inner.mini_gen.load(Ordering::SeqCst) != exit_gen
+                || self.is_mini()
+                || suspend.is_quitting()
+            {
+                return;
+            }
+            let _ = app.emit_to("main", "window:miniMode", false);
+            ws
+        };
+
+        self.fade_in_main_after_resume(
+            app,
+            suspend,
+            exit_gen,
+            latest_state,
+            was_suspended,
+            effective_reduced,
+        )
+        .await;
     }
 
     pub fn exit_mini_mode(
@@ -2086,11 +2829,33 @@ impl WindowModeController {
         latest_state: Option<crate::models::PlayerState>,
         restore_main: bool,
     ) {
+        if restore_main && !suspend.is_quitting() {
+            let ctrl = self.clone();
+            let app_clone = app.clone();
+            let suspend_clone = suspend.clone();
+            tauri::async_runtime::spawn(async move {
+                ctrl.exit_mini_mode_smooth(&app_clone, &suspend_clone, latest_state, false)
+                    .await;
+            });
+            return;
+        }
         let was_mini = self.teardown_mini_windows(app);
         if was_mini {
             let _ = app.emit_to("main", "window:miniMode", false);
         }
-        if restore_main && !suspend.is_quitting() {
+    }
+
+    fn exit_mini_mode_immediate(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        latest_state: Option<crate::models::PlayerState>,
+    ) {
+        let was_mini = self.teardown_mini_windows(app);
+        if was_mini {
+            let _ = app.emit_to("main", "window:miniMode", false);
+        }
+        if !suspend.is_quitting() {
             suspend.show_and_resume(app, latest_state);
         }
     }
@@ -2501,6 +3266,76 @@ fn defer_resize_mini_pair(
 }
 
 #[cfg(windows)]
+fn run_layered_alpha_ramp(
+    hwnd_raw: isize,
+    from: u8,
+    to: u8,
+    duration_ms: u64,
+    warm_flushes: u8,
+    keep_going: impl Fn() -> bool,
+) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let flush_frame = || {
+        if unsafe { DwmFlush() }.is_err() {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    };
+
+    for _ in 0..warm_flushes {
+        if !keep_going() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return false;
+        }
+        flush_frame();
+    }
+
+    if duration_ms == 0 || from == to {
+        if !keep_going() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return false;
+        }
+        let _ = crate::suspend::set_hwnd_layered_alpha(hwnd, to);
+        flush_frame();
+        return true;
+    }
+
+    let start = std::time::Instant::now();
+    let total_secs = (duration_ms as f64) / 1000.0;
+    let mut last_alpha = from;
+
+    loop {
+        if !keep_going() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return false;
+        }
+        let t = (start.elapsed().as_secs_f64() / total_secs).clamp(0.0, 1.0);
+        let next_alpha = interpolate_fade_alpha(from, to, t);
+        if next_alpha != last_alpha {
+            let _ = crate::suspend::set_hwnd_layered_alpha(hwnd, next_alpha);
+            last_alpha = next_alpha;
+        }
+        if t >= 1.0 {
+            if last_alpha != to {
+                let _ = crate::suspend::set_hwnd_layered_alpha(hwnd, to);
+            }
+            flush_frame();
+            return true;
+        }
+        flush_frame();
+    }
+}
+
+#[cfg(windows)]
+fn show_mini_hwnd_no_activate(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+#[cfg(windows)]
 fn show_queue_hwnd_no_activate(
     hwnd: windows::Win32::Foundation::HWND,
     x: i32,
@@ -2565,7 +3400,7 @@ fn configure_mini_webview(
         let latest = app
             .try_state::<crate::ipc::AppState>()
             .map(|s| s.player.state());
-        ctrl.exit_mini_mode(&app, &suspend, latest, true);
+        ctrl.exit_mini_mode_immediate(&app, &suspend, latest);
     });
 }
 
@@ -3089,5 +3924,161 @@ mod tests {
             assert!(ctrl.inner.building.load(Ordering::SeqCst));
         }
         assert!(!ctrl.inner.building.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fade_curve_alpha_interpolation_and_proportional_duration_are_monotonic_and_bounded() {
+        assert_eq!(smooth_fade_progress(f64::NAN), 0.0);
+        assert_eq!(smooth_fade_progress(f64::NEG_INFINITY), 0.0);
+        assert_eq!(smooth_fade_progress(f64::INFINITY), 0.0);
+        assert_eq!(smooth_fade_progress(-0.5), 0.0);
+        assert_eq!(smooth_fade_progress(0.0), 0.0);
+        assert!((smooth_fade_progress(0.5) - 0.5).abs() < 1e-12);
+        assert_eq!(smooth_fade_progress(1.0), 1.0);
+        assert_eq!(smooth_fade_progress(2.0), 1.0);
+
+        let mut prev_p = -1.0;
+        let mut prev_in = 0u8;
+        let mut prev_out = 255u8;
+        for step in 0..=100 {
+            let t = f64::from(step) / 100.0;
+            let p = smooth_fade_progress(t);
+            assert!(p >= prev_p && (0.0..=1.0).contains(&p));
+            prev_p = p;
+
+            let a_in = interpolate_fade_alpha(0, 255, t);
+            assert!(a_in >= prev_in);
+            prev_in = a_in;
+
+            let a_out = interpolate_fade_alpha(255, 0, t);
+            assert!(a_out <= prev_out);
+            prev_out = a_out;
+        }
+        assert_eq!(prev_in, 255);
+        assert_eq!(prev_out, 0);
+
+        // Mid-fade reversal endpoints & non-finite safety.
+        assert_eq!(interpolate_fade_alpha(128, 255, 0.0), 128);
+        assert_eq!(interpolate_fade_alpha(128, 255, f64::NAN), 128);
+        assert_eq!(interpolate_fade_alpha(128, 255, 1.0), 255);
+        assert_eq!(interpolate_fade_alpha(96, 0, 0.0), 96);
+        assert_eq!(interpolate_fade_alpha(96, 0, 1.0), 0);
+        assert_eq!(interpolate_fade_alpha(140, 140, 0.5), 140);
+
+        // Proportional fade duration scales cleanly with remaining alpha delta.
+        assert_eq!(proportional_fade_duration_ms(255, 0, 200), 200);
+        assert_eq!(proportional_fade_duration_ms(0, 255, 200), 200);
+        assert_eq!(proportional_fade_duration_ms(128, 0, 200), 100);
+        assert_eq!(proportional_fade_duration_ms(200, 200, 200), 0);
+        assert_eq!(proportional_fade_duration_ms(255, 0, 0), 0);
+        assert_eq!(proportional_fade_duration_ms(1, 0, 200), 16);
+    }
+
+    #[test]
+    fn mini_reveal_barrier_wire_types_and_generation_cancellation_prevent_races() {
+        assert_eq!(
+            serde_json::to_string(&MiniReadyStatus {
+                native_blur: true,
+                reduced_motion: false,
+            })
+            .unwrap(),
+            r#"{"nativeBlur":true,"reducedMotion":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&MiniRevealEvent {
+                reduced_motion: true,
+            })
+            .unwrap(),
+            r#"{"reducedMotion":true}"#
+        );
+
+        let ctrl = WindowModeController::new(None, None);
+        ctrl.inner.mini.store(true, Ordering::SeqCst);
+        let gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
+        // Neither side ready -> blocked.
+        assert!(!ctrl.should_begin_mini_reveal(gen));
+
+        // Only mini_prepared -> still waiting for main fade-out.
+        ctrl.inner.mini_prepared.store(true, Ordering::SeqCst);
+        assert!(!ctrl.should_begin_mini_reveal(gen));
+
+        // Both mini_prepared and mini_main_fade_done -> barrier opens!
+        ctrl.inner.mini_main_fade_done.store(true, Ordering::SeqCst);
+        assert!(ctrl.should_begin_mini_reveal(gen));
+
+        // Stale generation (rapid toggle/exit) immediately invalidates barrier.
+        let next_gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(!ctrl.should_begin_mini_reveal(gen));
+        assert!(ctrl.should_begin_mini_reveal(next_gen));
+
+        // Resetting flags clears all transition atomics cleanly.
+        ctrl.inner.mini_uncloaked.store(true, Ordering::SeqCst);
+        ctrl.inner.mini_commit_acked.store(true, Ordering::SeqCst);
+        ctrl.inner.mini_reduced_motion.store(true, Ordering::SeqCst);
+        ctrl.reset_mini_transition_flags();
+        assert!(!ctrl.should_begin_mini_reveal(next_gen));
+        assert!(!ctrl.inner.mini_uncloaked.load(Ordering::SeqCst));
+        assert!(!ctrl.inner.mini_commit_acked.load(Ordering::SeqCst));
+        assert!(!ctrl.inner.mini_reduced_motion.load(Ordering::SeqCst));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_layered_alpha_ramp_completes_and_honors_mid_flight_cancellation() {
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::Foundation::COLORREF;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetLayeredWindowAttributes,
+            LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        use windows_core::{w, PCWSTR};
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW for alpha ramp test");
+
+            assert_eq!(
+                crate::suspend::ensure_hwnd_layered_alpha_on_ui_thread(hwnd, 255),
+                255
+            );
+            assert!(run_layered_alpha_ramp(hwnd.0 as isize, 255, 0, 24, 0, || true));
+
+            let mut key = COLORREF(0);
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            GetLayeredWindowAttributes(
+                hwnd,
+                Some(&mut key),
+                Some(&mut alpha),
+                Some(&mut flags),
+            )
+            .expect("GetLayeredWindowAttributes after ramp");
+            assert_ne!(flags.0 & LWA_ALPHA.0, 0);
+            assert_eq!(alpha, 0);
+
+            // Verify immediate mid-flight cancellation returns false without snapping to 255.
+            let checks = AtomicUsize::new(0);
+            let completed = run_layered_alpha_ramp(hwnd.0 as isize, 0, 255, 200, 2, || {
+                checks.fetch_add(1, Ordering::SeqCst) < 1
+            });
+            assert!(!completed);
+
+            crate::suspend::restore_hwnd_settled_on_ui_thread(hwnd, false);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

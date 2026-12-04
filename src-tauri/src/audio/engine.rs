@@ -975,8 +975,20 @@ impl EngineInner {
         });
     }
 
-    fn load(self: &Arc<Self>, video_id: String, autoplay: bool, start_ms: u64) {
+    fn load(
+        self: &Arc<Self>,
+        video_id: String,
+        autoplay: bool,
+        start_ms: u64,
+        duration_hint_ms: u64,
+    ) {
         self.output.bump_idle_seq();
+        let bounded_start = start_ms.min(i64::MAX as u64);
+        let initial_pos = if duration_hint_ms > 0 {
+            bounded_start.min(duration_hint_ms)
+        } else {
+            bounded_start
+        };
         let generation = {
             let mut guard = lock_unpoison(&self.state);
             let generation = guard.alloc_generation();
@@ -986,7 +998,7 @@ impl EngineInner {
             }
             guard.cancel_draining();
             guard.cancel_preload();
-            guard.start_ms = start_ms;
+            guard.start_ms = initial_pos;
             guard.pausing = false;
             generation
         };
@@ -1003,9 +1015,9 @@ impl EngineInner {
             } else {
                 PlayerStatus::Paused
             };
-            st.player.position_ms = start_ms;
+            st.player.position_ms = initial_pos;
             st.player.at = now_unix_ms();
-            st.player.duration_ms = 0;
+            st.player.duration_ms = duration_hint_ms;
             st.player.error = None;
             st.player.ad = false;
         });
@@ -1015,9 +1027,12 @@ impl EngineInner {
         } else {
             SmtcStatus::Paused
         });
+        if duration_hint_ms > 0 {
+            self.update_smtc_timeline(initial_pos, duration_hint_ms);
+        }
 
         if autoplay {
-            self.spawn_worker(generation, video_id, start_ms);
+            self.spawn_worker(generation, video_id, initial_pos);
         } else {
             self.schedule_idle_stream_release();
         }
@@ -5408,11 +5423,22 @@ impl NativeAudioEngine {
     }
 
     pub fn load(&self, video_id: String, autoplay: bool) {
-        self.inner.load(video_id, autoplay, 0);
+        self.inner.load(video_id, autoplay, 0, 0);
     }
 
     pub fn load_at(&self, video_id: String, autoplay: bool, start_ms: u64) {
-        self.inner.load(video_id, autoplay, start_ms);
+        self.inner.load(video_id, autoplay, start_ms, 0);
+    }
+
+    pub fn load_at_with_duration(
+        &self,
+        video_id: String,
+        autoplay: bool,
+        start_ms: u64,
+        duration_hint_ms: u64,
+    ) {
+        self.inner
+            .load(video_id, autoplay, start_ms, duration_hint_ms);
     }
 
     pub fn play(&self) {
@@ -7176,6 +7202,50 @@ mod tests {
                 "resolution must NOT spawn or leak WebView2 processes (before={wv2_before}, after={wv2_after})"
             );
         }
+    }
+
+    #[test]
+    fn load_at_with_duration_preserves_position_and_duration_across_paused_to_loading() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let emitted = Arc::new(Mutex::new(Vec::<PlayerState>::new()));
+        let emitted_cb = Arc::clone(&emitted);
+        let engine = NativeAudioEngine::new(
+            reqwest::Client::new(),
+            rt.handle().clone(),
+            AudioEngineCallbacks {
+                read_cookie: Arc::new(String::new),
+                on_state: Arc::new(move |st| {
+                    emitted_cb.lock().unwrap().push(st);
+                }),
+                on_key: Arc::new(|_| {}),
+                on_crossfaded: Arc::new(|_| {}),
+            },
+        );
+
+        engine.load_at_with_duration("dQw4w9WgXcQ".to_string(), false, 120_000, 240_000);
+        let paused = engine.state();
+        assert_eq!(paused.status, PlayerStatus::Paused);
+        assert_eq!(paused.position_ms, 120_000);
+        assert_eq!(paused.duration_ms, 240_000);
+
+        // Pressing Play on startup transitions Paused -> Loading without dropping duration_ms or position_ms to 0.
+        engine.play();
+        let snapshots = emitted.lock().unwrap().clone();
+        let loading = snapshots
+            .iter()
+            .find(|s| s.status == PlayerStatus::Loading)
+            .expect("play() must emit Loading snapshot");
+        assert_eq!(loading.position_ms, 120_000);
+        assert_eq!(loading.duration_ms, 240_000);
+
+        // Restoring past the hinted duration clamps cleanly to duration_ms.
+        engine.load_at_with_duration("dQw4w9WgXcQ".to_string(), false, 300_000, 240_000);
+        let clamped = engine.state();
+        assert_eq!(clamped.position_ms, 240_000);
+        assert_eq!(clamped.duration_ms, 240_000);
     }
 
     #[test]

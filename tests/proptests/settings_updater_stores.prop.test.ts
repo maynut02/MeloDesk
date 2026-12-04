@@ -13,6 +13,7 @@ import {
   END_GUARD_MS,
   MIN_RESTORE_MS,
   readInterpolatedMs,
+  resolveRestoredDurationMs,
   SEEK_SETTLE_MS,
   SEEK_TOLERANCE_MS,
   settleIncomingPosition,
@@ -235,6 +236,26 @@ describe("Settings, PlayerStores, Library, Updater, AirPlay & Version Manifests 
           assert.equal(res.held, true);
           assert.strictEqual(res.nextPending, pending);
           assert.equal(res.posMs, target, "stale heartbeat must not pull position backward");
+        }
+      },
+    );
+
+    forall(
+      "resolveRestoredDurationMs preserves restored duration across paused/loading/buffering and yields to authoritative duration",
+      300,
+      (rng) => ({
+        incomingDur: rng.bool(0.65) ? 0 : rng.int(1, 500_000),
+        status: rng.pick<PlayerStatus>(["idle", "loading", "playing", "buffering", "paused", "ended", "error"]),
+        restoredDur: rng.bool(0.2) ? gens.adversarialNumber(rng) : rng.int(0, 500_000),
+      }),
+      noShrink,
+      ({ incomingDur, status, restoredDur }) => {
+        const out = resolveRestoredDurationMs(incomingDur, status, restoredDur);
+        const holdStatus = status === "paused" || status === "loading" || status === "buffering";
+        if (incomingDur === 0 && holdStatus && Number.isFinite(restoredDur) && restoredDur > 0) {
+          assert.equal(out, restoredDur, `expected restored duration during ${status}`);
+        } else {
+          assert.equal(out, incomingDur);
         }
       },
     );

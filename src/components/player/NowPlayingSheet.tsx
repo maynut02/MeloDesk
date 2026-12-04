@@ -101,17 +101,22 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
   const fullRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const miniRef = useRef<HTMLDivElement>(null);
-  const { tracks, repeat } = useQueue();
+  const { tracks, index: queueIndex, repeat } = useQueue();
   const { skip } = useNowPlaying();
   // 곡이 끝나면 현재 재생목록의 다음 곡으로 넘어간다.
   const onEnded = useCallback(() => {
     skip(1);
   }, [skip]);
+  const fallbackDurationSec =
+    song.info?.durationSec ??
+    (tracks[queueIndex]?.videoId === song.videoId ? tracks[queueIndex].durationSec : null) ??
+    0;
   const player = usePlayer(song.videoId, {
     loop: repeat === "one" || (repeat === "all" && tracks.length < 2),
     onEnded,
     playRequest,
     autoplay,
+    fallbackDurationMs: fallbackDurationSec > 0 ? fallbackDurationSec * 1000 : 0,
   });
   // 키보드의 미디어 키(다음·이전 곡)는 재생 엔진이 받아 넘겨준다. 화면의 이전·다음 버튼과 같게 움직인다.
   const { next, previous } = useTrackSkip(player);

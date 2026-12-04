@@ -105,6 +105,26 @@ export function readInterpolatedMs(
 }
 
 /**
+ * 이어 듣기 복원 곡이 일시정지·불러오기·버퍼링 중에 엔진이 아직 실제 곡 길이를 확정하지 못해
+ * `durationMs === 0`을 보낼 때도 직전/복원 곡 길이를 유지해 진행 막대가 0:00으로 튀지 않게 한다.
+ */
+export function resolveRestoredDurationMs(
+  incomingDurationMs: number,
+  status: PlayerState["status"],
+  restoredDurationMs: number,
+): number {
+  if (
+    incomingDurationMs === 0 &&
+    (status === "paused" || status === "loading" || status === "buffering") &&
+    Number.isFinite(restoredDurationMs) &&
+    restoredDurationMs > 0
+  ) {
+    return restoredDurationMs;
+  }
+  return incomingDurationMs;
+}
+
+/**
  * 엔진 하트비트 수신 시 진행 중인 탐색(`pending`)과 비교해 낡은 하트비트를 걸러낸다.
  * `readMs()`가 아닌 `receive()`에서 판정해야 seek 직후의 첫 읽기가 `pending`을 스스로 지워 버리지 않는다.
  */

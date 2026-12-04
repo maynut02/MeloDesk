@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { ensureSortedLines } from "@/lib/lyrics";
+import { prefersReducedMotion } from "@/lib/motion";
 import { IDLE_PLAYER, isPlaying, type PlayerState } from "@/lib/player";
 import {
   clampSeekTarget,
@@ -8,6 +9,7 @@ import {
   DRIFT_RESYNC_MS,
   positionStore,
   readInterpolatedMs,
+  resolveRestoredDurationMs,
   SEEK_SETTLE_MS,
   sendPlayerCommand as send,
   settleIncomingPosition,
@@ -143,6 +145,7 @@ export function useMiniPlayerState(): MiniPlayerController {
   const stateRef = useRef<PlayerState>({
     ...IDLE_PLAYER,
     videoId: bootstrap.view.videoId,
+    positionMs: bootstrap.initialPosMs,
     durationMs: bootstrap.view.durationMs,
     volume: bootstrap.view.volume,
     muted: bootstrap.view.muted,
@@ -183,10 +186,17 @@ export function useMiniPlayerState(): MiniPlayerController {
         pendingSeekRef.current = null;
       }
       let normalized = incoming;
-      if (incoming.durationMs === 0 && incoming.status === "paused" && incoming.videoId) {
+      if (incoming.durationMs === 0 && incoming.videoId) {
         const saved = positionStore.read();
-        if (saved && saved.videoId === incoming.videoId && saved.durationMs > 0) {
-          normalized = { ...incoming, durationMs: saved.durationMs };
+        const hint =
+          saved && saved.videoId === incoming.videoId && saved.durationMs > 0
+            ? saved.durationMs
+            : prev.videoId === incoming.videoId && prev.durationMs > 0
+              ? prev.durationMs
+              : 0;
+        const restoredDur = resolveRestoredDurationMs(incoming.durationMs, incoming.status, hint);
+        if (restoredDur !== incoming.durationMs) {
+          normalized = { ...incoming, durationMs: restoredDur };
         }
       }
 
@@ -379,7 +389,7 @@ export function useMiniPlayerState(): MiniPlayerController {
 
   const exitMini = useCallback(() => {
     flushSoundSave();
-    send(api.setWindowMiniMode(false));
+    send(api.setWindowMiniMode(false, prefersReducedMotion()));
   }, [flushSoundSave]);
 
   const refresh = useCallback(() => {

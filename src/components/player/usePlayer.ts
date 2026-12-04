@@ -11,6 +11,7 @@ import {
   POSITION_SAVE_INTERVAL_MS,
   positionStore,
   readInterpolatedMs,
+  resolveRestoredDurationMs,
   savePlaybackPosition,
   SEEK_SETTLE_MS,
   sendPlayerCommand as send,
@@ -71,6 +72,8 @@ type Options = {
   playRequest: number;
   /** 첫 곡을 바로 재생할지. 끄면 넣어만 두고 재생 조작을 기다린다. 그 뒤에 바뀌는 곡은 늘 바로 재생한다. */
   autoplay: boolean;
+  /** 저장된 곡 길이가 없을 때 이어 듣기 복원 진행 막대에 쓸 곡 길이 힌트(ms). */
+  fallbackDurationMs?: number;
 };
 
 /** 화면을 다시 그리게 하는 상태. 재생 위치는 여기 두지 않는다(재생 중에는 초당 몇 번 바뀐다). */
@@ -98,7 +101,10 @@ function sameView(a: View, b: View): boolean {
  * Rust 네이티브 오디오 재생 엔진에 곡을 넣고 조종한다. 엔진은 앱에 하나뿐이고, 이 훅도 한 곳(재생 패널)에서만 쓴다.
  * 소리는 엔진이 내므로 화면에는 플레이어 요소가 없다.
  */
-export function usePlayer(videoId: string, { loop, onEnded, playRequest, autoplay }: Options): Player {
+export function usePlayer(
+  videoId: string,
+  { loop, onEnded, playRequest, autoplay, fallbackDurationMs = 0 }: Options,
+): Player {
   const videoIdRef = useRef(videoId);
   const loopRef = useRef(loop);
   const onEndedRef = useRef(onEnded);
@@ -171,13 +177,12 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
         pendingStateRef.current = null;
       }
       const prevStatus = stateRef.current.status;
-      const prevDuration = stateRef.current.durationMs;
-      const restoredDur =
-        state.durationMs === 0 &&
-        state.status === "paused" &&
+      const prevDuration = stateRef.current.videoId === state.videoId ? stateRef.current.durationMs : 0;
+      const durationFallback =
         restoredDurationRef.current?.videoId === state.videoId
-          ? restoredDurationRef.current.durationMs
-          : state.durationMs;
+          ? Math.max(restoredDurationRef.current.durationMs, prevDuration)
+          : prevDuration;
+      const restoredDur = resolveRestoredDurationMs(state.durationMs, state.status, durationFallback);
       const normalizedState = restoredDur !== state.durationMs ? { ...state, durationMs: restoredDur } : state;
       if (state.durationMs > 0 && restoredDurationRef.current?.videoId === state.videoId) {
         restoredDurationRef.current = null;
@@ -300,6 +305,10 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
   // (stateRef를 여기서 비운다). 자연 크로스페이드로 전환된 곡은 Rust Deck B가 이미 재생 중이므로 api.loadTrack을 건너뛴다.
   const loadRef = useRef<{ id: string; play: boolean; crossfaded: boolean; startMs: number; restoredDurationMs: number } | null>(null);
   const autoplayRef = useRef(autoplay);
+  const fallbackDurationRef = useRef(fallbackDurationMs);
+  useLayoutEffect(() => {
+    fallbackDurationRef.current = fallbackDurationMs;
+  }, [fallbackDurationMs]);
   useLayoutEffect(() => {
     // StrictMode가 같은 effect를 다시 실행해도 처음 정한 자동 재생·크로스페이드·복원 위치는 바꾸지 않는다.
     if (loadRef.current?.id !== videoId) {
@@ -313,7 +322,13 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
         const saved = positionStore.read();
         if (saved && saved.videoId === videoId && saved.positionMs >= MIN_RESTORE_MS) {
           startMs = saved.positionMs;
-          restoredDurationMs = saved.durationMs > saved.positionMs ? saved.durationMs : 0;
+          const fallbackDur = Number.isFinite(fallbackDurationRef.current) ? fallbackDurationRef.current : 0;
+          restoredDurationMs =
+            saved.durationMs > saved.positionMs
+              ? saved.durationMs
+              : fallbackDur > saved.positionMs
+                ? fallbackDur
+                : 0;
         }
       } else if (!firstLoad) {
         clearPlaybackPosition();
@@ -357,7 +372,14 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
       return;
     }
 
-    api.loadTrack(videoId, play, startMs > 0 ? startMs : undefined).catch((error: unknown) => {
+    api
+      .loadTrack(
+        videoId,
+        play,
+        startMs > 0 ? startMs : undefined,
+        restoredDurationMs > 0 ? restoredDurationMs : undefined,
+      )
+      .catch((error: unknown) => {
       if (videoIdRef.current !== videoId) return;
       const message = error instanceof Error ? error.message : "재생할 수 없습니다.";
       viewRef.current = { ...viewRef.current, status: "error", error: message };

@@ -143,7 +143,8 @@ export const api = {
   removeFromPlaylist: (id: string, videoId: string) => callMutate("library:removeFromPlaylist", id, videoId),
   movePlaylistTrack: (id: string, videoId: string, target: MoveTarget) => callMutate("library:movePlaylistTrack", id, videoId, target),
   playerState: () => call("player:state"),
-  loadTrack: (videoId: string, autoplay: boolean, startMs?: number) => call("player:load", videoId, autoplay, startMs),
+  loadTrack: (videoId: string, autoplay: boolean, startMs?: number, durationMs?: number) =>
+    call("player:load", videoId, autoplay, startMs, durationMs),
   play: () => call("player:play"),
   pause: () => call("player:pause"),
   seek: (ms: number) => call("player:seek", ms),
@@ -195,7 +196,8 @@ export const api = {
   closeWindow: () => call("window:close"),
   windowMaximized: () => call("window:isMaximized"),
   onWindowMaximize: (handler: (maximized: boolean) => void) => window.bridge.onWindowMaximize(handler),
-  setWindowMiniMode: (enabled: boolean) => call("window:setMiniMode", enabled),
+  setWindowMiniMode: (enabled: boolean, reducedMotion?: boolean) =>
+    call("window:setMiniMode", enabled, reducedMotion),
   windowMiniMode: () => call("window:isMiniMode"),
   onWindowMiniMode: (handler: (mini: boolean) => void) => window.bridge.onWindowMiniMode(handler),
   appInfo: () => callRead("app:info"),

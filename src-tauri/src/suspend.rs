@@ -150,6 +150,163 @@ pub(crate) fn raise_window_topmost(win: &WebviewWindow, focus: bool) {
 #[cfg(not(windows))]
 pub(crate) fn raise_window_topmost(_win: &WebviewWindow, _focus: bool) {}
 
+/// Returns `true` when the OS disables UI client-area animations (`SPI_GETCLIENTAREAANIMATION == 0`).
+#[cfg(windows)]
+pub(crate) fn os_prefers_reduced_motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    let mut enabled = windows_core::BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut windows_core::BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && !enabled.as_bool()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn os_prefers_reduced_motion() -> bool {
+    false
+}
+
+/// Sets or clears `DWMWA_CLOAK` on an HWND so DWM hides the entire visual tree (including WebView2
+/// DirectComposition and WinRT `HostBackdropBrush` visuals) while `WS_VISIBLE` remains set.
+#[cfg(windows)]
+pub(crate) fn set_hwnd_cloaked(hwnd: windows::Win32::Foundation::HWND, cloaked: bool) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    use windows_core::BOOL;
+
+    let val = BOOL::from(cloaked);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&val as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+/// Disables or re-enables Windows DWM show/hide transition animations (`DWMWA_TRANSITIONS_FORCEDISABLED`)
+/// so custom opacity fades never double-animate with OS DWM zoom/fade animations.
+#[cfg(windows)]
+pub(crate) fn set_hwnd_transitions_disabled(
+    hwnd: windows::Win32::Foundation::HWND,
+    disabled: bool,
+) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    use windows_core::BOOL;
+
+    let val = BOOL::from(disabled);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&val as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .is_ok()
+    }
+}
+
+/// Updates whole-window DWM alpha on an already-`WS_EX_LAYERED` standard HWND (`LWA_ALPHA`).
+/// Non-blocking Win32k syscall — safe to invoke from a vsync `DwmFlush()` thread.
+#[cfg(windows)]
+pub(crate) fn set_hwnd_layered_alpha(hwnd: windows::Win32::Foundation::HWND, alpha: u8) -> bool {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
+
+    unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA).is_ok() }
+}
+
+/// Ensures `WS_EX_LAYERED` is enabled on a standard (non-`WS_EX_NOREDIRECTIONBITMAP`) HWND on its
+/// owning UI thread, returning the active alpha (reading existing layered alpha if already layered,
+/// or atomically initializing to `fallback_alpha` before returning to the message loop).
+#[cfg(windows)]
+pub(crate) fn ensure_hwnd_layered_alpha_on_ui_thread(
+    hwnd: windows::Win32::Foundation::HWND,
+    fallback_alpha: u8,
+) -> u8 {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetLayeredWindowAttributes, GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW,
+        GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
+    };
+
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_LAYERED.0) != 0 {
+            let mut key = COLORREF(0);
+            let mut alpha = fallback_alpha;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if GetLayeredWindowAttributes(
+                hwnd,
+                Some(&mut key),
+                Some(&mut alpha),
+                Some(&mut flags),
+            )
+            .is_ok()
+                && (flags.0 & LWA_ALPHA.0) != 0
+            {
+                return alpha;
+            }
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), fallback_alpha, LWA_ALPHA);
+            return fallback_alpha;
+        }
+        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as i32);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), fallback_alpha, LWA_ALPHA);
+        fallback_alpha
+    }
+}
+
+/// Cleanly restores a standard HWND back to settled native state on its owning UI thread:
+/// clears `DWMWA_CLOAK`, removes `WS_EX_LAYERED` (raising alpha to 255 first if visible to avoid
+/// any blank frame), refreshes non-erased frame/children if visible, and re-enables DWM transitions.
+#[cfg(windows)]
+pub(crate) fn restore_hwnd_settled_on_ui_thread(
+    hwnd: windows::Win32::Foundation::HWND,
+    redraw_if_visible: bool,
+) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{
+        RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, IsWindow, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW,
+        GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
+    };
+
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let _ = set_hwnd_cloaked(hwnd, false);
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_LAYERED.0) != 0 {
+            let visible = IsWindowVisible(hwnd).as_bool();
+            if visible {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as i32);
+            if visible && redraw_if_visible {
+                let _ = RedrawWindow(
+                    Some(hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+                );
+            }
+        }
+        let _ = set_hwnd_transitions_disabled(hwnd, false);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn open_external_url(url: &str) -> bool {
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -563,6 +720,8 @@ pub struct SuspendController {
     is_suspended: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
     suspend_gen: Arc<AtomicU64>,
+    main_fade_gen: Arc<AtomicU64>,
+    main_layered_active: Arc<AtomicBool>,
     is_playing_fn: Arc<std::sync::RwLock<Option<IsPlayingProvider>>>,
 }
 
@@ -580,8 +739,48 @@ impl SuspendController {
             is_suspended: Arc::new(AtomicBool::new(false)),
             quitting: Arc::new(AtomicBool::new(false)),
             suspend_gen: Arc::new(AtomicU64::new(0)),
+            main_fade_gen: Arc::new(AtomicU64::new(0)),
+            main_layered_active: Arc::new(AtomicBool::new(false)),
             is_playing_fn: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn next_main_fade_gen(&self) -> u64 {
+        self.main_fade_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn current_main_fade_gen(&self) -> u64 {
+        self.main_fade_gen.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn cancel_main_fade(&self) -> u64 {
+        self.main_fade_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn set_main_layered_active(&self, active: bool) {
+        self.main_layered_active.store(active, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_main_layered_active(&self) -> bool {
+        self.main_layered_active.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn restore_main_window_settled_on_ui_thread(
+        &self,
+        win: &WebviewWindow,
+        redraw_if_visible: bool,
+    ) {
+        if !self.main_layered_active.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Ok(hwnd) = win.hwnd() {
+            restore_hwnd_settled_on_ui_thread(hwnd, redraw_if_visible);
+        }
+        #[cfg(not(windows))]
+        let _ = (win, redraw_if_visible);
     }
 
     pub fn set_is_playing_provider(&self, f: IsPlayingProvider) {
@@ -602,6 +801,7 @@ impl SuspendController {
     pub fn mark_quitting(&self) {
         self.quitting.store(true, Ordering::SeqCst);
         self.suspend_gen.fetch_add(1, Ordering::SeqCst);
+        self.main_fade_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn is_quitting(&self) -> bool {
@@ -633,14 +833,53 @@ impl SuspendController {
         if self.quitting.load(Ordering::SeqCst) {
             return;
         }
+        self.cancel_main_fade();
         self.hidden_in_tray.store(true, Ordering::SeqCst);
         if let Some(win) = app.get_webview_window("main") {
             self.mark_webview_inactive(&win);
-            let _ = win.hide();
+            let ctrl_ui = self.clone();
+            let win_ui = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _ = win_ui.hide();
+                ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui, false);
+            });
         }
         if !self.is_suspended.load(Ordering::SeqCst) {
             self.schedule_suspend(app, Duration::from_millis(1200));
         }
+    }
+
+    /// Completes hiding `main` after an animated fade-out reaches `alpha = 0` on the owning UI thread,
+    /// keeping `DWMWA_TRANSITIONS_FORCEDISABLED` enabled across `SW_HIDE`, then immediately stripping
+    /// `WS_EX_LAYERED` and restoring transitions while hidden so `main` can never remain stuck invisible.
+    #[cfg(windows)]
+    pub(crate) fn hide_after_fade_on_ui_thread(
+        &self,
+        app: &AppHandle,
+        win: &WebviewWindow,
+        fade_gen: u64,
+    ) -> bool {
+        if self.quitting.load(Ordering::SeqCst) || self.current_main_fade_gen() != fade_gen {
+            return false;
+        }
+        self.hidden_in_tray.store(true, Ordering::SeqCst);
+        self.mark_webview_inactive(win);
+        if let Ok(hwnd) = win.hwnd() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+            }
+            restore_hwnd_settled_on_ui_thread(hwnd, false);
+        } else {
+            let _ = win.hide();
+        }
+        self.main_layered_active.store(false, Ordering::SeqCst);
+        if !self.is_suspended.load(Ordering::SeqCst) {
+            self.schedule_suspend(app, Duration::from_millis(1200));
+        }
+        true
     }
 
     pub fn on_minimized(&self, app: &AppHandle) {
@@ -667,10 +906,18 @@ impl SuspendController {
         if self.hidden_in_tray.load(Ordering::SeqCst) || self.quitting.load(Ordering::SeqCst) {
             return;
         }
+        self.cancel_main_fade();
         self.suspend_gen.fetch_add(1, Ordering::SeqCst);
         let was_suspended = self.is_suspended.load(Ordering::SeqCst);
         if let Some(win) = app.get_webview_window("main") {
             self.resume_webview(&win, true);
+            if self.main_layered_active.load(Ordering::SeqCst) {
+                let ctrl_ui = self.clone();
+                let win_ui = win.clone();
+                let _ = app.run_on_main_thread(move || {
+                    ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui, true);
+                });
+            }
             self.emit_latest_state(app, latest_state, was_suspended);
         }
     }
@@ -741,15 +988,82 @@ impl SuspendController {
     }
 
     pub fn show_and_resume(&self, app: &AppHandle, latest_state: Option<PlayerState>) {
+        self.cancel_main_fade();
         self.suspend_gen.fetch_add(1, Ordering::SeqCst);
         self.hidden_in_tray.store(false, Ordering::SeqCst);
         self.minimized.store(false, Ordering::SeqCst);
         let was_suspended = self.is_suspended.load(Ordering::SeqCst);
         if let Some(win) = app.get_webview_window("main") {
             self.resume_webview(&win, true);
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
+            let ctrl_ui = self.clone();
+            let win_ui = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui, true);
+                let _ = win_ui.unminimize();
+                let _ = win_ui.show();
+                let _ = win_ui.set_focus();
+            });
+            self.emit_latest_state(app, latest_state, was_suspended);
+        }
+    }
+
+    /// Pushes the latest player snapshot to `main`, scheduling a 60ms follow-up when waking from suspend.
+    pub(crate) fn emit_main_player_state(
+        &self,
+        app: &AppHandle,
+        latest_state: Option<PlayerState>,
+        was_suspended: bool,
+    ) {
+        self.emit_latest_state(app, latest_state, was_suspended);
+    }
+
+    /// Pre-resumes the hidden main WebView2 synchronously before showing `main`, so returning from
+    /// mini mode never reveals a stale or blank frame while WebView2 wakes from `TrySuspend()`.
+    pub async fn prepare_resume_main_sync(&self, app: &AppHandle) -> bool {
+        self.suspend_gen.fetch_add(1, Ordering::SeqCst);
+        self.hidden_in_tray.store(false, Ordering::SeqCst);
+        self.minimized.store(false, Ordering::SeqCst);
+        let was_suspended = self.is_suspended.load(Ordering::SeqCst);
+        if let Some(win) = app.get_webview_window("main") {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let tx = std::sync::Mutex::new(Some(tx));
+            if resume_webview_with(
+                &win,
+                Arc::clone(&self.is_suspended),
+                true,
+                false,
+                move || {
+                    if let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = sender.send(());
+                    }
+                },
+            ) {
+                let _ = tokio::time::timeout(Duration::from_millis(150), rx).await;
+            }
+            if was_suspended {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        }
+        was_suspended
+    }
+
+    /// Completes showing & focusing `main` immediately (reduced-motion / fallback path) after `prepare_resume_main_sync`.
+    pub fn finish_show_main(
+        &self,
+        app: &AppHandle,
+        latest_state: Option<PlayerState>,
+        was_suspended: bool,
+    ) {
+        self.cancel_main_fade();
+        if let Some(win) = app.get_webview_window("main") {
+            let ctrl_ui = self.clone();
+            let win_ui = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui, true);
+                let _ = win_ui.unminimize();
+                let _ = win_ui.show();
+                let _ = win_ui.set_focus();
+            });
             self.emit_latest_state(app, latest_state, was_suspended);
         }
     }
@@ -1036,6 +1350,152 @@ mod tests {
             assert_eq!(sanitize_scale_f32(1e-45), 1.0);
             assert_eq!(sanitize_scale_f32(1e300), 1.0);
             assert_eq!(sanitize_scale_f32(f64::NAN), 1.0);
+        }
+    }
+
+    #[test]
+    fn main_fade_generation_cancels_on_cancel_and_mark_quitting() {
+        let ctrl = SuspendController::new();
+        assert_eq!(ctrl.current_main_fade_gen(), 0);
+        assert!(!ctrl.is_main_layered_active());
+
+        let g1 = ctrl.next_main_fade_gen();
+        assert_eq!(g1, 1);
+        assert_eq!(ctrl.current_main_fade_gen(), 1);
+        ctrl.set_main_layered_active(true);
+        assert!(ctrl.is_main_layered_active());
+
+        let g2 = ctrl.cancel_main_fade();
+        assert_eq!(g2, 2);
+        assert_ne!(ctrl.current_main_fade_gen(), g1);
+
+        ctrl.mark_quitting();
+        assert!(ctrl.is_quitting());
+        assert_eq!(ctrl.current_main_fade_gen(), 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hwnd_layered_cloak_maximize_and_iconic_restoration_invariants() {
+        use windows::Win32::Graphics::Dwm::{
+            DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+            DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowLongW, IsWindowVisible, IsZoomed, ShowWindow,
+            GWL_EXSTYLE, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+        };
+        use windows_core::{w, BOOL, PCWSTR};
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
+                100,
+                100,
+                640,
+                480,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW for main window fade invariant test");
+
+            assert!(set_hwnd_transitions_disabled(hwnd, true));
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            assert!(IsZoomed(hwnd).as_bool());
+            assert!(IsWindowVisible(hwnd).as_bool());
+
+            // Cloak & uncloak while visible.
+            assert!(set_hwnd_cloaked(hwnd, true));
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .expect("DwmGetWindowAttribute(DWMWA_CLOAKED)");
+            assert_ne!(cloaked, 0);
+            assert!(set_hwnd_cloaked(hwnd, false));
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .expect("DwmGetWindowAttribute(DWMWA_CLOAKED)");
+            assert_eq!(cloaked, 0);
+
+            // Fade-out cycle: initialize layered at 255 -> step to 128 -> verify live alpha readback -> 0 -> SW_HIDE -> settle.
+            assert_eq!(ensure_hwnd_layered_alpha_on_ui_thread(hwnd, 255), 255);
+            assert_ne!(
+                (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_LAYERED.0,
+                0
+            );
+            assert!(set_hwnd_layered_alpha(hwnd, 128));
+            assert_eq!(ensure_hwnd_layered_alpha_on_ui_thread(hwnd, 255), 128);
+            assert!(set_hwnd_layered_alpha(hwnd, 0));
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            restore_hwnd_settled_on_ui_thread(hwnd, false);
+            assert_eq!(
+                (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_LAYERED.0,
+                0
+            );
+            assert!(IsZoomed(hwnd).as_bool());
+            assert!(!IsWindowVisible(hwnd).as_bool());
+
+            // Fade-in cycle: arm layered at 0 -> SW_SHOW (preserves WS_MAXIMIZE!) -> 255 -> strip WS_EX_LAYERED.
+            assert!(set_hwnd_transitions_disabled(hwnd, true));
+            assert_eq!(ensure_hwnd_layered_alpha_on_ui_thread(hwnd, 0), 0);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            assert!(IsZoomed(hwnd).as_bool());
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert!(set_hwnd_layered_alpha(hwnd, 255));
+            restore_hwnd_settled_on_ui_thread(hwnd, true);
+            assert_eq!(
+                (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_LAYERED.0,
+                0
+            );
+            assert!(IsZoomed(hwnd).as_bool());
+
+            // Confirm taskbar.rs iconic DWM attributes remain 100% functional after layered round-trip.
+            let enable = BOOL(1);
+            let disable = BOOL(0);
+            assert!(DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_FORCE_ICONIC_REPRESENTATION,
+                (&enable as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+            .is_ok());
+            assert!(DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_HAS_ICONIC_BITMAP,
+                (&enable as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+            .is_ok());
+            assert!(DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_FORCE_ICONIC_REPRESENTATION,
+                (&disable as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+            .is_ok());
+            assert!(DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_HAS_ICONIC_BITMAP,
+                (&disable as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+            .is_ok());
+
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

@@ -34,7 +34,11 @@ body {
   --pill-bg: oklch(from var(--surface) calc(l - 0.04) calc(c * 1.08) h / 0.66);
 }
 
-/* 알약 고정 앵커(.shell): 항상 창 위(top: 4rem)에 고정되어 재생목록 창이 위/아래로 열릴 때도 흔들리지 않는다. */
+/* 알약 고정 앵커(.shell): 항상 창 위(top: 4rem)에 고정되어 재생목록 창이 위/아래로 열릴 때도 흔들리지 않는다.
+ * prewarm 단계(DWMWA_CLOAK=TRUE 상태)에서 opacity: 1로 GPU 레이어를 미리 래스터화한 뒤,
+ * primed(opacity: 0)를 거쳐 uncloak 직후 shown(opacity: 0 → 1, 220ms)으로 부드럽게 페이드인한다.
+ * WinRT 블러(mini_backdrop.rs)는 .shell이 최소 2프레임 먼저 그려진 뒤 16ms 지연 + 180ms ease-in-out으로
+ * 뒤따라 올라오며, 퇴장 시에는 블러(140ms)가 .shell(180ms)보다 먼저 사라져 빈 블러 깜빡임을 구조적으로 차단한다. */
 .shell {
   position: absolute;
   top: 4rem;
@@ -43,23 +47,31 @@ body {
   height: var(--pill-height);
   isolation: isolate;
   opacity: 0;
+  will-change: opacity;
 }
 
-.stage[data-shown] .shell {
+.stage[data-phase="prewarm"] .shell {
   opacity: 1;
-  animation: pill-appear 180ms var(--ease-out);
+  transition: none;
 }
 
-@keyframes pill-appear {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.975);
-  }
+.stage[data-phase="primed"] .shell {
+  opacity: 0;
+  transition: none;
+}
 
-  to {
-    opacity: 1;
-    transform: none;
-  }
+.stage[data-phase="shown"] .shell {
+  opacity: 1;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.stage[data-phase="exiting"] .shell {
+  opacity: 0;
+  transition: opacity 180ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.stage[data-reduced-motion] .shell {
+  transition: none;
 }
 
 /* 독립 알약 바탕(.pillSurface): 재생목록 열림 여부와 무관하게 항상 64px 캡슐 형태를 유지한다. */
@@ -72,6 +84,11 @@ body {
   box-shadow: var(--floating-shadow);
   pointer-events: none;
   transition: background-color var(--dur-xl) var(--ease-out);
+}
+
+.stage[data-phase="prewarm"] .pillSurface,
+.stage[data-phase="primed"] .pillSurface {
+  transition: none;
 }
 
 /* 좌우 끝 가로 리사이즈 핸들(360~720px). 평상시엔 투명하고 호버 시에만 미세한 세로 그립 선이 비친다. */
@@ -325,8 +342,10 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .stage[data-shown] .shell {
-    animation: none;
+  .shell,
+  .stage[data-phase="shown"] .shell,
+  .stage[data-phase="exiting"] .shell {
+    transition: none;
   }
 
   .pillSurface,

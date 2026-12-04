@@ -35,7 +35,8 @@ use crate::taskbar::TaskbarController;
 use crate::tray::{is_tray_window_label, TrayController};
 use crate::updater::{self, AppInfo, UpdateCheckResult, UpdateManager};
 use crate::window_mode::{
-    MiniQueueState, QueueSide, WindowModeController, MINI_QUEUE_WINDOW_LABEL, MINI_WINDOW_LABEL,
+    MiniQueueState, MiniReadyStatus, QueueSide, WindowModeController, MINI_QUEUE_WINDOW_LABEL,
+    MINI_WINDOW_LABEL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -818,9 +819,16 @@ async fn dispatch(
             let start_ms = arg(args, 2)
                 .as_f64()
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|v| v.round() as u64)
+                .map(|v| (v.round() as u64).min(i64::MAX as u64))
                 .unwrap_or(0);
-            state.player.load_at(vid, autoplay, start_ms);
+            let duration_ms = arg(args, 3)
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| (v.round() as u64).min(i64::MAX as u64))
+                .unwrap_or(0);
+            state
+                .player
+                .load_at_with_duration(vid, autoplay, start_ms, duration_ms);
             Ok(IpcData::Null)
         }
         "player:play" => {
@@ -975,9 +983,10 @@ async fn dispatch(
             let Some(enabled) = arg(args, 0).as_bool() else {
                 return Err(AppError::user(BAD_REQUEST));
             };
+            let reduced_motion = arg(args, 1).as_bool().unwrap_or(false);
             let next = state
                 .window_mode
-                .set_mini_mode(app, enabled, &state.suspend, &state.player)
+                .set_mini_mode(app, enabled, reduced_motion, &state.suspend, &state.player)
                 .await;
             Ok(IpcData::Bool(next))
         }
@@ -1077,11 +1086,36 @@ fn is_mini_window_label(label: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn mini_ready(window: WebviewWindow, app: AppHandle, state: State<'_, AppState>) {
+pub fn mini_ready(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    commit: Option<bool>,
+    probe: Option<bool>,
+    reduced_motion: Option<bool>,
+) -> MiniReadyStatus {
     if !is_mini_ready_label(window.label()) {
-        return;
+        return MiniReadyStatus {
+            native_blur: false,
+            reduced_motion: false,
+        };
     }
-    state.window_mode.notify_mini_ready(&app);
+    if probe.unwrap_or(false) {
+        return state.window_mode.mini_ready_status();
+    }
+    if commit.unwrap_or(false) {
+        state.window_mode.commit_mini_reveal(
+            &app,
+            &state.suspend,
+            reduced_motion.unwrap_or(false),
+        )
+    } else {
+        state.window_mode.notify_mini_ready(
+            &app,
+            &state.suspend,
+            reduced_motion.unwrap_or(false),
+        )
+    }
 }
 
 #[tauri::command]
