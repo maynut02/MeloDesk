@@ -1724,6 +1724,8 @@ svg.itemCheck {
   line-height: 1.45;
   word-break: keep-all;
   text-wrap: pretty;
+  cursor: text;
+  user-select: text;
 }
 
 .airplayDivider {
@@ -2100,6 +2102,8 @@ svg.itemCheck {
   font-size: var(--text-meta);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+  cursor: text;
+  user-select: text;
 }
 
 /* Google 계정 연결 요약 및 프로필 카드 */
@@ -2152,6 +2156,8 @@ svg.itemCheck {
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: text;
+  user-select: text;
 }
 
 .aboutUpdate {
@@ -2221,6 +2227,8 @@ svg.itemCheck {
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
+  cursor: text;
+  user-select: text;
 }
 
 .aboutVersionArrow {
@@ -2239,6 +2247,8 @@ svg.itemCheck {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
+  cursor: text;
+  user-select: text;
 }
 
 .aboutReleaseMeta {
@@ -2272,6 +2282,8 @@ svg.itemCheck {
   white-space: pre-wrap;
   word-break: keep-all;
   overflow-wrap: anywhere;
+  cursor: text;
+  user-select: text;
 }
 
 .aboutProgressBlock {
@@ -2338,6 +2350,8 @@ svg.itemCheck {
   line-height: 1.45;
   word-break: keep-all;
   text-wrap: pretty;
+  cursor: text;
+  user-select: text;
 }
 
 .aboutActions {

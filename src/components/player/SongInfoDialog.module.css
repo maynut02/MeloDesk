@@ -42,4 +42,6 @@
   font-variant-numeric: tabular-nums;
   white-space: pre-line;
   overflow-wrap: anywhere;
+  cursor: text;
+  user-select: text;
 }

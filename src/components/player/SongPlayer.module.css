@@ -547,6 +547,8 @@
   font-size: var(--text-body);
   word-break: keep-all;
   text-wrap: pretty;
+  cursor: text;
+  user-select: text;
 }
 
 /* YouTube Music이 광고를 트는 동안의 안내. 오류와 같은 자리에 흐린 글자로 둔다. */

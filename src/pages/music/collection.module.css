@@ -249,6 +249,8 @@
   line-height: 1.65;
   white-space: pre-line;
   word-break: keep-all;
+  cursor: text;
+  user-select: text;
 }
 
 .aboutClamped {
@@ -276,6 +278,8 @@
   line-height: 1.5;
   word-break: keep-all;
   text-wrap: pretty;
+  cursor: text;
+  user-select: text;
 }
 
 /* 플레이리스트 수정 드롭다운 패널(.floating + .morph): 최상위 층(popover)에서 연필 버튼 위치로 펼쳐진다. */

@@ -256,6 +256,8 @@
 
 .saveError {
   color: var(--danger);
+  cursor: text;
+  user-select: text;
 }
 
 .status {

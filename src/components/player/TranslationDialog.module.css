@@ -46,6 +46,8 @@
   font-weight: 600;
   line-height: 1.4;
   overflow-wrap: anywhere;
+  cursor: text;
+  user-select: text;
 }
 
 .field {

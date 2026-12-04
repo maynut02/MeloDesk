@@ -325,6 +325,11 @@
     outline: 2px solid Highlight;
     outline-offset: 2px;
   }
+
+  ::selection {
+    background-color: Highlight;
+    color: HighlightText;
+  }
 }
 
 :root[data-now-playing] {
@@ -380,8 +385,30 @@
 html {
   height: 100%;
   background-color: #12141c;
+  cursor: default;
+  user-select: none;
   -webkit-text-size-adjust: 100%;
   -webkit-tap-highlight-color: transparent;
+}
+
+/*
+ * 네이티브 데스크톱 감각을 지키기 위해 기본은 텍스트 선택을 막고,
+ * 입력·편집 칸과 복사가 필요한 읽기 전용 정보(곡 정보·소개·릴리즈 노트·번역 원문·오류 등)에만 user-select: text를 허용한다.
+ */
+input:not([type="range"], [type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"]),
+textarea,
+[contenteditable=""],
+[contenteditable="true"] {
+  user-select: text;
+}
+
+img {
+  -webkit-user-drag: none;
+}
+
+::selection {
+  background-color: oklch(from var(--surface) 0.88 calc(c * 0.7) h / 0.34);
+  color: var(--fg);
 }
 
 #root {

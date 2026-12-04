@@ -173,6 +173,7 @@ R_outer = R_inner + padding
   - `4px` 이동 임계값 이후에 `plugin:window|start_dragging`을 호출해 더블클릭·더블탭 최대화(`450ms`, 마우스 `6px` / 터치 `24px` 허용 오차)가 Win32 모달 드래그 루프에 삼켜지지 않게 합니다.
   - `NO_DRAG_SELECTOR`에 대화형 요소·팝오버·재정렬 핸들(`[data-reorder]`)·`[data-no-window-drag]`를 포함해 시트 드래그 및 컨트롤 조작과 경합하지 않습니다.
 - **스크롤바 정책**: 모든 스크롤 컨테이너는 `scrollbar-width: none`으로 숨기고, 스크롤 가능 여부는 가장자리 페이드 마스크(`ScrollFade.module.css`)와 `overscroll-behavior: contain`으로 전달합니다.
+- **텍스트 선택 화이트리스트 (`globals.css`)**: 네이티브 데스크톱 감각을 지키기 위해 `html` 전역에 `user-select: none`·`cursor: default`와 `img { -webkit-user-drag: none; }`를 적용합니다. 텍스트 입력/편집 칸(`<input>`, `<textarea>`, `[contenteditable]`)과 복사가 필요한 읽기 전용 정보(곡 정보 값, 아티스트·컬렉션 소개, 번역 원문, 설정의 버전·이메일·릴리즈 노트, 오류 메시지)에만 `user-select: text`를 허용하며, 선택 하이라이트(`::selection`)는 `--surface` 색조의 차분한 반투명(`forced-colors`에서는 `Highlight`/`HighlightText`)으로 통일합니다.
 - **최상위 층 스택**: 모달은 `<dialog>.showModal()`, 메뉴·말풍선·알림은 `popover="manual"`로 브라우저 Top Layer를 사용해 `z-index` 전쟁을 피합니다. `Escape`를 소비한 최상위 오버레이는 반드시 `event.preventDefault()`로 하위 레이어 동시 닫힘을 차단합니다.
 - **도킹 및 레이아웃 안정성(CLS 0)**: 좌우 고정 패널(`min-width: 76rem`)과 초기 큐 상태는 첫 페인트 전에 동기화해 기동 직후 밀림을 막고, 검색 상위 결과·홈 칩 바·좁은 헤더 스켈레톤은 실제 콘텐츠와 동일한 높이를 예약합니다.
 
