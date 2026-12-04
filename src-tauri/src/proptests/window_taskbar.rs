@@ -338,7 +338,7 @@ fn prop_be13_be11_b51_suspend_generation_and_tray_labels() {
 fn reference_resample_bgra(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     let mut dst = vec![0u8; dw * dh * 4];
     if sw == dw && sh == dh {
-        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
             d[0] = s[0];
             d[1] = s[1];
             d[2] = s[2];
@@ -424,7 +424,7 @@ fn prop_be15_a3_b50_taskbar_rasterizer_parity_iconic_cap_and_backdrop() {
             let dw = rng.range_u32(1, 80);
             let dh = rng.range_u32(1, 80);
             let mut bgra = vec![0u8; (sw * sh * 4) as usize];
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px[0] = rng.range_u8(0, 255);
                 px[1] = rng.range_u8(0, 255);
                 px[2] = rng.range_u8(0, 255);
@@ -505,7 +505,7 @@ fn prop_be15_a3_b50_taskbar_rasterizer_parity_iconic_cap_and_backdrop() {
             let (aw, ah, card) = taskbar_pb::compose_album_art_card(*sw, *sh, bgra.clone(), *dw, *dh);
             prop_eq!((aw, ah), (*dw, *dh));
             prop_eq!(card.len(), (*dw as usize) * (*dh as usize) * 4);
-            prop_check!(card.chunks_exact(4).all(|p| p[3] == 255));
+            prop_check!(card.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
 
             // 6. A3: corner-only sqrt rounded_rect_sdf matches exact hypot within 1e-4
             let px = (*dw as f32) * 0.13;
@@ -545,8 +545,8 @@ fn prop_be15_a3_b50_taskbar_rasterizer_parity_iconic_cap_and_backdrop() {
     // (3) B50: light/dark toolbar glyph polarity opposite
     let dark_bar = taskbar_pb::rasterize_play_glyph(32, false);
     let light_bar = taskbar_pb::rasterize_play_glyph(32, true);
-    let dark_ink = dark_bar.chunks_exact(4).find(|p| p[3] > 200).unwrap();
-    let light_ink = light_bar.chunks_exact(4).find(|p| p[3] > 200).unwrap();
+    let dark_ink = dark_bar.as_chunks::<4>().0.iter().find(|p| p[3] > 200).unwrap();
+    let light_ink = light_bar.as_chunks::<4>().0.iter().find(|p| p[3] > 200).unwrap();
     assert!(dark_ink[0] > 180 && light_ink[0] < 80, "B50: toolbar icon ink polarity inverted");
 
     // (4) BE-15: Win11 mini_backdrop QUEUE_EPOCH & BACKDROP_EPOCH advance monotonically on detach

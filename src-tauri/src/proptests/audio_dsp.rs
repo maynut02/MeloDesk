@@ -432,7 +432,7 @@ fn prop_b33_b34_ad09_callback_lr_polarity_sanitization_and_silent_flush() {
                 *flush_at,
             )?;
             prop_eq!(out.len() % 2, 0);
-            for frame in out.chunks_exact(2) {
+            for frame in out.as_chunks::<2>().0 {
                 let (l, r) = (frame[0], frame[1]);
                 prop_check!(
                     l.is_finite() && r.is_finite() && (-1.0..=1.0).contains(&l) && (-1.0..=1.0).contains(&r),

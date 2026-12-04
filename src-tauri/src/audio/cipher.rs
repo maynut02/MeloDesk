@@ -835,10 +835,9 @@ fn adapt_hooked_js_for_module(hooked_js: &str) -> Option<String> {
     let trimmed = hooked_js.trim_end();
     let (prefix, suffix) = if let Some(p) = trimmed.strip_suffix("})(_yt_player);") {
         (p, "}).call(globalThis,_yt_player);")
-    } else if let Some(p) = trimmed.strip_suffix("})(_yt_player)") {
-        (p, "}).call(globalThis,_yt_player)")
     } else {
-        return None;
+        let p = trimmed.strip_suffix("})(_yt_player)")?;
+        (p, "}).call(globalThis,_yt_player)")
     };
     let mut out = String::with_capacity(prefix.len() + suffix.len());
     out.push_str(prefix);

@@ -536,7 +536,7 @@ fn resample_bgra_opaque(src: &CachedBitmap, dst_w: u32, dst_h: u32) -> Vec<u8> {
     }
 
     if sw == dw && sh == dh {
-        for (dst_px, src_px) in out.chunks_exact_mut(4).zip(src.bgra.chunks_exact(4)) {
+        for (dst_px, src_px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.bgra.as_chunks::<4>().0) {
             dst_px[0] = src_px[0];
             dst_px[1] = src_px[1];
             dst_px[2] = src_px[2];
@@ -831,8 +831,8 @@ fn compose_fallback_card(max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
             (26.0 - 8.0 * t) as u8,
             255,
         ];
-        for dst in canvas[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4) {
-            dst.copy_from_slice(&px);
+        for dst in canvas[y * w * 4..(y + 1) * w * 4].as_chunks_mut::<4>().0 {
+            *dst = px;
         }
     }
     (w as u32, h as u32, canvas)
@@ -1798,8 +1798,8 @@ mod tests {
     #[test]
     fn album_art_card_and_glyph_rasterizers_produce_valid_buffers() {
         let mut art_px = vec![0u8; 32 * 32 * 4];
-        for px in art_px.chunks_exact_mut(4) {
-            px.copy_from_slice(&[200, 120, 80, 255]);
+        for px in art_px.as_chunks_mut::<4>().0 {
+            *px = [200, 120, 80, 255];
         }
         let art = CachedArtwork {
             id: 1,
@@ -1818,7 +1818,7 @@ mod tests {
         let (w, h, pixels) = compose_album_art_card(&art, 200, 120);
         assert_eq!((w, h), (200, 120));
         assert_eq!(pixels.len(), 200 * 120 * 4);
-        assert!(pixels.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
 
         for glyph in [
             ToolbarGlyph::Previous,
@@ -1829,11 +1829,11 @@ mod tests {
             let dark_icon = rasterize_toolbar_glyph(glyph, 32, false);
             let light_icon = rasterize_toolbar_glyph(glyph, 32, true);
             assert_eq!(dark_icon.len(), 32 * 32 * 4);
-            assert!(dark_icon.chunks_exact(4).any(|px| px[3] == 255));
-            assert!(light_icon.chunks_exact(4).any(|px| px[3] == 255));
+            assert!(dark_icon.as_chunks::<4>().0.iter().any(|px| px[3] == 255));
+            assert!(light_icon.as_chunks::<4>().0.iter().any(|px| px[3] == 255));
             // Light taskbar icons must be dark ink, dark taskbar icons must be bright ink.
-            let max_dark_luma = dark_icon.chunks_exact(4).map(|px| px[2]).max().unwrap_or(0);
-            let max_light_luma = light_icon.chunks_exact(4).map(|px| px[2]).max().unwrap_or(0);
+            let max_dark_luma = dark_icon.as_chunks::<4>().0.iter().map(|px| px[2]).max().unwrap_or(0);
+            let max_light_luma = light_icon.as_chunks::<4>().0.iter().map(|px| px[2]).max().unwrap_or(0);
             assert!(max_dark_luma > 240);
             assert!(max_light_luma <= 32);
         }
@@ -1895,7 +1895,7 @@ mod tests {
             let (rw, rh, pixels) = compose_album_art_card(&art, w, h);
             assert_eq!((rw, rh), (w, h));
             assert_eq!(pixels.len(), (w * h * 4) as usize);
-            assert!(pixels.chunks_exact(4).all(|px| px[3] == 255));
+            assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         }
 
         // Verify corner-only sqrt SDF matches exact hypot formula within 1e-5 everywhere.
