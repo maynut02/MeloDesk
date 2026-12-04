@@ -85,7 +85,14 @@
 .list[data-dragging] .row[data-dragged] {
   z-index: 1;
   background-color: oklch(from var(--surface) calc(l + 0.08) c h / 1);
-  box-shadow: var(--shadow-lg);
+  /*
+   * 끄는 줄 전용 다층 그림자: 아래로 깊게 떨어지는 부유감을 유지하되 음수 퍼짐으로 좌우 3σ 블러 꼬리까지
+   * 7px(scale 1.015 적용 시 7.11px) 이내로 억제해 좁은 창(480px)·도킹·플로팅 패널 어디에서도 양옆이 잘리지 않게 한다.
+   */
+  box-shadow:
+    0 7px 10px -8px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.44),
+    0 18px 16px -17px oklch(from var(--surface) 0.04 calc(c * 0.35) h / 0.46);
+  content-visibility: visible;
   scale: 1.015;
   transition:
     scale var(--dur-sm) var(--ease-out),

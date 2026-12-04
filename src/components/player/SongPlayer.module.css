@@ -188,16 +188,20 @@
 /*
  * 서랍 영역: 정적 클립 래퍼(.drawer)가 overflow: hidden으로 세로 경계를 자르고,
  * 안쪽 래퍼(.drawerInner)만 투명도·이동(filter 없음)으로 나타나 클립과 합성층 충돌을 원천 차단한다.
+ * 좌우로는 --row-pad에 드래그 확대·그림자 여백(--queue-drag-bleed)을 더해 곡 드래그 시 양옆이 잘리지 않게 한다.
  */
 .drawer {
+  --queue-drag-bleed: 1.5rem;
+  --drawer-bleed: calc(var(--row-pad) + var(--queue-drag-bleed));
+
   position: relative;
   z-index: 1;
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  margin-inline: calc(-1 * var(--row-pad));
-  padding: 0.25rem var(--row-pad) 0;
+  margin-inline: calc(-1 * var(--drawer-bleed));
+  padding: 0.25rem var(--drawer-bleed) 0;
   overflow: hidden;
 }
 
@@ -643,6 +647,11 @@
 
   .side[data-compact] {
     gap: 0.625rem;
+  }
+
+  /* 좁은 창(480px 포함)에서도 .layout 좌우 패딩(1.25rem)을 넘지 않도록 뷰포트 여유에 맞춰 드래그 여백을 조절한다. */
+  .drawer {
+    --queue-drag-bleed: clamp(0.75rem, calc(50vw - 220px - var(--row-pad)), 1.5rem);
   }
 
   .side:not([data-compact]) .top {
