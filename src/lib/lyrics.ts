@@ -14,8 +14,45 @@ export type LyricPosition = {
   interludeProgress: number;
 };
 
-/** startMs <= ms 인 마지막 줄의 인덱스. lines는 startMs 오름차순이어야 한다. */
+const sortedCache = new WeakMap<readonly LyricLine[], boolean>();
+
+function isSortedByStartMs(lines: readonly LyricLine[]): boolean {
+  const cached = sortedCache.get(lines);
+  if (cached !== undefined) return cached;
+  let sorted = true;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (lines[i].startMs < lines[i - 1].startMs) {
+      sorted = false;
+      break;
+    }
+  }
+  sortedCache.set(lines, sorted);
+  return sorted;
+}
+
+/** 가사 줄 배열이 startMs 오름차순이 아니면 안정 정렬한 새 배열을 돌려준다. 이미 정렬되어 있으면 원본을 그대로 돌려준다. */
+export function ensureSortedLines(lines: readonly LyricLine[]): readonly LyricLine[] {
+  if (lines.length < 2 || isSortedByStartMs(lines)) return lines;
+  const sorted = [...lines].sort((a, b) => a.startMs - b.startMs);
+  sortedCache.set(sorted, true);
+  return sorted;
+}
+
+/** startMs <= ms 인 마지막 줄의 인덱스. 정렬된 배열은 이진 탐색, 비정렬 입력도 안전하게 최대 startMs <= ms 줄을 찾는다. */
 export function findLineIndex(lines: readonly LyricLine[], ms: number): number {
+  if (!Number.isFinite(ms) || lines.length === 0) return -1;
+  if (!isSortedByStartMs(lines)) {
+    let bestIndex = -1;
+    let bestStart = -Infinity;
+    for (let i = 0; i < lines.length; i += 1) {
+      const start = lines[i].startMs;
+      if (start <= ms && start >= bestStart) {
+        bestStart = start;
+        bestIndex = i;
+      }
+    }
+    return bestIndex;
+  }
   let lo = 0;
   let hi = lines.length - 1;
   let found = -1;
@@ -65,7 +102,9 @@ export function locate(lines: readonly LyricLine[], ms: number): LyricPosition {
  * 더 이상 바뀔 시각이 없으면 null이다.
  */
 export function nextLyricCueMs(lines: readonly LyricLine[], ms: number): number | null {
+  if (!Number.isFinite(ms) || lines.length === 0) return null;
   const index = findLineIndex(lines, ms);
+  if (index === -1 && ms < 0 && interludeGap(lines, 0)) return 0;
   const current = lines[index];
   const next = lines[index + 1];
   let cue: number | null = null;
@@ -124,10 +163,12 @@ function parseLrc(lrc: string): LyricLine[] {
     const times: number[] = [];
     let rest = raw;
     for (let match = LRC_TIME_TAG.exec(rest); match; match = LRC_TIME_TAG.exec(rest)) {
-      times.push(Math.round(Number(match[1]) * 60_000 + Number(match[2].replace(":", ".")) * 1000));
+      const ms = Math.round(Number(match[1]) * 60_000 + Number(match[2].replace(":", ".")) * 1000);
+      if (Number.isFinite(ms) && ms >= 0 && ms <= Number.MAX_SAFE_INTEGER) times.push(ms);
       rest = rest.slice(match[0].length);
     }
-    const text = rest.trim();
+    const trimmed = rest.trim();
+    const text = trimmed.startsWith("\u200B") && LRC_TIME_TAG.test(trimmed.slice(1)) ? trimmed.slice(1) : trimmed;
     expanded += times.length * text.length;
     if (expanded > MAX_EXPANDED_LENGTH) return [];
     for (const ms of times) entries.push({ ms, text });
@@ -146,11 +187,12 @@ function parseLrc(lrc: string): LyricLine[] {
       lines.push({ startMs: ms, text });
     }
   }
+  sortedCache.set(lines, true);
   return lines;
 }
 
-/** LRC 머리말 줄("[ar:가수]" 등) */
-const LRC_HEADER = /^\[[a-z]+:.*\]$/i;
+/** 표준 LRC 메타데이터 머리말 줄("[ti:...]", "[ar:...]" 등). "[Chorus: All]" 같은 가사 구간 표기는 유지한다. */
+const LRC_HEADER = /^\[(?:ti|ar|al|au|by|offset|re|ve|length|la):.*\]$/i;
 
 /**
  * 붙여 넣은 글을 시각 없는 가사의 줄로 나눈다. LRC 머리말은 버리고, 줄 앞에 시각 표시가 붙어 있으면 뗀다.
@@ -193,27 +235,96 @@ export function readLyricsText(lrc: string, plain = lrc): Lyrics {
   return { synced: false, lines: unsyncedLines(plain) };
 }
 
+function sanitizeLrcLine(text: string): string {
+  const singleLine = text.replace(/[\r\n]+/g, " ").trim();
+  return LRC_TIME_TAG.test(singleLine) ? `\u200B${singleLine}` : singleLine;
+}
+
 /**
  * 줄 목록을 LRC 글로 적는다(parseLrc가 같은 줄 목록으로 되읽는다). 번역은 같은 시각의 줄로, 줄이 끝난 시각은 글자 없는 줄로 적는다.
- * 시각은 100분의 1초 단위이고, 줄마다 시작 시각이 달라야 한다(같으면 되읽을 때 뒷줄이 앞줄의 번역이 된다).
+ * 시각은 100분의 1초 단위이며, 인접한 줄이 같은 10ms 슬롯으로 겹치면 10ms씩 뒤로 밀어 번역으로 합쳐지지 않게 보장한다.
  */
 export function formatLrc(lines: readonly LyricLine[]): string {
   const tag = (ms: number) => `[${formatStamp(ms).padStart(8, "0")}]`;
   const out: string[] = [];
+  let lastCs = -1;
   for (const line of lines) {
-    out.push(`${tag(line.startMs)} ${line.text}`);
-    if (line.translation) out.push(`${tag(line.startMs)} ${line.translation}`);
-    if (line.endMs !== undefined) out.push(tag(line.endMs));
+    const rawCs = Number.isFinite(line.startMs) && line.startMs > 0 ? Math.round(line.startMs / 10) : 0;
+    const cs = rawCs <= lastCs ? lastCs + 1 : rawCs;
+    lastCs = cs;
+    const startMs = cs * 10;
+    out.push(`${tag(startMs)} ${sanitizeLrcLine(line.text)}`);
+    if (line.translation) out.push(`${tag(startMs)} ${sanitizeLrcLine(line.translation)}`);
+    if (line.endMs !== undefined && Number.isFinite(line.endMs)) {
+      const endCs = Math.round(Math.max(0, line.endMs) / 10);
+      if (endCs > cs) out.push(tag(endCs * 10));
+    }
   }
   return out.join("\n");
 }
 
+const MATCH_KEY_STRIP = /[\s\p{P}\p{S}]+/gu;
+const MATCH_KEY_BUF_MAX = 256;
+const matchKeyBuf: number[] = new Array<number>(MATCH_KEY_BUF_MAX);
+
 /**
  * 두 줄의 글이 같은 가사인지 견줄 때 쓰는 글. 출처마다 다른 띄어쓰기·문장 부호·대소문자·전각 글자를 뺀다.
  * 부호만 있는 줄("…")은 다 빠져 버리므로 글 그대로 견준다.
+ * ASCII·한글 완성형·가나·CJK 통합 한자·공통 구두점만으로 이루어진 일반 가사는 NFKC/정규식 없이 단일 패스로 처리한다.
  */
 function matchKey(text: string): string {
-  return text.normalize("NFKC").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "") || text.trim();
+  const len = text.length;
+  if (len === 0) return "";
+  if (len <= MATCH_KEY_BUF_MAX) {
+    let n = 0;
+    let changed = false;
+    for (let i = 0; i < len; i += 1) {
+      const c = text.charCodeAt(i);
+      if (c < 0x80) {
+        if ((c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39)) {
+          matchKeyBuf[n++] = c;
+          continue;
+        }
+        if (c >= 0x41 && c <= 0x5a) {
+          matchKeyBuf[n++] = c | 32;
+          changed = true;
+          continue;
+        }
+        if ((c >= 0x20 && c <= 0x7e) || (c >= 0x09 && c <= 0x0d)) {
+          changed = true;
+          continue;
+        }
+      } else if (
+        (c >= 0xac00 && c <= 0xd7a3) ||
+        (c >= 0x4e00 && c <= 0x9fff) ||
+        (c >= 0x3041 && c <= 0x3096) ||
+        (c >= 0x30a1 && c <= 0x30fa)
+      ) {
+        matchKeyBuf[n++] = c;
+        continue;
+      } else if (
+        c === 0x00b7 ||
+        c === 0x2013 ||
+        c === 0x2014 ||
+        c === 0x2018 ||
+        c === 0x2019 ||
+        c === 0x201c ||
+        c === 0x201d ||
+        c === 0x2026 ||
+        (c >= 0x3000 && c <= 0x3002) ||
+        (c >= 0x3008 && c <= 0x3011) ||
+        (c >= 0x3014 && c <= 0x301f)
+      ) {
+        changed = true;
+        continue;
+      }
+      return text.normalize("NFKC").toLowerCase().replace(MATCH_KEY_STRIP, "") || text.trim();
+    }
+    if (!changed) return text;
+    if (n === 0) return text.trim();
+    return String.fromCharCode(...matchKeyBuf.slice(0, n));
+  }
+  return text.normalize("NFKC").toLowerCase().replace(MATCH_KEY_STRIP, "") || text.trim();
 }
 
 /**

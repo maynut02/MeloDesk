@@ -1,10 +1,9 @@
 import { memo, useCallback, useRef, useState } from "react";
 import button from "@/components/Button.module.css";
 import { SettingsIcon } from "@/components/icons";
-import { loadAppInfo } from "@/lib/updater";
 import { useMorphDuration } from "./morphDuration";
 import type { SettingsSub } from "./SettingsMenuViews";
-import { getCachedSettingsViews, loadSettingsViews, type SettingsViewsModule } from "./settingsViewsLoader";
+import { useLazySettingsViews } from "./settingsViewsLoader";
 import { useDrilldown } from "./useDrilldown";
 import { useMenu } from "./useMenu";
 import { useMenuClamp } from "./useMenuClamp";
@@ -21,33 +20,16 @@ export const SettingsMenu = memo(function SettingsMenu() {
   const panelRef = useRef<HTMLDivElement>(null);
   useMenuClamp(panelRef, buttonRef, open);
   useMorphDuration(panelRef, open, { triggerRef: buttonRef });
-  const [views, setViews] = useState<SettingsViewsModule | null>(() => getCachedSettingsViews());
+  const { views, prefetch, ensureLoaded } = useLazySettingsViews();
 
   const close = useCallback(() => setOpen(false), [setOpen]);
-  const prefetch = useCallback(() => {
-    void loadSettingsViews().catch(() => {});
-    void loadAppInfo();
-  }, []);
-
   const toggle = useCallback(() => {
     if (open) {
       setOpen(false);
       return;
     }
-    void loadAppInfo();
-    const loaded = getCachedSettingsViews();
-    if (loaded) {
-      setViews((current) => current ?? loaded);
-      setOpen(true);
-      return;
-    }
-    void loadSettingsViews()
-      .then((mod) => {
-        setViews(mod);
-        setOpen(true);
-      })
-      .catch(() => {});
-  }, [open, setOpen]);
+    ensureLoaded(() => setOpen(true));
+  }, [ensureLoaded, open, setOpen]);
 
   const Views = views?.Menu;
 

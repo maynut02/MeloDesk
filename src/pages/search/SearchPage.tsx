@@ -23,6 +23,7 @@ import { useHorizontalDrag } from "@/lib/useDragScroll";
 import { useLoaded, type Loaded } from "@/lib/useLoaded";
 import { smallThumbnailUrl } from "@/lib/youtube";
 import { Link, useRouter } from "@/router";
+import page from "../page.module.css";
 import { SearchResultList } from "./SearchResultList";
 import styles from "./search.module.css";
 
@@ -63,7 +64,7 @@ export function SearchPage({ query, songsOnly }: Props) {
     <>
       <Backdrop />
       <PageScroll>
-        <main className={styles.main}>
+        <main className={page.main}>
           {query ? <Results key={`${account}:${query}`} query={query} songsOnly={songsOnly} /> : null}
         </main>
       </PageScroll>
@@ -83,7 +84,7 @@ function Results({ query, songsOnly }: Props) {
   if (songsOnly) {
     return (
       <>
-        <h1 className={styles.heading}>‘{query}’ 노래</h1>
+        <h1 className={`${page.heading} ${styles.heading}`}>‘{query}’ 노래</h1>
         {first.state === "loading" ? (
           <div aria-busy="true" aria-label="검색 중">
             <SkeletonRows count={6} />
@@ -101,10 +102,10 @@ function Results({ query, songsOnly }: Props) {
 
   return (
     <>
-      <h1 className={styles.heading}>‘{query}’ 검색 결과</h1>
+      <h1 className={`${page.heading} ${styles.heading}`}>‘{query}’ 검색 결과</h1>
       <div
         ref={filtersRef}
-        className={`${styles.filters} ${scrollFade.sides}`}
+        className={`${page.chips} ${styles.filters} ${scrollFade.sides}`}
         role="tablist"
         aria-label="검색 필터"
         {...drag}
@@ -115,7 +116,7 @@ function Results({ query, songsOnly }: Props) {
             type="button"
             role="tab"
             aria-selected={filter === item.id}
-            className={filter === item.id ? `${styles.chip} ${styles.chipActive}` : styles.chip}
+            className={filter === item.id ? `${page.chip} ${page.chipActive}` : page.chip}
             onClick={() => setFilter(item.id)}
           >
             {item.label}
@@ -129,8 +130,8 @@ function Results({ query, songsOnly }: Props) {
 
 function SearchError({ onRetry }: { onRetry: () => void }) {
   return (
-    <div className={styles.errorBox}>
-      <p className={styles.message}>일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.</p>
+    <div className={page.errorBox}>
+      <p className={page.message}>일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.</p>
       <button type="button" className={`${button.pill} ${button.quiet}`} onClick={onRetry}>
         <RefreshIcon />
         다시 시도
@@ -187,7 +188,7 @@ function FilteredResults({
     }
     if (music.state === "failed") return <SearchError onRetry={music.retry} />;
     const videos = musicValue?.videos ?? [];
-    if (videos.length === 0) return <p className={styles.message}>동영상 검색 결과가 없습니다.</p>;
+    if (videos.length === 0) return <p className={page.message}>동영상 검색 결과가 없습니다.</p>;
     return <SongRows tracks={videos} label={`‘${query}’ 동영상`} />;
   }
 
@@ -201,7 +202,7 @@ function FilteredResults({
     }
     if (music.state === "failed") return <SearchError onRetry={music.retry} />;
     const artists = musicValue?.artists ?? [];
-    if (artists.length === 0) return <p className={styles.message}>아티스트 검색 결과가 없습니다.</p>;
+    if (artists.length === 0) return <p className={page.message}>아티스트 검색 결과가 없습니다.</p>;
     return <Shelf title="아티스트" cards={artists} grid />;
   }
 
@@ -215,7 +216,7 @@ function FilteredResults({
     }
     if (music.state === "failed") return <SearchError onRetry={music.retry} />;
     const albums = musicValue?.albums ?? [];
-    if (albums.length === 0) return <p className={styles.message}>앨범 검색 결과가 없습니다.</p>;
+    if (albums.length === 0) return <p className={page.message}>앨범 검색 결과가 없습니다.</p>;
     return <Shelf title="앨범" cards={albums} grid />;
   }
 
@@ -229,7 +230,7 @@ function FilteredResults({
     }
     if (music.state === "failed") return <SearchError onRetry={music.retry} />;
     const playlists = musicValue?.playlists ?? [];
-    if (playlists.length === 0) return <p className={styles.message}>플레이리스트 검색 결과가 없습니다.</p>;
+    if (playlists.length === 0) return <p className={page.message}>플레이리스트 검색 결과가 없습니다.</p>;
     return <Shelf title="플레이리스트" cards={playlists} grid />;
   }
 

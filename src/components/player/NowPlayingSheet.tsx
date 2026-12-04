@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent,
+} from "react";
 import { api } from "@/lib/api";
 import { toggleSidePanel } from "@/lib/settings";
 import { useDockable } from "@/lib/sidePanels";
@@ -6,12 +17,23 @@ import type { Song } from "@/lib/song";
 import { MiniPlayer } from "./MiniPlayer";
 import { publishPlaying, useNowPlaying, useQueue } from "./nowPlayingContext";
 import { QueuePanel, type QueuePanelHandle } from "./QueuePanel";
-import { SongPlayer } from "./SongPlayer";
 import { useAlbumColors } from "./useAlbumColors";
 import { usePlaybackClock } from "./usePlaybackClock";
 import { usePlayer } from "./usePlayer";
 import { useTrackSkip } from "./useTrackSkip";
 import styles from "./NowPlayingSheet.module.css";
+
+const loadSongPlayer = () => import("./SongPlayer").then((mod) => ({ default: mod.SongPlayer }));
+const LazySongPlayer = lazy(loadSongPlayer);
+let songPlayerPreloaded = false;
+
+function preloadSongPlayer(): void {
+  if (songPlayerPreloaded) return;
+  songPlayerPreloaded = true;
+  void loadSongPlayer().catch(() => {
+    songPlayerPreloaded = false;
+  });
+}
 
 type Props = {
   song: Song;
@@ -102,6 +124,13 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
   const queueRef = useRef<QueuePanelHandle>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   if (!expanded && drawerOpen) setDrawerOpen(false);
+  // 접힌 초기 상태에서는 SongPlayer 청크·DOM을 마운트하지 않아 초기 로드·메모리를 줄이고(0 CLS), 펼치는 순간 즉시 올린다.
+  const [songPlayerMounted, setSongPlayerMounted] = useState(expanded);
+  if (expanded && !songPlayerMounted) setSongPlayerMounted(true);
+  const handleExpand = useCallback(() => {
+    preloadSongPlayer();
+    onExpand();
+  }, [onExpand]);
   const docking = useDockable() && !expanded;
   const toggleDrawer = useCallback(() => setDrawerOpen((value) => !value), []);
   const toggleQueue = useCallback(
@@ -360,27 +389,36 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
       >
         <div ref={fullRef} className={styles.full} inert={!expanded}>
           <div ref={scrollRef} className={styles.scroll}>
-            <SongPlayer
-              song={song}
-              player={player}
-              clock={sheetClock}
-              colors={colors}
-              active={expanded}
-              drawerOpen={drawerOpen}
-              onCollapse={onCollapse}
-              onToggleDrawer={toggleDrawer}
-              onToggleQueue={toggleQueue}
-            />
+            {songPlayerMounted ? (
+              <Suspense fallback={null}>
+                <LazySongPlayer
+                  song={song}
+                  player={player}
+                  clock={sheetClock}
+                  colors={colors}
+                  active={expanded}
+                  drawerOpen={drawerOpen}
+                  onCollapse={onCollapse}
+                  onToggleDrawer={toggleDrawer}
+                  onToggleQueue={toggleQueue}
+                />
+              </Suspense>
+            ) : null}
           </div>
         </div>
       </div>
-      <div ref={miniRef} className={styles.mini}>
+      <div
+        ref={miniRef}
+        className={styles.mini}
+        onPointerEnter={preloadSongPlayer}
+        onFocusCapture={preloadSongPlayer}
+      >
         <MiniPlayer
           song={song}
           player={player}
           clock={miniClock}
           inert={expanded}
-          onExpand={onExpand}
+          onExpand={handleExpand}
           onToggleQueue={toggleQueue}
         />
       </div>

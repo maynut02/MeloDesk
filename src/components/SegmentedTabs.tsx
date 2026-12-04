@@ -13,15 +13,13 @@ type Props<T extends string> = {
   label: string;
   /** 탭 버튼 id와 aria-controls 접두사(role="tabpanel"과 연결할 때 쓴다). */
   idPrefix?: string;
-  /** 툴바 옆 작은 높이("compact") 또는 기본 높이("default", LyricsDialog와 같다). */
-  size?: "default" | "compact";
   /** 배경 위에 떠 있는 탭(재생 화면)은 뒤를 흐린다. */
   blur?: boolean;
   className?: string;
 };
 
 /**
- * 가사 추가 창(LyricsDialog)과 같은 슬라이딩 알약 탭 바.
+ * 슬라이딩 알약 탭 바.
  * 고른 탭 뒤의 밝은 알약(.indicator)이 GPU transform으로 건너가며, 화살표(←·→)·Home·End 키로도 옮길 수 있다.
  */
 export function SegmentedTabs<T extends string>({
@@ -30,7 +28,6 @@ export function SegmentedTabs<T extends string>({
   onChange,
   label,
   idPrefix,
-  size = "default",
   blur = false,
   className,
 }: Props<T>) {
@@ -59,14 +56,7 @@ export function SegmentedTabs<T extends string>({
     selectAt(next, true);
   };
 
-  const classes = [
-    styles.tabs,
-    size === "compact" ? styles.compact : "",
-    blur ? styles.blur : "",
-    className ?? "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const classes = [styles.tabs, blur ? styles.blur : "", className ?? ""].filter(Boolean).join(" ");
 
   return (
     <div

@@ -1,4 +1,4 @@
-import { createContext, useContext, useSyncExternalStore } from "react";
+import { createContext, useCallback, useContext, useSyncExternalStore } from "react";
 import { EMPTY_QUEUE, type Queue, type RepeatMode } from "@/lib/queue";
 import type { Track } from "@/lib/song";
 
@@ -47,21 +47,38 @@ export type NowPlayingApi = {
 let playingId: string | null = null;
 /** 지금 곡이 재생 중인지 */
 let playingNow = false;
-const playingListeners = new Set<() => void>();
+const playingListeners = new Map<string, Set<() => void>>();
 
-function subscribePlaying(listener: () => void): () => void {
-  playingListeners.add(listener);
+function subscribePlayingKey(videoId: string, listener: () => void): () => void {
+  let targets = playingListeners.get(videoId);
+  if (!targets) {
+    targets = new Set();
+    playingListeners.set(videoId, targets);
+  }
+  targets.add(listener);
   return () => {
-    playingListeners.delete(listener);
+    const currentTargets = playingListeners.get(videoId);
+    if (!currentTargets) return;
+    currentTargets.delete(listener);
+    if (currentTargets.size === 0) playingListeners.delete(videoId);
   };
 }
 
-/** 지금 곡과 재생 상태를 목록의 줄들에 알린다(NowPlayingProvider). 곡을 아직 틀지 않았으면 videoId가 null이다. */
+function notifyPlayingKey(videoId: string | null): void {
+  if (videoId === null) return;
+  const targets = playingListeners.get(videoId);
+  if (!targets) return;
+  for (const listener of targets) listener();
+}
+
+/** 지금 곡과 재생 상태를 해당 곡 줄들에만 알린다(NowPlayingProvider). 곡을 아직 틀지 않았으면 videoId가 null이다. */
 export function publishPlaying(videoId: string | null, playing: boolean): void {
   if (videoId === playingId && playing === playingNow) return;
+  const prevId = playingId;
   playingId = videoId;
   playingNow = playing;
-  for (const listener of playingListeners) listener();
+  notifyPlayingKey(prevId);
+  if (videoId !== prevId) notifyPlayingKey(videoId);
 }
 
 /**
@@ -81,7 +98,8 @@ export const CoveredContext = createContext(false);
  * 모든 페이지의 모든 줄을 다시 그리는데, 이렇게 하면 표시가 달라지는 줄(많아야 두 줄)만 다시 그린다.
  */
 export function usePlayingState(videoId: string): boolean | null {
-  return useSyncExternalStore(subscribePlaying, () => (playingId === videoId ? playingNow : null));
+  const subscribe = useCallback((listener: () => void) => subscribePlayingKey(videoId, listener), [videoId]);
+  return useSyncExternalStore(subscribe, () => (playingId === videoId ? playingNow : null));
 }
 
 /** 현재 재생목록과 반복. 목록이 바뀔 때마다 바뀌므로 동작(useNowPlaying)과 따로 둔다. */

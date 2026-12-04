@@ -136,8 +136,13 @@ function extremesWeight(rgb: Rgb): number {
   return l < 0.08 || l > 0.94 ? 0.2 : 1;
 }
 
+/** 빈 스와치 목록이 들어와도 안전하게 중립 배경색을 만든다. */
+const FALLBACK_RGB: Rgb = [64, 64, 72];
+
 /** 점수가 높은 색부터 이미 고른 색과 충분히 다른 것만 count개 고른다. 모자라면 앞의 색을 되풀이한다. */
 function pickDistinct(swatches: readonly Swatch[], score: (swatch: Swatch) => number, count: number): Rgb[] {
+  if (count <= 0) return [];
+  if (swatches.length === 0) return Array.from({ length: count }, () => FALLBACK_RGB);
   const ranked = swatches.map((swatch) => ({ rgb: swatch.rgb, score: score(swatch) })).sort((a, b) => b.score - a.score);
   const picked: Rgb[] = [];
   for (const { rgb } of ranked) {
@@ -155,6 +160,7 @@ function pickDistinct(swatches: readonly Swatch[], score: (swatch: Swatch) => nu
     if (distinct) picked.push(rgb);
     if (picked.length === count) break;
   }
+  if (picked.length === 0) picked.push(FALLBACK_RGB);
   for (let i = 0; picked.length < count; i++) picked.push(picked[i]);
   return picked;
 }

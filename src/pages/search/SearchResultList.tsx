@@ -15,6 +15,7 @@ import { playHref } from "@/lib/routes";
 import { SEARCH_PAGE_SIZE, trackMeta, type SongSearchPage, type SongSearchResult, type Track } from "@/lib/song";
 import { smallThumbnailUrl } from "@/lib/youtube";
 import { Link } from "@/router";
+import page from "../page.module.css";
 import styles from "./search.module.css";
 
 type Props = { query: string; initial: SongSearchPage };
@@ -110,7 +111,7 @@ export function SearchResultList({ query, initial }: Props) {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [covered]);
 
-  if (results.length === 0) return <p className={styles.message}>검색 결과가 없습니다.</p>;
+  if (results.length === 0) return <p className={page.message}>검색 결과가 없습니다.</p>;
 
   return (
     <>

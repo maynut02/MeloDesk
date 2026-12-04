@@ -7,7 +7,6 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  ComputerIcon,
   CrossfadeIcon,
   DownloadIcon,
   ExternalLinkIcon,
@@ -23,14 +22,7 @@ import {
 import scrollFade from "@/components/ScrollFade.module.css";
 import { openShortcutsDialog } from "@/components/ShortcutDialog";
 import { useAccountStatus } from "@/lib/account";
-import {
-  changeAirPlayLatency,
-  connectAirPlay,
-  describeAirPlaySpeaker,
-  disconnectAirPlay,
-  refreshAirPlay,
-  useAirPlayState,
-} from "@/lib/airplay";
+import { changeAirPlayLatency, refreshAirPlay, useAirPlayState } from "@/lib/airplay";
 import { api, apiErrorMessage } from "@/lib/api";
 import {
   AIRPLAY_LATENCY_OPTIONS,
@@ -60,15 +52,14 @@ import {
   checkForUpdatesOnAboutOpen,
   FALLBACK_RELEASES_URL,
   FALLBACK_REPOSITORY_URL,
-  formatBytesMb,
-  formatPublishedDate,
-  formatReleaseNotes,
   getTransferDisplay,
   installAvailableUpdate,
   openExternalUrl,
   useUpdaterState,
 } from "@/lib/updater";
+import { AirPlayDeviceList } from "./AirPlayDeviceList";
 import { revealOrder } from "./reveal";
+import { UpdateNoticeEnd, UpdateProgressBlock, UpdateReleaseOverview } from "./UpdateShared";
 import type { Drilldown } from "./useDrilldown";
 import styles from "./TopBar.module.css";
 
@@ -154,7 +145,7 @@ function AirPlaySummary() {
   } else if ((airplay.status === "connecting" || airplay.status === "reconnecting") && airplay.activeSpeaker) {
     text = `${airplay.activeSpeaker.name} 연결 중…`;
   }
-  return <span className={`${styles.itemDescription} ${styles.airplayMeta}`}>{text}</span>;
+  return <span className={`${styles.itemDescription} ${styles.metaNumeric}`}>{text}</span>;
 }
 
 function PlaybackSummary() {
@@ -194,21 +185,6 @@ function AboutSummary() {
   return <span className={`${styles.itemDescription} ${styles.metaNumeric}`}>{text}</span>;
 }
 
-function AboutRowEnd() {
-  const { status } = useUpdaterState();
-  const hasNotice =
-    status === "available" || status === "downloading" || status === "verifying" || status === "installing";
-  if (!hasNotice) {
-    return <ChevronRightIcon className={styles.itemEnd} />;
-  }
-  return (
-    <span className={`${styles.itemEnd} ${styles.itemEndGroup}`}>
-      <span className={styles.aboutDot} aria-hidden="true" />
-      <ChevronRightIcon className={styles.itemChevron} />
-    </span>
-  );
-}
-
 function AirPlaySubView() {
   const airplay = useAirPlayState();
   const latencyMs = useAirPlayLatencyMs();
@@ -216,10 +192,6 @@ function AirPlaySubView() {
   useEffect(() => {
     void refreshAirPlay();
   }, []);
-
-  const isConnected = airplay.status === "connected";
-  const isBusy = airplay.status === "connecting" || airplay.status === "reconnecting";
-  const isLocal = !isConnected && !isBusy;
 
   const selectLatency = (next: AirPlayLatencyMs) => {
     if (next === latencyMs) return;
@@ -243,69 +215,8 @@ function AirPlaySubView() {
         </div>
 
         <div className={styles.airplayList}>
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={isLocal}
-            tabIndex={-1}
-            className={styles.airplayDevice}
-            onClick={() => {
-              if (!isLocal) void disconnectAirPlay();
-            }}
-          >
-            <span className={styles.airplayBadge} aria-hidden="true">
-              <ComputerIcon />
-            </span>
-            <span className={styles.airplayDeviceText}>
-              <span className={styles.airplayDeviceName}>이 PC</span>
-              <span className={styles.airplayDeviceMeta}>Windows 기본 출력</span>
-            </span>
-            {isLocal ? <CheckIcon className={`${styles.itemEnd} ${styles.itemCheck}`} /> : null}
-          </button>
-
-          {airplay.speakers.length === 0 ? (
-            <p className={styles.airplayEmpty}>같은 네트워크의 AirPlay 장치를 찾는 중…</p>
-          ) : (
-            airplay.speakers.map((speaker) => {
-              const selected = airplay.activeSpeaker?.id === speaker.id;
-              const active = selected && (isConnected || isBusy);
-              const statusKind = selected && isConnected ? "connected" : selected && isBusy ? "busy" : undefined;
-              return (
-                <button
-                  key={speaker.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={active}
-                  data-state={statusKind}
-                  data-tooltip={speaker.address}
-                  tabIndex={-1}
-                  className={styles.airplayDevice}
-                  onClick={() => {
-                    if (!active) void connectAirPlay(speaker);
-                  }}
-                >
-                  <span className={styles.airplayBadge} aria-hidden="true">
-                    <AirPlayDeviceIcon kind={speaker.deviceKind} />
-                  </span>
-                  <span className={styles.airplayDeviceText}>
-                    <span className={styles.airplayDeviceName}>{speaker.name}</span>
-                    <span className={styles.airplayDeviceMeta}>
-                      {statusKind ? <span className={styles.airplayDot} data-status={statusKind} aria-hidden="true" /> : null}
-                      <span className={styles.airplayMetaText}>{describeAirPlaySpeaker(speaker, airplay)}</span>
-                    </span>
-                  </span>
-                  {active ? <CheckIcon className={`${styles.itemEnd} ${styles.itemCheck}`} /> : null}
-                </button>
-              );
-            })
-          )}
+          <AirPlayDeviceList airplay={airplay} />
         </div>
-
-        {airplay.error ? (
-          <p role="alert" className={styles.airplayError}>
-            {airplay.error}
-          </p>
-        ) : null}
       </div>
 
       <div className={styles.airplayDivider} role="separator" />
@@ -730,11 +641,6 @@ function AboutSubView() {
   const isChecking = status === "checking";
   const transfer = getTransferDisplay(status, progress);
 
-  const releaseDate = updateInfo ? formatPublishedDate(updateInfo.publishedAt) : null;
-  const releaseSize = updateInfo?.assetSize && updateInfo.assetSize > 0 ? `${formatBytesMb(updateInfo.assetSize)} MB` : null;
-  const releaseMetaParts = [releaseDate, releaseSize].filter((part): part is string => part !== null);
-  const releaseNotes = formatReleaseNotes(updateInfo?.releaseNotes);
-
   return (
     <div className={styles.aboutPanel}>
       <div className={styles.aboutCard}>
@@ -749,63 +655,18 @@ function AboutSubView() {
       <div className={styles.aboutUpdate}>
         {transfer.isTransferring ? (
           <>
-            <div className={styles.aboutProgressBlock} aria-live="polite">
-              <div className={styles.aboutProgressHead}>
-                <span className={styles.aboutStatusText}>{transfer.label}</span>
-                {transfer.counter ? <span className={styles.aboutProgressMetric}>{transfer.counter}</span> : null}
-              </div>
-              <div
-                className={styles.aboutProgressTrack}
-                role="progressbar"
-                aria-label={transfer.label}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={transfer.rawPercent !== null ? Math.round(transfer.rawPercent) : undefined}
-              >
-                <span
-                  className={styles.aboutProgressFill}
-                  data-indeterminate={transfer.rawPercent === null ? "" : undefined}
-                  style={{ "--about-progress": transfer.progressRatio } as CSSProperties}
-                />
-              </div>
-            </div>
+            <UpdateProgressBlock transfer={transfer} />
             <button type="button" disabled className={`${button.pill} ${button.quiet} ${styles.aboutAction}`}>
               <span>업데이트 확인</span>
             </button>
           </>
         ) : status === "available" && updateInfo ? (
           <>
-            <div className={styles.aboutReleaseHead}>
-              <span className={styles.aboutReleaseVersions}>
-                <span className={styles.aboutVersionCurrent}>v{appInfo?.version ?? updateInfo.currentVersion}</span>
-                <span className={styles.aboutVersionArrow} aria-hidden="true">
-                  →
-                </span>
-                <span className={styles.aboutVersionPill}>v{updateInfo.latestVersion}</span>
-              </span>
-              {releaseMetaParts.length > 0 ? (
-                <span className={styles.aboutReleaseMeta}>{releaseMetaParts.join(" · ")}</span>
-              ) : null}
-            </div>
-            {releaseNotes ? (
-              <div
-                className={`${styles.aboutNotes} ${scrollFade.fade}`}
-                tabIndex={0}
-                aria-label="릴리즈 노트 미리보기"
-                onKeyDown={(event) => {
-                  if (
-                    event.key === "ArrowDown" ||
-                    event.key === "ArrowUp" ||
-                    event.key === "PageDown" ||
-                    event.key === "PageUp"
-                  ) {
-                    event.stopPropagation();
-                  }
-                }}
-              >
-                <p className={styles.aboutNotesText}>{releaseNotes}</p>
-              </div>
-            ) : null}
+            <UpdateReleaseOverview
+              currentVersion={appInfo?.version ?? updateInfo.currentVersion}
+              updateInfo={updateInfo}
+              stopMenuArrowKeys
+            />
             <div className={styles.aboutActions}>
               {updateInfo.canInstall ? (
                 <button
@@ -1066,7 +927,7 @@ export function SettingsDrilldownViews({
             <span className={styles.itemLabel}>정보</span>
             <AboutSummary />
           </span>
-          <AboutRowEnd />
+          <UpdateNoticeEnd />
         </button>
       </div>
 

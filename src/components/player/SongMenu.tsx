@@ -23,6 +23,7 @@ import topbar from "@/components/topbar/TopBar.module.css";
 import { PlaylistPicker } from "@/components/tracks/PlaylistPicker";
 import { TrackAccountItems, TrackGoItems, useTrackMenuInfo } from "@/components/tracks/TrackMusicItems";
 import type { Song } from "@/lib/song";
+import { resolveFallbackArtistId } from "@/lib/trackMenuLogic";
 import type { LyricsTab } from "./LyricsDialog";
 import { useSongTrack } from "./useSongTrack";
 import { useDialogMounted } from "./useSongWhileOpen";
@@ -94,17 +95,10 @@ export const SongMenu = memo(function SongMenu({ song, onEditLyrics, onAdjustSyn
   const track = useSongTrack(song);
   const info = useTrackMenuInfo(track.videoId, floating.session, open);
   const fallbackAlbumId = song.info?.albumId ?? null;
-  const fallbackArtistId = useMemo(() => {
-    const ids = song.info?.artistIds;
-    if (!ids) return null;
-    for (const name of song.artists) {
-      if (Object.hasOwn(ids, name) && ids[name]) return ids[name];
-    }
-    for (const id of Object.values(ids)) {
-      if (id) return id;
-    }
-    return null;
-  }, [song.artists, song.info?.artistIds]);
+  const fallbackArtistId = useMemo(
+    () => resolveFallbackArtistId(song.artists, song.info?.artistIds),
+    [song.artists, song.info?.artistIds],
+  );
 
   return (
     <>

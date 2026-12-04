@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 /**
  * 앱을 켠 뒤로 가사가 저장되어 있는지 확인된 곡(영상 ID → 있는지).
@@ -8,16 +8,30 @@ import { useSyncExternalStore } from "react";
 /** 장기 실행 세션에서 가사 유무 캐시가 무한히 커지지 않도록 상한을 둔다. */
 const MAX_PRESENCE_ENTRIES = 500;
 const EMPTY: ReadonlyMap<string, boolean> = new Map();
-const presenceListeners = new Set<() => void>();
+const presenceListeners = new Map<string, Set<() => void>>();
 const revisionListeners = new Set<() => void>();
 let current = EMPTY;
 let revision = 0;
 
-function subscribePresence(listener: () => void): () => void {
-  presenceListeners.add(listener);
+function subscribePresenceKey(videoId: string, listener: () => void): () => void {
+  let targets = presenceListeners.get(videoId);
+  if (!targets) {
+    targets = new Set();
+    presenceListeners.set(videoId, targets);
+  }
+  targets.add(listener);
   return () => {
-    presenceListeners.delete(listener);
+    const currentTargets = presenceListeners.get(videoId);
+    if (!currentTargets) return;
+    currentTargets.delete(listener);
+    if (currentTargets.size === 0) presenceListeners.delete(videoId);
   };
+}
+
+function notifyPresenceKey(videoId: string): void {
+  const targets = presenceListeners.get(videoId);
+  if (!targets) return;
+  for (const listener of targets) listener();
 }
 
 function subscribeRevision(listener: () => void): () => void {
@@ -31,27 +45,34 @@ function getRevision(): number {
   return revision;
 }
 
-function setPresence(videoId: string, has: boolean): boolean {
-  if (current.get(videoId) === has) return false;
+function setPresence(videoId: string, has: boolean): { changed: boolean; evicted?: string } {
+  if (current.get(videoId) === has) return { changed: false };
   const next = new Map(current);
   next.delete(videoId);
   next.set(videoId, has);
+  let evicted: string | undefined;
   if (next.size > MAX_PRESENCE_ENTRIES) {
     const oldest = next.keys().next().value;
-    if (oldest !== undefined) next.delete(oldest);
+    if (oldest !== undefined) {
+      next.delete(oldest);
+      evicted = oldest;
+    }
   }
   current = next;
-  return true;
+  return { changed: true, evicted };
 }
 
 export function markLyricsPresence(videoId: string, has: boolean): void {
-  if (!setPresence(videoId, has)) return;
-  for (const listener of presenceListeners) listener();
+  const { changed, evicted } = setPresence(videoId, has);
+  if (!changed) return;
+  notifyPresenceKey(videoId);
+  if (evicted !== undefined && evicted !== videoId) notifyPresenceKey(evicted);
 }
 
-/** 특정 곡의 가사 유무만 구독해 다른 곡의 가사 상태 변화에 줄 전체가 다시 그려지지 않게 한다. */
+/** 특정 곡의 가사 유무만 videoId별 키 구독으로 받아 해당 곡의 줄만 다시 그린다. */
 export function useHasLyrics(videoId: string, fallback: boolean): boolean {
-  return useSyncExternalStore(subscribePresence, () => current.get(videoId) ?? fallback);
+  const subscribe = useCallback((listener: () => void) => subscribePresenceKey(videoId, listener), [videoId]);
+  return useSyncExternalStore(subscribe, () => current.get(videoId) ?? fallback);
 }
 
 /**
@@ -61,9 +82,10 @@ export function useHasLyrics(videoId: string, fallback: boolean): boolean {
  */
 export function markLyricsSaved(videoId: string, has: boolean): void {
   revision += 1;
-  const presenceChanged = setPresence(videoId, has);
-  if (presenceChanged) {
-    for (const listener of presenceListeners) listener();
+  const { changed, evicted } = setPresence(videoId, has);
+  if (changed) {
+    notifyPresenceKey(videoId);
+    if (evicted !== undefined && evicted !== videoId) notifyPresenceKey(evicted);
   }
   for (const listener of revisionListeners) listener();
 }

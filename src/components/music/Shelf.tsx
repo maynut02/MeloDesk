@@ -1,14 +1,4 @@
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type MouseEvent,
-  type PointerEvent,
-  type RefObject,
-} from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import button from "@/components/Button.module.css";
 import { ChevronLeftIcon, ChevronRightIcon, PlayIcon } from "@/components/icons";
 import { PlayingBars } from "@/components/player/PlayingBars";
@@ -22,6 +12,7 @@ import { prefersReducedMotion } from "@/lib/motion";
 import type { MusicCard, ShelfMore } from "@/lib/music";
 import { browseHref, moreHref, musicHref } from "@/lib/routes";
 import type { Track } from "@/lib/song";
+import { useHorizontalDrag } from "@/lib/useDragScroll";
 import { smallThumbnailUrl } from "@/lib/youtube";
 import { Link } from "@/router";
 import { ArtistMenu, type ArtistMenuHandle } from "./ArtistMenu";
@@ -39,12 +30,8 @@ type Props = {
   grid?: boolean;
 };
 
-/** 끌기로 치는 거리(px). 이보다 덜 움직인 누름은 카드를 누른 것이다. */
-const DRAG_START_PX = 6;
 /** 놓은 뒤 더 미끄러지는 정도: 놓을 때의 빠르기(px/ms)에 곱한 거리만큼 더 간다. */
 const GLIDE_MS = 280;
-/** 놓기 전에 이만큼(ms) 멈춰 있었으면 던진 것이 아니다. 미끄러지지 않는다. */
-const REST_MS = 80;
 
 /**
  * 줄을 `left` 가까이로 넘긴다. 카드가 잘린 채 서지 않도록, 그 자리에서 가장 가까운 "카드가 줄의 처음에 맞는 자리"에 선다.
@@ -63,99 +50,6 @@ function settle(row: HTMLUListElement, left: number): void {
   row.scrollTo({ left: stop, behavior: smooth ? "smooth" : "instant" });
 }
 
-type Drag = {
-  pointerId: number;
-  /** 누른 자리와 그때의 스크롤 위치 */
-  startX: number;
-  startLeft: number;
-  /** 끌기로 넘어갔는지(DRAG_START_PX를 넘게 움직였다) */
-  active: boolean;
-  /** 마지막으로 움직인 자리·때와 그 무렵의 빠르기(px/ms) */
-  lastX: number;
-  lastTime: number;
-  velocity: number;
-};
-
-/**
- * 옆으로 넘기는 줄을 마우스로 잡아 끌어 넘긴다(터치와 터치패드는 브라우저가 넘긴다). 줄에 펼쳐 넣을 것을 돌려준다.
- * 조금이라도 끌었으면 놓을 때 생기는 click을 삼켜, 끌려고 잡은 카드가 눌리지 않는다.
- * 놓으면 가까운 카드 자리로 가서 서고, 던지듯 놓으면 그 빠르기만큼 더 미끄러진 자리에서 선다.
- */
-function useDragScroll(rowRef: RefObject<HTMLUListElement | null>) {
-  const dragRef = useRef<Drag | null>(null);
-  /** 방금 끌었다. 이어 오는 click 하나를 삼킨다. */
-  const draggedRef = useRef(false);
-
-  return useMemo(() => {
-    const end = (event: PointerEvent<HTMLUListElement>) => {
-      const drag = dragRef.current;
-      const row = rowRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      dragRef.current = null;
-      if (!drag.active || !row) return;
-      row.removeAttribute("data-dragging");
-      if (row.hasPointerCapture(event.pointerId)) row.releasePointerCapture(event.pointerId);
-      const thrown = event.timeStamp - drag.lastTime < REST_MS;
-      settle(row, row.scrollLeft - (thrown ? drag.velocity * GLIDE_MS : 0));
-    };
-
-    return {
-      onPointerDown: (event: PointerEvent<HTMLUListElement>) => {
-        const row = rowRef.current;
-        draggedRef.current = false;
-        // 카드가 한 줄에 다 들어가면 끌 것이 없다.
-        if (!row || event.pointerType !== "mouse" || event.button !== 0 || row.scrollWidth <= row.clientWidth) return;
-        dragRef.current = {
-          pointerId: event.pointerId,
-          startX: event.clientX,
-          startLeft: row.scrollLeft,
-          active: false,
-          lastX: event.clientX,
-          lastTime: event.timeStamp,
-          velocity: 0,
-        };
-      },
-      onPointerMove: (event: PointerEvent<HTMLUListElement>) => {
-        const drag = dragRef.current;
-        const row = rowRef.current;
-        if (!drag || !row || drag.pointerId !== event.pointerId) return;
-        // 줄 밖에서 뗀 누름은 떼는 것을 듣지 못한다(끌기 전에는 포인터를 붙잡지 않는다). 버튼이 떼어져 있으면 끝난 누름이다.
-        if ((event.buttons & 1) === 0) {
-          dragRef.current = null;
-          return;
-        }
-        const dx = event.clientX - drag.startX;
-        if (!drag.active) {
-          if (Math.abs(dx) < DRAG_START_PX) return;
-          drag.active = true;
-          draggedRef.current = true;
-          // 줄 밖으로 나가도 계속 따라오고, 놓는 것도 이 줄이 듣는다.
-          row.setPointerCapture(event.pointerId);
-          row.setAttribute("data-dragging", "");
-        }
-        row.scrollLeft = drag.startLeft - dx;
-        const elapsed = event.timeStamp - drag.lastTime;
-        if (elapsed > 0) {
-          // 마지막 한 번의 움직임만 보면 들쭉날쭉하므로 앞의 빠르기와 섞는다.
-          drag.velocity = 0.7 * ((event.clientX - drag.lastX) / elapsed) + 0.3 * drag.velocity;
-          drag.lastX = event.clientX;
-          drag.lastTime = event.timeStamp;
-        }
-      },
-      onPointerUp: end,
-      onPointerCancel: end,
-      onClickCapture: (event: MouseEvent<HTMLUListElement>) => {
-        if (!draggedRef.current) return;
-        draggedRef.current = false;
-        event.preventDefault();
-        event.stopPropagation();
-      },
-      // 링크와 그림은 끌면 브라우저가 끌어다 놓기를 시작해 포인터를 가져간다.
-      onDragStart: (event: MouseEvent<HTMLUListElement>) => event.preventDefault(),
-    };
-  }, [rowRef]);
-}
-
 type EntityCard = Exclude<MusicCard, { kind: "browse" | "song" }>;
 type BrowseCard = Extract<MusicCard, { kind: "browse" }>;
 
@@ -169,7 +63,7 @@ type BrowseCard = Extract<MusicCard, { kind: "browse" }>;
 export const Shelf = memo(function Shelf({ title, cards, more = null, grid = false }: Props) {
   const { play, playTracks } = useNowPlaying();
   const rowRef = useRef<HTMLUListElement>(null);
-  const dragScroll = useDragScroll(rowRef);
+  const dragScroll = useHorizontalDrag(rowRef, { glideMs: GLIDE_MS, onSettle: settle });
   const menuRef = useRef<TrackMenuHandle>(null);
   const collectionMenuRef = useRef<CollectionMenuHandle>(null);
   const artistMenuRef = useRef<ArtistMenuHandle>(null);

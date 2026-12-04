@@ -10,15 +10,15 @@ import skeleton from "@/components/Skeleton.module.css";
 import { useContentFade } from "@/components/tracks/SkeletonRows";
 import { useAccountStatus } from "@/lib/account";
 import { api } from "@/lib/api";
+import { isHomeChipActive, MAX_HOME_PAGES, nextHomeContinuation, uniqueNewShelves } from "@/lib/homeLogic";
 import { useAccountEpoch, useLibraryRevision } from "@/lib/library";
-import type { HomeChip, MusicCard, MusicHome, MusicShelf } from "@/lib/music";
+import type { HomeChip, MusicHome, MusicShelf } from "@/lib/music";
 import { APP_TITLE, usePageTitle } from "@/lib/title";
 import { useHorizontalDrag } from "@/lib/useDragScroll";
 import { useLoaded } from "@/lib/useLoaded";
 import page from "../page.module.css";
 
 const loadHome = (params: string) => api.musicHome(params || undefined);
-const MAX_HOME_PAGES = 4;
 const EMPTY_CHIPS: readonly HomeChip[] = [];
 const EMPTY_SHELVES: readonly MusicShelf[] = [];
 const CHIP_SKELETON_WIDTHS = [
@@ -50,32 +50,6 @@ function sameChips(a: readonly HomeChip[], b: readonly HomeChip[]): boolean {
     if (a[i].label !== b[i].label || a[i].params !== b[i].params || a[i].selected !== b[i].selected) return false;
   }
   return true;
-}
-
-function cardIdentity(card: MusicCard): string {
-  if (card.kind === "song") return `song:${card.track.videoId}`;
-  if (card.kind === "browse") return `browse:${card.id}:${card.params}`;
-  return `${card.kind}:${card.id}`;
-}
-
-function shelfIdentity(shelf: MusicShelf): string {
-  const first = shelf.cards[0] ? cardIdentity(shelf.cards[0]) : "";
-  const last = shelf.cards.length > 1 ? cardIdentity(shelf.cards[shelf.cards.length - 1]) : "";
-  return `${shelf.title}\0${shelf.cards.length}\0${first}\0${last}`;
-}
-
-function uniqueNewShelves(existing: readonly MusicShelf[], incoming: readonly MusicShelf[]): MusicShelf[] {
-  const seen = new Set<string>();
-  for (const shelf of existing) seen.add(shelfIdentity(shelf));
-  const added: MusicShelf[] = [];
-  for (const shelf of incoming) {
-    if (shelf.cards.length === 0) continue;
-    const key = shelfIdentity(shelf);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    added.push(shelf);
-  }
-  return added;
 }
 
 /**
@@ -206,13 +180,7 @@ function Shelves() {
 
       const added = uniqueNewShelves(currentShelves, next.shelves);
       const nextExtra = added.length > 0 ? [...extraShelves, ...added] : [...extraShelves];
-      const nextContinuation =
-        nextPageCount < MAX_HOME_PAGES &&
-        typeof next.continuation === "string" &&
-        next.continuation.length > 0 &&
-        next.continuation !== continuation
-          ? next.continuation
-          : null;
+      const nextContinuation = nextHomeContinuation(continuation, next.continuation, nextPageCount);
 
       setPagination({
         base: targetBase,
@@ -259,8 +227,6 @@ function Shelves() {
     setCachedChips(incomingChips);
   }
 
-  const hasExactChipMatch = chipParams !== "" && chips.some((chip) => chip.params === chipParams);
-
   return (
     <>
       {chips.length > 0 ? (
@@ -275,9 +241,7 @@ function Shelves() {
           {...drag}
         >
           {chips.map((chip) => {
-            const active =
-              chipParams !== "" &&
-              (hasExactChipMatch ? chip.params === chipParams : home.state === "ready" && chip.selected);
+            const active = isHomeChipActive(chip, chips, chipParams, home.state);
             return (
               <button
                 key={chip.label}

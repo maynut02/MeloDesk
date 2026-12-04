@@ -42,7 +42,7 @@ const MAX_SUGGESTIONS = 100;
 const previews = new Map<string, SongPreview | "missing">();
 /** 검색어별 YouTube Music 자동완성(추천 검색어 + 바로가기 카드). 계정 변경 시 초기화한다. */
 const suggestionsCache = new Map<string, SearchSuggestions>();
-api.onAccountChange(() => suggestionsCache.clear());
+api.onAccountSessionChange(() => suggestionsCache.clear());
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
   if (map.has(key)) map.delete(key);

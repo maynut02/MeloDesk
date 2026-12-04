@@ -316,6 +316,14 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
     [upcoming, jumpTo],
   );
 
+  // active: false -> true로 다시 열릴 때 스크롤이 현재 곡 밖으로 벗어나 있어도 가상화 창이 즉시 현재 곡으로 재정렬되게 한다.
+  const [recenterKey, setRecenterKey] = useState(0);
+  const [wasActive, setWasActive] = useState(active);
+  if (active !== wasActive) {
+    setWasActive(active);
+    if (active) setRecenterKey((value) => value + 1);
+  }
+
   // 열릴 때 지금 곡부터 보인다. 바로 앞 곡 하나를 위에 걸쳐 둬, 지나간 곡이 위에 있음을 알린다.
   // 열려 있는 동안 곡이 바뀌면 새 곡이 그 자리에 오도록 부드럽게 따라간다. 줄의 모양이 옮겨 가는 것(CSS)과 함께 보인다.
   // 패널이 화면에 놓인 뒤라야 잴 수 있어(useFloating이 layout effect에서 띄운다) 그 뒤에 도는 effect에서 한다.
@@ -334,13 +342,22 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
       scroller.closest("[popover], [data-queue-dock], [data-player-drawer]")?.querySelector(":popover-open");
     if (follow && busy) return;
     // 위에 걸쳐 둘 줄(바로 앞 곡)보다 앞선 줄들의 높이만큼 내린다.
-    // 앞선 모든 줄을 순회하지 않고 첫 줄과 바로 앞 줄의 top 차이로 O(1)에 계산해 content-visibility: auto를 지킨다.
+    // prev가 실제 곡 줄(li[data-index])이 아니라 가상화 상단 스페이서이면 current.top - first.top - current.height로 계산한다.
     const prev = current.previousElementSibling;
     const first = current.parentElement?.firstElementChild;
-    const top = prev && first ? Math.max(0, prev.getBoundingClientRect().top - first.getBoundingClientRect().top) : 0;
+    let top = 0;
+    if (first) {
+      const firstTop = first.getBoundingClientRect().top;
+      if (prev?.matches("li[data-index]")) {
+        top = Math.max(0, prev.getBoundingClientRect().top - firstTop);
+      } else {
+        const curRect = current.getBoundingClientRect();
+        top = Math.max(0, curRect.top - firstTop - curRect.height);
+      }
+    }
     const smooth = follow && !prefersReducedMotion();
     scroller.scrollTo({ top, behavior: smooth ? "smooth" : "instant" });
-  }, [active, currentId]);
+  }, [active, currentId, recenterKey]);
 
   const actionButtons = (
     <div className={embedded ? styles.embeddedActions : `${group.group} ${styles.actions}`}>
@@ -433,6 +450,7 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
           compact
           tracks={tracks}
           label="현재 재생목록"
+          recenterKey={recenterKey}
           onPlay={handlePlayTrack}
           onMove={handleMoveTrack}
           onMenu={onMenu}

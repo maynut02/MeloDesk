@@ -45,6 +45,10 @@ function createClock(initialReadMs: () => number) {
   const syncListeners = new Set<(ms: number) => void>();
 
   const running = () => active && enabled && !document.hidden;
+  const safeReadMs = (): number => {
+    const raw = readMs();
+    return Number.isFinite(raw) ? Math.max(0, raw) : 0;
+  };
 
   const stopSecond = () => {
     if (secondTimer !== undefined) {
@@ -56,12 +60,13 @@ function createClock(initialReadMs: () => number) {
   const scheduleSecond = () => {
     stopSecond();
     if (!running() || secondListeners.size === 0) return;
-    const ms = readMs();
+    const ms = safeReadMs();
     const delay = Math.max(16, 1000 - (Math.floor(ms) % 1000) + 12);
+    if (!Number.isFinite(delay)) return;
     secondTimer = window.setTimeout(() => {
       secondTimer = undefined;
       if (!running()) return;
-      const now = readMs();
+      const now = safeReadMs();
       for (const listener of secondListeners) listener(now);
       scheduleSecond();
     }, delay);
@@ -77,13 +82,15 @@ function createClock(initialReadMs: () => number) {
   const scheduleCue = (entry: CueEntry, now: number) => {
     stopCue(entry);
     if (!running()) return;
-    const target = entry.nextAt(now);
-    if (target === null) return;
-    const delay = Math.min(MAX_TIMER_MS, Math.max(4, Math.ceil(target - now) + 4));
+    const safeNow = Number.isFinite(now) ? Math.max(0, now) : 0;
+    const target = entry.nextAt(safeNow);
+    if (target === null || !Number.isFinite(target)) return;
+    const delay = Math.min(MAX_TIMER_MS, Math.max(4, Math.ceil(target - safeNow) + 4));
+    if (!Number.isFinite(delay)) return;
     entry.timer = window.setTimeout(() => {
       entry.timer = undefined;
       if (!running() || !cueEntries.has(entry)) return;
-      const current = readMs();
+      const current = safeReadMs();
       entry.listener(current);
       scheduleCue(entry, current);
     }, delay);
@@ -99,7 +106,7 @@ function createClock(initialReadMs: () => number) {
   const tickFrame = () => {
     frameId = 0;
     if (!running() || frameListeners.size === 0) return;
-    const now = readMs();
+    const now = safeReadMs();
     for (const listener of frameListeners) listener(now);
     if (running() && frameListeners.size > 0) {
       frameId = window.requestAnimationFrame(tickFrame);
@@ -116,7 +123,7 @@ function createClock(initialReadMs: () => number) {
 
   const syncAll = () => {
     if (!enabled) return;
-    const now = readMs();
+    const now = safeReadMs();
     for (const listener of syncListeners) listener(now);
     for (const listener of secondListeners) listener(now);
     for (const entry of cueEntries) {
@@ -135,10 +142,10 @@ function createClock(initialReadMs: () => number) {
   };
 
   const api: Clock = {
-    readMs: () => readMs(),
+    readMs: safeReadMs,
     subscribeSecond(listener) {
       secondListeners.add(listener);
-      listener(readMs());
+      listener(safeReadMs());
       scheduleSecond();
       return () => {
         secondListeners.delete(listener);
@@ -148,7 +155,7 @@ function createClock(initialReadMs: () => number) {
     subscribeCue(nextAt, listener) {
       const entry: CueEntry = { nextAt, listener, timer: undefined };
       cueEntries.add(entry);
-      const now = readMs();
+      const now = safeReadMs();
       listener(now);
       scheduleCue(entry, now);
       return () => {
@@ -158,7 +165,7 @@ function createClock(initialReadMs: () => number) {
     },
     subscribeFrame(listener) {
       frameListeners.add(listener);
-      listener(readMs());
+      listener(safeReadMs());
       ensureFrame();
       return () => {
         frameListeners.delete(listener);
@@ -167,7 +174,7 @@ function createClock(initialReadMs: () => number) {
     },
     subscribeSync(listener) {
       syncListeners.add(listener);
-      listener(readMs());
+      listener(safeReadMs());
       return () => {
         syncListeners.delete(listener);
       };
@@ -188,7 +195,7 @@ function createClock(initialReadMs: () => number) {
       else {
         stopAll();
         if (document.hidden) return;
-        const now = readMs();
+        const now = safeReadMs();
         for (const listener of syncListeners) listener(now);
         for (const listener of secondListeners) listener(now);
         for (const entry of cueEntries) entry.listener(now);
@@ -257,16 +264,18 @@ export function useProgressBarAnimation(
   const animRef = useRef<Animation | null>(null);
 
   useEffect(() => {
-    const apply = (ms: number) => {
+    const safeDuration = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+    const apply = (rawMs: number) => {
       const el = elementRef.current;
       if (!el) return;
       animRef.current?.cancel();
       animRef.current = null;
-      const ratio = durationMs > 0 ? Math.min(1, Math.max(0, ms / durationMs)) : 0;
+      const ms = Number.isFinite(rawMs) ? Math.max(0, rawMs) : 0;
+      const ratio = safeDuration > 0 ? Math.min(1, ms / safeDuration) : 0;
       el.style.transform = `scaleX(${ratio})`;
-      if (!active || scrubbing || document.hidden || durationMs <= 0) return;
-      const remaining = durationMs - Math.min(ms, durationMs);
-      if (remaining <= 0) return;
+      if (!active || scrubbing || document.hidden || safeDuration <= 0) return;
+      const remaining = safeDuration - Math.min(ms, safeDuration);
+      if (!Number.isFinite(remaining) || remaining <= 0) return;
       animRef.current = el.animate(
         [{ transform: `scaleX(${ratio})` }, { transform: "scaleX(1)" }],
         { duration: remaining, easing: "linear", fill: "forwards" },
@@ -277,8 +286,10 @@ export function useProgressBarAnimation(
       const el = elementRef.current;
       animRef.current?.cancel();
       animRef.current = null;
-      if (el && durationMs > 0) {
-        const ratio = Math.min(1, Math.max(0, clock.readMs() / durationMs));
+      if (el && safeDuration > 0) {
+        const raw = clock.readMs();
+        const ms = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+        const ratio = Math.min(1, ms / safeDuration);
         el.style.transform = `scaleX(${ratio})`;
       }
     };

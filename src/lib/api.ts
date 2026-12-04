@@ -23,6 +23,58 @@ export function apiErrorMessage(error: unknown, fallback: string): string {
 /** 같은 인자로 동시에 여러 번 들어온 읽기 요청은 하나의 IPC로 합친다(완료되면 즉시 비워 낡은 값을 남기지 않는다). */
 const inFlightReads = new Map<string, Promise<unknown>>();
 
+let lastAccountStatus: AccountStatus | null = null;
+let accountBridge: typeof window.bridge | null = null;
+let stopAccountBridge: (() => void) | null = null;
+const accountListeners = new Set<(status: AccountStatus) => void>();
+const accountSessionListeners = new Set<(status: AccountStatus) => void>();
+
+/**
+ * 계정 연결 상태 변화가 실제 세션(로그인·로그아웃·다른 계정 전환) 변화인지 판별한다.
+ * 이미 연결된 상태에서 프로필(이메일·이름)만 처음 채워지거나 표시 이름만 갱신된 경우는 세션 변화가 아니다.
+ */
+export function isAccountSessionChange(prev: AccountStatus | null, next: AccountStatus): boolean {
+  if (!prev) return true;
+  if (prev.connected !== next.connected) return true;
+  if (!next.connected) return false;
+  const prevEmail = prev.email ?? null;
+  const nextEmail = next.email ?? null;
+  if (prevEmail !== null && nextEmail !== null) return prevEmail !== nextEmail;
+  if (prevEmail === null && nextEmail !== null) return false;
+  if (prevEmail !== null && nextEmail === null) return true;
+  const prevName = prev.name ?? null;
+  const nextName = next.name ?? null;
+  if (prevName === nextName) return false;
+  if (prevName === null && nextName !== null) return false;
+  return true;
+}
+
+function dispatchAccountChange(status: AccountStatus): void {
+  const sessionChanged = isAccountSessionChange(lastAccountStatus, status);
+  lastAccountStatus = status;
+  if (sessionChanged) inFlightReads.clear();
+  for (const listener of accountListeners) listener(status);
+  if (sessionChanged) {
+    for (const listener of accountSessionListeners) listener(status);
+  }
+}
+
+function ensureAccountBridge(): void {
+  if (typeof window === "undefined" || !window.bridge) return;
+  if (accountBridge === window.bridge) return;
+  stopAccountBridge?.();
+  accountBridge = window.bridge;
+  lastAccountStatus = null;
+  stopAccountBridge = window.bridge.onAccountChange(dispatchAccountChange);
+}
+
+function releaseAccountBridgeIfIdle(): void {
+  if (accountListeners.size > 0 || accountSessionListeners.size > 0) return;
+  stopAccountBridge?.();
+  stopAccountBridge = null;
+  accountBridge = null;
+}
+
 async function call<K extends Channel>(channel: K, ...args: Parameters<Requests[K]>): Promise<ReturnType<Requests[K]>> {
   const result = await window.bridge.invoke(channel, ...args);
   if (!result.ok) throw new ApiError(result.error);
@@ -114,14 +166,30 @@ export const api = {
   onPlayerJumpTo: (handler: (videoId: string) => void) => window.bridge.onPlayerJumpTo(handler),
   onPlayerCrossfaded: (handler: (videoId: string) => void) => window.bridge.onPlayerCrossfaded(handler),
   onAirPlayState: (handler: (state: AirPlayState) => void) => window.bridge.onAirPlayState(handler),
-  accountStatus: () => callRead("account:status"),
+  accountStatus: () =>
+    callRead("account:status").then((status) => {
+      if (status && lastAccountStatus === null) lastAccountStatus = status;
+      return status;
+    }),
   openLogin: () => callMutate("account:login"),
   disconnectAccount: () => callMutate("account:disconnect"),
-  onAccountChange: (handler: (status: AccountStatus) => void) =>
-    window.bridge.onAccountChange((status) => {
-      inFlightReads.clear();
-      handler(status);
-    }),
+  onAccountChange: (handler: (status: AccountStatus) => void) => {
+    ensureAccountBridge();
+    accountListeners.add(handler);
+    return () => {
+      accountListeners.delete(handler);
+      releaseAccountBridgeIfIdle();
+    };
+  },
+  /** 연결 여부나 계정 식별자가 실제로 바뀌었을 때만 알린다(프로필 정보만 채워진 알림은 제외). */
+  onAccountSessionChange: (handler: (status: AccountStatus) => void) => {
+    ensureAccountBridge();
+    accountSessionListeners.add(handler);
+    return () => {
+      accountSessionListeners.delete(handler);
+      releaseAccountBridgeIfIdle();
+    };
+  },
   minimizeWindow: () => call("window:minimize"),
   toggleMaximizeWindow: () => call("window:toggleMaximize"),
   closeWindow: () => call("window:close"),

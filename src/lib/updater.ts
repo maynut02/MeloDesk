@@ -3,13 +3,6 @@ import { api, apiErrorMessage } from "./api";
 import type { AppInfo, UpdateCheckResult, UpdateProgress } from "./bridge";
 import { showToast } from "./toast";
 
-export type {
-  AppInfo,
-  UpdateCheckResult,
-  UpdateProgress,
-  UpdateProgressStage,
-} from "./bridge";
-
 export type UpdaterStatus =
   | "idle"
   | "checking"
@@ -286,7 +279,8 @@ export function openExternalUrl(url: string, fallbackError = "링크를 열지 �
 
 /** 바이트 수를 소수점 첫째 자리 MB 문자열로 바꾼다. */
 export function formatBytesMb(bytes: number): string {
-  return (Math.max(0, bytes) / (1024 * 1024)).toFixed(1);
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  return (safe / (1024 * 1024)).toFixed(1);
 }
 
 /** ISO-8601 배포 시각을 간결한 날짜 문자열(`YYYY. MM. DD.`)로 바꾼다. */
@@ -304,13 +298,16 @@ export function formatPublishedDate(iso: string | null): string | null {
 export function formatReleaseNotes(raw: string | null | undefined): string {
   if (!raw) return "";
   return raw
-    .replace(/\r\n/g, "\n")
+    .replace(/\r\n?/g, "\n")
     .split("\n")
     .map((line) => {
-      const stripped = line
-        .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
-        .replace(/<[^>]+>/g, "")
-        .trim();
+      let stripped = line;
+      for (;;) {
+        const next = stripped.replace(/<[^>]+>/g, "").replace(/!\[[^\]]*\]\([^)]+\)/g, "");
+        if (next === stripped) break;
+        stripped = next;
+      }
+      stripped = stripped.trim();
       if (
         !stripped ||
         /^[-*]$/.test(stripped) ||
@@ -351,24 +348,33 @@ export function getTransferDisplay(status: UpdaterStatus, progress: UpdateProgre
         ? "업데이트 적용 중…"
         : "다운로드 중…";
 
+  const hasTotal =
+    progress !== null &&
+    typeof progress.totalBytes === "number" &&
+    Number.isFinite(progress.totalBytes) &&
+    progress.totalBytes > 0;
+  const downloaded =
+    progress !== null && Number.isFinite(progress.downloadedBytes) && progress.downloadedBytes > 0
+      ? progress.downloadedBytes
+      : 0;
+
   const rawPercent =
     status === "verifying" || status === "installing"
       ? 100
-      : progress?.percent !== null && progress?.percent !== undefined
-        ? Math.max(0, Math.min(100, progress.percent))
-        : progress?.totalBytes && progress.totalBytes > 0
-          ? Math.max(0, Math.min(100, (progress.downloadedBytes / progress.totalBytes) * 100))
+      : progress !== null && typeof progress.percent === "number" && Number.isFinite(progress.percent)
+        ? Math.max(0, Math.min(100, progress.percent)) + 0
+        : hasTotal
+          ? Math.max(0, Math.min(100, (downloaded / progress.totalBytes!) * 100)) + 0
           : null;
 
   const progressRatio = rawPercent !== null ? rawPercent / 100 : 0.16;
-  const counter =
-    progress?.totalBytes && progress.totalBytes > 0
-      ? `${formatBytesMb(progress.downloadedBytes)} / ${formatBytesMb(progress.totalBytes)} MB · ${Math.round(rawPercent ?? 0)}%`
-      : rawPercent !== null
-        ? `${Math.round(rawPercent)}%`
-        : progress && progress.downloadedBytes > 0
-          ? `${formatBytesMb(progress.downloadedBytes)} MB`
-          : "";
+  const counter = hasTotal
+    ? `${formatBytesMb(downloaded)} / ${formatBytesMb(progress.totalBytes!)} MB · ${Math.round(rawPercent ?? 0)}%`
+    : rawPercent !== null
+      ? `${Math.round(rawPercent)}%`
+      : downloaded > 0
+        ? `${formatBytesMb(downloaded)} MB`
+        : "";
 
   return { isTransferring, label, rawPercent, progressRatio, counter };
 }

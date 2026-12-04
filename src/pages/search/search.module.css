@@ -1,25 +1,7 @@
-/* 페이지는 옆 패널과 같은 높이에서 시작하고(PageScroll) 내용은 페이지 폭을 다 쓴다. */
-.main {
-  position: relative;
-  z-index: 1;
-  /* 아래는 미니 플레이어에 가리지 않을 만큼 더 띄운다. */
-  padding: 1.25rem 1.25rem calc(3rem + var(--now-playing-space));
-}
-
+/* 공용 page.heading에 검색 화면 여백만 보탠다. */
 .heading {
   margin-bottom: 1rem;
   padding: 0 var(--row-pad);
-  font-size: var(--text-heading);
-  font-weight: 700;
-  text-wrap: balance;
-}
-
-.message {
-  padding: 0 var(--row-pad);
-  color: var(--fg-muted);
-  font-size: var(--text-body);
-  word-break: keep-all;
-  text-wrap: pretty;
 }
 
 /* 목록 끝: 다음 묶음을 불러오는 동안 자리 표시, 실패하면 다시 시도 버튼 */
@@ -260,90 +242,9 @@
   margin-top: 2.5rem;
 }
 
-.errorBox {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 0.75rem;
-  padding: 0 var(--row-pad);
-}
-
-.errorBox .message {
-  padding: 0;
-}
-
-/* 검색 필터 칩 줄 */
+/* 공용 page.chips 아래 여백만 검색 결과 간격에 맞춘다. */
 .filters {
-  --fade: 2.5rem;
-
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 0.5rem;
-  margin: 0 0 1.25rem;
-  padding: 0 var(--row-pad);
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  scroll-padding-inline: var(--row-pad);
-}
-
-.filters[data-dragging] {
-  cursor: grabbing;
-  user-select: none;
-}
-
-.chip {
-  flex: none;
-  min-height: 2.25rem;
-  padding: 0 1rem;
-  border: 0;
-  border-radius: 999px;
-  background-color: var(--glass);
-  color: var(--fg-muted);
-  font: inherit;
-  font-size: var(--text-meta);
-  font-weight: 600;
-  cursor: pointer;
-  transition:
-    background-color var(--dur-sm) var(--ease-out),
-    color var(--dur-sm) var(--ease-out),
-    transform var(--dur-xs) var(--ease-out);
-}
-
-.chip:active {
-  transform: scale(0.97);
-}
-
-.filters[data-dragging] .chip:active {
-  transform: none;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .chip:hover {
-    background-color: var(--glass-hover);
-    color: var(--fg);
-  }
-}
-
-.chip:focus-visible {
-  background-color: var(--glass-hover);
-  color: var(--fg);
-}
-
-.chipActive {
-  background-color: var(--control-on);
-  color: var(--control-hole);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .chipActive:hover {
-    background-color: var(--control-on);
-    color: var(--control-hole);
-  }
-}
-
-.chipActive:focus-visible {
-  background-color: var(--control-on);
-  color: var(--control-hole);
+  margin-bottom: 1.25rem;
 }
 
 /* 상위 결과(Top Result) 유리 히어로 카드 */
@@ -424,44 +325,16 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chip,
   .row {
     transition: none;
   }
 
-  .chip:active,
   .row:active {
     transform: none;
   }
 }
 
 @media (forced-colors: active) {
-  .chip {
-    outline: 1px solid ButtonBorder;
-    outline-offset: -1px;
-  }
-
-  .chip:hover,
-  .chip:focus-visible {
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
-  }
-
-  .chipActive,
-  .chip[aria-selected="true"] {
-    forced-color-adjust: none;
-    background-color: Highlight;
-    color: HighlightText;
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
-  }
-
-  .chipActive:focus-visible,
-  .chip[aria-selected="true"]:focus-visible {
-    outline: 2px solid CanvasText;
-    outline-offset: 2px;
-  }
-
   .row {
     outline: 1px solid transparent;
     outline-offset: -1px;

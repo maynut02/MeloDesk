@@ -30,9 +30,51 @@ type PageEntry = { readonly page: string; readonly pageKey: string };
 /** 숨긴 채 남겨 두는 것까지 한 번에 들고 있는 페이지 수 */
 const MAX_PAGES = 5;
 
-/** 앱 내부 상대 경로("/..."이며 프로토콜 상대 경로 "//..."·"/\\..."가 아닌 것)인지 확인한다. */
-function isAppPath(value: unknown): value is string {
-  return typeof value === "string" && value.startsWith("/") && !value.startsWith("//") && !value.startsWith("/\\");
+/** 탭 세션 동안 기록 스택의 최대 위치(maxIdx)를 저장해 새로고침 후에도 앞으로 가기(canForward)를 유지한다. */
+const MAX_IDX_STORAGE_KEY = "melodesk:router:maxIdx";
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** 앱 내부 상대 경로("/..."이며 제어 문자·프로토콜 상대 경로 "//..."·"/\\..."·타 출처가 아닌 것)인지 확인한다. */
+export function isAppPath(value: unknown): value is string {
+  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\")) {
+    return false;
+  }
+  if (hasControlChar(value)) return false;
+  const origin =
+    typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "http://app.local";
+  try {
+    return new URL(value, origin).origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+function readStoredMaxIdx(): number {
+  try {
+    const raw = window.sessionStorage?.getItem(MAX_IDX_STORAGE_KEY);
+    if (raw === null || raw === undefined) return 0;
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeStoredMaxIdx(value: number): void {
+  try {
+    window.sessionStorage?.setItem(MAX_IDX_STORAGE_KEY, String(value));
+  } catch {
+    // sessionStorage를 쓸 수 없는 환경에서는 메모리 값만 유지한다.
+  }
 }
 
 function currentAddress(): string {
@@ -40,8 +82,8 @@ function currentAddress(): string {
   return isAppPath(raw) ? raw : "/";
 }
 
-/** 지금 기록 항목에 적힌 것. 아직 적지 않은 항목(앱을 처음 연 항목)이면 지금 주소를 그 페이지로 적어 둔다. */
-function readEntry(previous?: Entry): Entry {
+/** 지금 기록 항목에 적힌 것. 아직 적지 않은 항목(앱을 처음 연 항목이나 해시 이동)이면 적절한 idx와 함께 적어 둔다. */
+function readEntry(previous?: Entry): { entry: Entry; synthesized: boolean } {
   const state: unknown = window.history.state;
   if (typeof state === "object" && state !== null && "page" in state && "pageKey" in state) {
     const rec = state as Record<string, unknown>;
@@ -49,19 +91,29 @@ function readEntry(previous?: Entry): Entry {
     const idx = typeof rec.idx === "number" && Number.isInteger(rec.idx) && rec.idx >= 0 ? rec.idx : 0;
     if (isAppPath(page) && typeof pageKey === "string") {
       // 달라지지 않았으면 같은 객체를 돌려준다(useSyncExternalStore는 값이 같으면 같은 객체를 받아야 한다).
-      return previous && previous.page === page && previous.pageKey === pageKey && previous.idx === idx
-        ? previous
-        : { page, pageKey, idx };
+      const resolved =
+        previous && previous.page === page && previous.pageKey === pageKey && previous.idx === idx
+          ? previous
+          : { page, pageKey, idx };
+      return { entry: resolved, synthesized: false };
     }
   }
-  const entry: Entry = { page: currentAddress(), pageKey: crypto.randomUUID(), idx: 0 };
-  window.history.replaceState(entry, "");
-  return entry;
+  const address = currentAddress();
+  const samePage = previous !== undefined && previous.page === address;
+  const nextEntry: Entry = {
+    page: samePage ? previous.page : address,
+    pageKey: samePage ? previous.pageKey : crypto.randomUUID(),
+    idx: previous ? previous.idx + 1 : 0,
+  };
+  window.history.replaceState(nextEntry, "");
+  return { entry: nextEntry, synthesized: true };
 }
 
-let entry = readEntry();
+const initialRead = readEntry();
+let entry = initialRead.entry;
 let pageEntry: PageEntry = { page: entry.page, pageKey: entry.pageKey };
-let maxIdx = entry.idx;
+let maxIdx = initialRead.synthesized ? entry.idx : Math.max(entry.idx, readStoredMaxIdx());
+writeStoredMaxIdx(maxIdx);
 let navSnapshot = { canBack: entry.idx > 0, canForward: entry.idx < maxIdx };
 const listeners = new Set<() => void>();
 
@@ -77,8 +129,16 @@ function syncSnapshots(): void {
 }
 
 function emit(): void {
-  entry = readEntry(entry);
-  if (entry.idx > maxIdx) maxIdx = entry.idx;
+  const next = readEntry(entry);
+  entry = next.entry;
+  if (next.synthesized) {
+    // 해시 이동 등으로 상태 없는 새 기록이 쌓이면 앞으로 가기 스택이 잘리므로 maxIdx를 현재 idx로 맞춘다.
+    maxIdx = entry.idx;
+    writeStoredMaxIdx(maxIdx);
+  } else if (entry.idx > maxIdx) {
+    maxIdx = entry.idx;
+    writeStoredMaxIdx(maxIdx);
+  }
   syncSnapshots();
   for (const listener of listeners) listener();
 }
@@ -96,8 +156,9 @@ function write(mode: "push" | "replace", state: Record<string, unknown>, href: s
   const nextState = { ...state, page: safePage };
   if (mode === "push") {
     const nextIdx = entry.idx + 1;
-    maxIdx = nextIdx;
     window.history.pushState({ ...nextState, idx: nextIdx }, "", href);
+    maxIdx = nextIdx;
+    writeStoredMaxIdx(maxIdx);
   } else {
     window.history.replaceState({ ...nextState, idx: entry.idx }, "", href);
   }

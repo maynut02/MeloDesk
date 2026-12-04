@@ -1,16 +1,15 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import button from "@/components/Button.module.css";
 import group from "@/components/ButtonGroup.module.css";
 import { Dialog, DialogFooter } from "@/components/Dialog";
 import { PauseIcon, PlayIcon } from "@/components/icons";
 import { api } from "@/lib/api";
 import { findLineIndex, MAX_SHIFT_MS, nextLyricCueMs } from "@/lib/lyrics";
-import { markLyricsSaved } from "@/lib/lyricsPresence";
 import type { Song } from "@/lib/song";
 import { useNowPlaying } from "./nowPlayingContext";
 import type { Clock } from "./usePlaybackClock";
 import type { Player } from "./usePlayer";
-import { useDialogMounted, useSongWhileOpen } from "./useSongWhileOpen";
+import { useDialogMounted, useLyricsMutation, useSongWhileOpen } from "./useSongWhileOpen";
 import dialog from "./LyricsDialog.module.css";
 import sync from "./LyricsSync.module.css";
 import styles from "./LyricsOffsetDialog.module.css";
@@ -66,23 +65,14 @@ type EditorProps = Pick<Props, "song" | "player" | "clock"> & {
 };
 
 function OffsetEditor({ song, live, active, player, clock, onSaved }: EditorProps) {
-  const { playInQueue, reload } = useNowPlaying();
+  const { playInQueue } = useNowPlaying();
   const { readMs } = player;
-  // 저장 중에 창을 닫았다가 다시 열면 이 편집기는 새것으로 바뀐다. 늦게 끝난 옛 저장이 새 창을 닫지 않게 한다.
-  const mountedRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const { saving, error: saveError, run } = useLyricsMutation(song.videoId, { onDone: onSaved });
   const { lines } = song;
   /** 가사를 늦추는 양(ms). 음수면 당긴다. */
   const [offsetMs, setOffsetMs] = useState(0);
   /** 조절한 가사로 볼 때 지금 재생 위치에서 불리는 줄. 첫 줄 전이면 -1이다. */
   const [index, setIndex] = useState(-1);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
 
   // 가사를 늦춘 만큼 재생 시각을 앞당겨 보면, 저장하지 않고도 조절한 가사의 줄을 찾을 수 있다.
   useEffect(() => {
@@ -111,20 +101,8 @@ function OffsetEditor({ song, live, active, player, clock, onSaved }: EditorProp
   const allowed = (next: number) => lines.length > 0 && lines[0].startMs + next >= 0 && Math.abs(next) <= MAX_SHIFT_MS;
 
   const save = async () => {
-    if (offsetMs === 0 || saving) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      await api.shiftLyrics(song.videoId, offsetMs);
-      markLyricsSaved(song.videoId, true);
-      // 곡 데이터를 다시 받아 옮긴 가사를 띄운다. 재생은 멈추지 않는다.
-      reload(song.videoId);
-      if (mountedRef.current) onSaved();
-    } catch (error) {
-      if (mountedRef.current) setSaveError(error instanceof Error ? error.message : "저장에 실패했습니다.");
-    } finally {
-      if (mountedRef.current) setSaving(false);
-    }
+    if (offsetMs === 0) return;
+    await run(() => api.shiftLyrics(song.videoId, offsetMs).then(() => {}));
   };
 
   if (lines.length === 0 || !song.lyricsSynced) {

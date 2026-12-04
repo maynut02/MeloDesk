@@ -1,18 +1,18 @@
 import { Link } from "@/router";
 import { memo, useCallback, useRef, useState, type KeyboardEvent } from "react";
 import button from "@/components/Button.module.css";
-import { ChevronRightIcon, MenuIcon, MiniPlayerIcon, SettingsIcon } from "@/components/icons";
+import { MenuIcon, MiniPlayerIcon, SettingsIcon } from "@/components/icons";
 import scrollFade from "@/components/ScrollFade.module.css";
 import { useCovered } from "@/components/player/nowPlayingContext";
 import { setMiniMode } from "@/lib/miniMode";
 import { toggleSidePanel, useSidePanel } from "@/lib/settings";
 import { useDockable } from "@/lib/sidePanels";
-import { loadAppInfo, useUpdaterState } from "@/lib/updater";
 import { useMorphDuration } from "./morphDuration";
 import { NAV_PAGES, type NavPage } from "./navPages";
 import { revealOrder } from "./reveal";
 import type { SettingsSub } from "./SettingsMenuViews";
-import { getCachedSettingsViews, loadSettingsViews, type SettingsViewsModule } from "./settingsViewsLoader";
+import { useLazySettingsViews } from "./settingsViewsLoader";
+import { UpdateNoticeEnd } from "./UpdateShared";
 import { useDrilldown } from "./useDrilldown";
 import { useMenu } from "./useMenu";
 import styles from "./TopBar.module.css";
@@ -24,21 +24,6 @@ type Props = {
   compact?: boolean;
 };
 
-function SettingsNoticeEnd() {
-  const { status } = useUpdaterState();
-  const hasNotice =
-    status === "available" || status === "downloading" || status === "verifying" || status === "installing";
-  if (!hasNotice) {
-    return <ChevronRightIcon className={styles.itemEnd} />;
-  }
-  return (
-    <span className={`${styles.itemEnd} ${styles.itemEndGroup}`}>
-      <span className={styles.aboutDot} aria-hidden="true" />
-      <ChevronRightIcon className={styles.itemChevron} />
-    </span>
-  );
-}
-
 /**
  * 위쪽 막대 왼쪽의 메뉴 버튼.
  * - 창이 넓으면 왼쪽 고정 패널(NavPanel)을 여닫는다.
@@ -48,13 +33,13 @@ function SettingsNoticeEnd() {
 export const NavMenu = memo(function NavMenu({ current, compact = false }: Props) {
   const { open, setOpen, rootRef, buttonRef, menuId, onMenuKeyDown } = useMenu();
   const [sub, setSub] = useState<SettingsSub>("playback");
-  const [views, setViews] = useState<SettingsViewsModule | null>(() => getCachedSettingsViews());
   const panelRef = useRef<HTMLDivElement>(null);
   const dockable = useDockable();
   const covered = useCovered();
   const docking = dockable && !covered;
   const docked = useSidePanel("nav");
   const embedded = compact && !docking;
+  const { views, prefetch: prefetchSettings, ensureLoaded } = useLazySettingsViews(embedded);
 
   const { viewportRef, onKeyDown: onDrillKeyDown, drill } = useDrilldown(open && embedded, onMenuKeyDown);
   useMorphDuration(panelRef, open, { triggerRef: buttonRef });
@@ -68,12 +53,6 @@ export const NavMenu = memo(function NavMenu({ current, compact = false }: Props
   }
 
   const close = useCallback(() => setOpen(false), [setOpen]);
-  const prefetchSettings = useCallback(() => {
-    if (!embedded) return;
-    void loadSettingsViews().catch(() => {});
-    void loadAppInfo();
-  }, [embedded]);
-
   const toggle = useCallback(() => {
     if (docking) {
       toggleSidePanel("nav");
@@ -87,20 +66,8 @@ export const NavMenu = memo(function NavMenu({ current, compact = false }: Props
       setOpen(true);
       return;
     }
-    void loadAppInfo();
-    const loaded = getCachedSettingsViews();
-    if (loaded) {
-      setViews((currentViews) => currentViews ?? loaded);
-      setOpen(true);
-      return;
-    }
-    void loadSettingsViews()
-      .then((mod) => {
-        setViews(mod);
-        setOpen(true);
-      })
-      .catch(() => setOpen(true));
-  }, [docking, embedded, open, setOpen]);
+    ensureLoaded(() => setOpen(true), true);
+  }, [docking, embedded, ensureLoaded, open, setOpen]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     // 메뉴 항목은 스페이스로도 고른다. 버튼과 달리 링크는 Enter만 받으므로 여기서 눌러 준다.
@@ -169,7 +136,7 @@ export const NavMenu = memo(function NavMenu({ current, compact = false }: Props
             <span className={styles.itemText}>
               <span className={styles.itemLabel}>설정</span>
             </span>
-            <SettingsNoticeEnd />
+            <UpdateNoticeEnd />
           </button>
         </>
       ) : null}

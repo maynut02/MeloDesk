@@ -1,11 +1,7 @@
-import { memo, useEffect, useRef, type CSSProperties } from "react";
+import { memo, useEffect, useRef } from "react";
 import button from "@/components/Button.module.css";
 import { DownloadIcon, ExternalLinkIcon } from "@/components/icons";
-import scrollFade from "@/components/ScrollFade.module.css";
 import {
-  formatBytesMb,
-  formatPublishedDate,
-  formatReleaseNotes,
   getTransferDisplay,
   installAvailableUpdate,
   openExternalUrl,
@@ -14,6 +10,7 @@ import {
 } from "@/lib/updater";
 import { useMorphDuration } from "./morphDuration";
 import { revealOrder } from "./reveal";
+import { UpdateProgressBlock, UpdateReleaseOverview } from "./UpdateShared";
 import { useMenu } from "./useMenu";
 import { useMenuClamp } from "./useMenuClamp";
 import styles from "./TopBar.module.css";
@@ -43,10 +40,6 @@ export const UpdateMenu = memo(function UpdateMenu() {
   if (!visible || !updateInfo) return null;
 
   const currentVersion = appInfo?.version ?? updateInfo.currentVersion;
-  const releaseDate = formatPublishedDate(updateInfo.publishedAt);
-  const releaseSize = updateInfo.assetSize && updateInfo.assetSize > 0 ? `${formatBytesMb(updateInfo.assetSize)} MB` : null;
-  const metaParts = [releaseDate, releaseSize].filter((part): part is string => part !== null);
-  const releaseNotes = formatReleaseNotes(updateInfo.releaseNotes);
   const triggerLabel = transfer.isTransferring
     ? `업데이트 ${transfer.label}`
     : `v${updateInfo.latestVersion} 업데이트 가능`;
@@ -86,49 +79,10 @@ export const UpdateMenu = memo(function UpdateMenu() {
         </p>
 
         <div className={styles.updateBody}>
-          <div className={`${styles.aboutReleaseHead} ${styles.reveal}`} style={revealOrder(1)}>
-            <span className={styles.aboutReleaseVersions}>
-              <span className={styles.aboutVersionCurrent}>v{currentVersion}</span>
-              <span className={styles.aboutVersionArrow} aria-hidden="true">
-                →
-              </span>
-              <span className={styles.aboutVersionPill}>v{updateInfo.latestVersion}</span>
-            </span>
-            {metaParts.length > 0 ? <span className={styles.aboutReleaseMeta}>{metaParts.join(" · ")}</span> : null}
-          </div>
-
-          {releaseNotes ? (
-            <div
-              className={`${styles.aboutNotes} ${scrollFade.fade} ${styles.reveal}`}
-              style={revealOrder(2)}
-              tabIndex={0}
-              aria-label="릴리즈 노트 미리보기"
-            >
-              <p className={styles.aboutNotesText}>{releaseNotes}</p>
-            </div>
-          ) : null}
+          <UpdateReleaseOverview currentVersion={currentVersion} updateInfo={updateInfo} reveal />
 
           {transfer.isTransferring ? (
-            <div className={`${styles.aboutProgressBlock} ${styles.reveal}`} style={revealOrder(3)} aria-live="polite">
-              <div className={styles.aboutProgressHead}>
-                <span className={styles.aboutStatusText}>{transfer.label}</span>
-                {transfer.counter ? <span className={styles.aboutProgressMetric}>{transfer.counter}</span> : null}
-              </div>
-              <div
-                className={styles.aboutProgressTrack}
-                role="progressbar"
-                aria-label={transfer.label}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={transfer.rawPercent !== null ? Math.round(transfer.rawPercent) : undefined}
-              >
-                <span
-                  className={styles.aboutProgressFill}
-                  data-indeterminate={transfer.rawPercent === null ? "" : undefined}
-                  style={{ "--about-progress": transfer.progressRatio } as CSSProperties}
-                />
-              </div>
-            </div>
+            <UpdateProgressBlock transfer={transfer} reveal />
           ) : (
             <div className={`${styles.aboutActions} ${styles.reveal}`} style={revealOrder(3)}>
               {status === "error" ? (

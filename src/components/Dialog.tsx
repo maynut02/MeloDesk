@@ -24,15 +24,14 @@ import group from "./ButtonGroup.module.css";
 import scrollFade from "./ScrollFade.module.css";
 import styles from "./Dialog.module.css";
 
-/** 머리줄에 보일 것: 곡(앨범아트·제목·아티스트)이거나, 곡 하나에 대한 창이 아니면 제목과 그 아래 한 줄. */
+/** 머리줄에 보일 것: 곡(앨범아트·제목·아티스트)이거나, 곡 하나에 대한 창이 아니면 제목. */
 type Head =
   | {
       /** 머리줄에 보일 곡. 아티스트 이름(artists)은 그 아티스트의 화면(곡 정보에 있을 때)이나 검색으로 이어진다. */
       song: Pick<Song, "videoId" | "title" | "artist" | "artists" | "info">;
       title?: undefined;
-      subtitle?: undefined;
     }
-  | { song?: undefined; title: string; subtitle?: ReactNode };
+  | { song?: undefined; title: string };
 
 type Props = Head & {
   open: boolean;
@@ -61,7 +60,7 @@ const UnsavedContext = createContext<((message: string | null) => void) | null>(
  * 설정 메뉴처럼 닫기 버튼이 그대로 커진 칸에서 되묻는다(TopBar.module.css의 .morph). 묻는 동안 같은 동작을 한 번 더 하면 버리고 닫는다.
  * 창 안의 다른 곳을 누르거나 계속 고치면 묻던 것을 거둔다.
  */
-export function Dialog({ open, onClose, song, title, subtitle, label, wide = false, children }: Props) {
+export function Dialog({ open, onClose, song, title, label, wide = false, children }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   /** 저장하지 않은 것을 알리는 말. 없으면 null이다. */
   const unsavedRef = useRef<string | null>(null);
@@ -186,9 +185,9 @@ export function Dialog({ open, onClose, song, title, subtitle, label, wide = fal
                 <h2 id={titleId} className={styles.title}>
                   <MarqueeText text={song ? song.title : title} />
                 </h2>
-                {song || subtitle ? (
+                {song ? (
                   <p className={styles.artist}>
-                    {song ? <ArtistLine names={song.artists} ids={song.info?.artistIds} fallback={song.artist} /> : subtitle}
+                    <ArtistLine names={song.artists} ids={song.info?.artistIds} fallback={song.artist} />
                   </p>
                 ) : null}
               </div>

@@ -1,13 +1,13 @@
-import { memo, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import button from "@/components/Button.module.css";
 import group from "@/components/ButtonGroup.module.css";
 import { Dialog, DialogFooter, DialogList, DialogTextarea } from "@/components/Dialog";
 import { MarqueeText, useRowFlow } from "@/components/MarqueeText";
+import { SegmentedTabs, type TabOption } from "@/components/SegmentedTabs";
 import skeleton from "@/components/Skeleton.module.css";
 import { api } from "@/lib/api";
 import type { LyricsSearch } from "@/lib/bridge";
 import { carryTranslations, formatLrc, formatPlainLyrics, formatTime, plainLyricLines, readLyricsText } from "@/lib/lyrics";
-import { markLyricsSaved } from "@/lib/lyricsPresence";
 import {
   shownLyricLines,
   type LyricLine,
@@ -20,10 +20,9 @@ import {
 } from "@/lib/song";
 import { showToast } from "@/lib/toast";
 import { buildSyncDraft, EMPTY_SYNC_DRAFT, LyricsSync, syncedLines, type SyncDraft } from "./LyricsSync";
-import { useNowPlaying } from "./nowPlayingContext";
 import type { Clock } from "./usePlaybackClock";
 import type { Player } from "./usePlayer";
-import { useDialogMounted, useSongWhileOpen } from "./useSongWhileOpen";
+import { useDialogMounted, useLyricsMutation, useSongWhileOpen } from "./useSongWhileOpen";
 import styles from "./LyricsDialog.module.css";
 import sync from "./LyricsSync.module.css";
 
@@ -47,10 +46,10 @@ type Props = {
   onClose: () => void;
 };
 
-const TABS: readonly (readonly [VisibleTab, string])[] = [
-  ["search", "가사 검색"],
-  ["manual", "직접 입력"],
-  ["history", "버전 기록"],
+const TABS: readonly TabOption<VisibleTab>[] = [
+  { value: "search", label: "가사 검색" },
+  { value: "manual", label: "직접 입력" },
+  { value: "history", label: "버전 기록" },
 ];
 
 const PROVIDER_FILTERS: readonly (readonly [LyricsProviderFilter, string])[] = [
@@ -142,14 +141,7 @@ type EditorProps = Pick<Props, "song" | "durationSec" | "player" | "clock" | "in
 };
 
 function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSaved }: EditorProps) {
-  const { reload } = useNowPlaying();
-  const mountedRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const { saving, error: saveError, run } = useLyricsMutation(song.videoId, { onDone: onSaved });
 
   const tabsId = useId();
   const hasLyrics = song.lines.length > 0;
@@ -172,8 +164,6 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
     startInSync && initialManualText ? buildSyncDraft(initialManualText, song) : EMPTY_SYNC_DRAFT,
   );
   const [syncMode, setSyncMode] = useState(() => startInSync && plainLyricLines(initialManualText).length > 0);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
 
   const manual = useMemo(() => (text.trim() ? readLyricsText(text) : null), [text]);
   const plainCount = useMemo(() => (text.trim() ? plainLyricLines(text).length : 0), [text]);
@@ -221,20 +211,11 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
   };
 
   const save = async () => {
-    if (!ready || saving) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
+    if (!ready) return;
+    await run(async () => {
       const carried = await send();
-      markLyricsSaved(song.videoId, true);
-      reload(song.videoId);
-      if (carried > 0) showToast(`번역 ${carried}줄이 새 가사에 적용되었습니다`);
-      if (mountedRef.current) onSaved();
-    } catch (error) {
-      if (mountedRef.current) setSaveError(error instanceof Error ? error.message : "저장에 실패했습니다.");
-    } finally {
-      if (mountedRef.current) setSaving(false);
-    }
+      if (carried > 0) return () => showToast(`번역 ${carried}줄이 새 가사에 적용되었습니다`);
+    });
   };
 
   const translated = useMemo(
@@ -269,34 +250,18 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
 
   return (
     <>
-      <div
-        role="tablist"
-        aria-label="가사 등록 방법"
+      <SegmentedTabs
+        options={TABS}
+        value={tab}
+        label="가사 등록 방법"
+        idPrefix={tabsId}
         className={styles.tabs}
-        data-direction={enter}
-        style={{ "--tab-count": TABS.length, "--tab-index": TABS.findIndex(([value]) => value === tab) } as CSSProperties}
-      >
-        <span className={styles.indicator} aria-hidden="true" />
-        {TABS.map(([value, label], index) => (
-          <button
-            key={value}
-            type="button"
-            role="tab"
-            id={`${tabsId}-${value}`}
-            aria-selected={tab === value}
-            aria-controls={`${tabsId}-${value}-panel`}
-            className={styles.tab}
-            onClick={() => {
-              if (value === tab) return;
-              setEnter(index > TABS.findIndex(([current]) => current === tab) ? "forward" : "back");
-              setTab(value);
-              setSeen((current) => ({ ...current, [value]: true }));
-            }}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+        onChange={(value, direction) => {
+          setEnter(direction);
+          setTab(value);
+          setSeen((current) => ({ ...current, [value]: true }));
+        }}
+      />
 
       <div
         role="tabpanel"

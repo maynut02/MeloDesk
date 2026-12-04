@@ -1,10 +1,8 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo } from "react";
 import { Dialog, DialogFooter } from "@/components/Dialog";
 import { api } from "@/lib/api";
-import { markLyricsSaved } from "@/lib/lyricsPresence";
 import type { Song } from "@/lib/song";
-import { useNowPlaying } from "./nowPlayingContext";
-import { useDialogMounted, useSongWhileOpen } from "./useSongWhileOpen";
+import { useDialogMounted, useLyricsMutation, useSongWhileOpen } from "./useSongWhileOpen";
 import dialog from "./LyricsDialog.module.css";
 
 type Props = { song: Song; open: boolean; onClose: () => void };
@@ -28,34 +26,15 @@ function LyricsDeleteDialogBody({ song: playing, open, onClose }: Props) {
 }
 
 function DeleteConfirm({ song, onDone }: { song: Song; onDone: () => void }) {
-  const { reload } = useNowPlaying();
-  // 지우는 중에 창을 닫았다가 다시 열면 이 칸은 새것으로 바뀐다. 늦게 끝난 옛 요청이 새 창을 닫지 않게 한다.
-  const mountedRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-  const [deleting, setDeleting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { saving: deleting, error, run } = useLyricsMutation(song.videoId, {
+    hasLyrics: false,
+    fallbackError: "삭제에 실패했습니다.",
+    onDone,
+  });
   const translated = song.lines.filter((line) => line.translation).length;
 
   const remove = async () => {
-    if (deleting) return;
-    setDeleting(true);
-    setError(null);
-    try {
-      await api.deleteLyrics(song.videoId);
-      markLyricsSaved(song.videoId, false);
-      // 곡 데이터를 다시 받아 가사를 거둔다. 재생은 멈추지 않는다.
-      reload(song.videoId);
-      if (mountedRef.current) onDone();
-    } catch (caught) {
-      if (mountedRef.current) setError(caught instanceof Error ? caught.message : "삭제에 실패했습니다.");
-    } finally {
-      if (mountedRef.current) setDeleting(false);
-    }
+    await run(() => api.deleteLyrics(song.videoId).then(() => {}));
   };
 
   return (

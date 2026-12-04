@@ -1,22 +1,16 @@
 import { memo, useCallback, useRef, useState } from "react";
 import button from "@/components/Button.module.css";
-import { AirPlayDeviceIcon, AirPlayIcon, CheckIcon, ComputerIcon, RefreshIcon } from "@/components/icons";
+import { AirPlayDeviceIcon, AirPlayIcon, RefreshIcon } from "@/components/icons";
 import { IconSwap } from "@/components/IconSwap";
 import scrollFade from "@/components/ScrollFade.module.css";
+import { AirPlayDeviceList } from "@/components/topbar/AirPlayDeviceList";
 import { menuPlaceProps, placeMenu, type MenuPlace } from "@/components/topbar/floatingPlace";
 import { useMorphDuration } from "@/components/topbar/morphDuration";
 import { revealOrder } from "@/components/topbar/reveal";
 import topbar from "@/components/topbar/TopBar.module.css";
 import { useFloating } from "@/components/topbar/useFloating";
 import { useMenu } from "@/components/topbar/useMenu";
-import {
-  connectAirPlay,
-  describeAirPlaySpeaker,
-  disconnectAirPlay,
-  refreshAirPlay,
-  useAirPlayState,
-  type AirPlayDeviceKind,
-} from "@/lib/airplay";
+import { refreshAirPlay, useAirPlayState, type AirPlayDeviceKind } from "@/lib/airplay";
 import { CloseOnPathnameChange } from "@/router";
 
 type Props = {
@@ -41,7 +35,6 @@ export const AirPlayButton = memo(function AirPlayButton({ className }: Props) {
 
   const isConnected = airplay.status === "connected";
   const isBusy = airplay.status === "connecting" || airplay.status === "reconnecting";
-  const isLocal = !isConnected && !isBusy;
   const connectedSpeaker = isConnected ? airplay.activeSpeaker : null;
   const [lastDeviceKind, setLastDeviceKind] = useState<AirPlayDeviceKind | undefined>(undefined);
   if (connectedSpeaker?.deviceKind !== undefined && connectedSpeaker.deviceKind !== lastDeviceKind) {
@@ -119,74 +112,7 @@ export const AirPlayButton = memo(function AirPlayButton({ className }: Props) {
                 </div>
 
                 <div className={`${topbar.menuItems} ${topbar.airplayList} ${scrollFade.fade}`}>
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={isLocal}
-                    tabIndex={-1}
-                    className={`${topbar.airplayDevice} ${topbar.reveal}`}
-                    style={revealOrder(1)}
-                    onClick={() => {
-                      close();
-                      if (!isLocal) void disconnectAirPlay();
-                    }}
-                  >
-                    <span className={topbar.airplayBadge} aria-hidden="true">
-                      <ComputerIcon />
-                    </span>
-                    <span className={topbar.airplayDeviceText}>
-                      <span className={topbar.airplayDeviceName}>이 PC</span>
-                      <span className={topbar.airplayDeviceMeta}>Windows 기본 출력</span>
-                    </span>
-                    {isLocal ? <CheckIcon className={`${topbar.itemEnd} ${topbar.itemCheck}`} /> : null}
-                  </button>
-
-                  {airplay.speakers.length === 0 ? (
-                    <p className={topbar.airplayEmpty}>같은 네트워크의 AirPlay 장치를 찾는 중…</p>
-                  ) : (
-                    airplay.speakers.map((speaker, idx) => {
-                      const selected = airplay.activeSpeaker?.id === speaker.id;
-                      const active = selected && (isConnected || isBusy);
-                      const statusKind = selected && isConnected ? "connected" : selected && isBusy ? "busy" : undefined;
-                      return (
-                        <button
-                          key={speaker.id}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={active}
-                          data-state={statusKind}
-                          data-tooltip={speaker.address}
-                          tabIndex={-1}
-                          className={`${topbar.airplayDevice} ${topbar.reveal}`}
-                          style={revealOrder(Math.min(5, idx + 2))}
-                          onClick={() => {
-                            close();
-                            if (!active) void connectAirPlay(speaker);
-                          }}
-                        >
-                          <span className={topbar.airplayBadge} aria-hidden="true">
-                            <AirPlayDeviceIcon kind={speaker.deviceKind} />
-                          </span>
-                          <span className={topbar.airplayDeviceText}>
-                            <span className={topbar.airplayDeviceName}>{speaker.name}</span>
-                            <span className={topbar.airplayDeviceMeta}>
-                              {statusKind ? (
-                                <span className={topbar.airplayDot} data-status={statusKind} aria-hidden="true" />
-                              ) : null}
-                              <span className={topbar.airplayMetaText}>{describeAirPlaySpeaker(speaker, airplay)}</span>
-                            </span>
-                          </span>
-                          {active ? <CheckIcon className={`${topbar.itemEnd} ${topbar.itemCheck}`} /> : null}
-                        </button>
-                      );
-                    })
-                  )}
-
-                  {airplay.error ? (
-                    <p role="alert" className={topbar.airplayError}>
-                      {airplay.error}
-                    </p>
-                  ) : null}
+                  <AirPlayDeviceList airplay={airplay} reveal onSelect={close} />
                 </div>
               </div>
             </div>

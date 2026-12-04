@@ -2,6 +2,21 @@ import { useLayoutEffect, type RefObject } from "react";
 
 const EDGE_PX = 12;
 
+/** 오른쪽 정렬 펼침 패널이 왼쪽 화면 밖으로 잘리지 않도록 필요한 가로 보정량(px)을 계산한다. */
+export function computeMenuClampShift(
+  triggerRight: number,
+  padRight: number,
+  panelWidth: number,
+  viewportWidth: number,
+  edgePx = EDGE_PX,
+): number {
+  if (!Number.isFinite(panelWidth) || panelWidth <= 0) return 0;
+  const naturalLeft = triggerRight + padRight - panelWidth;
+  const maxShift = Math.max(0, viewportWidth - edgePx - (triggerRight + padRight));
+  const shift = naturalLeft < edgePx ? Math.min(edgePx - naturalLeft, maxShift) : 0;
+  return Math.round(shift);
+}
+
 /**
  * 오른쪽 정렬 펼침 패널(.menu)이 좁은 창에서 왼쪽 화면 밖으로 잘리지 않도록
  * 가로 보정량(--dx)을 계산해 패널에 주입한다.
@@ -26,11 +41,8 @@ export function useMenuClamp(
       const width = panel.offsetWidth;
       if (width <= 0) return;
 
-      // --dx = 0일 때 패널의 오른쪽 끝은 triggerRect.right + pad, 왼쪽 끝은 그보다 width만큼 왼쪽이다.
-      const naturalLeft = triggerRect.right + pad - width;
-      const maxShift = Math.max(0, window.innerWidth - EDGE_PX - (triggerRect.right + pad));
-      const shift = naturalLeft < EDGE_PX ? Math.min(EDGE_PX - naturalLeft, maxShift) : 0;
-      const nextValue = `${Math.round(shift)}px`;
+      const shift = computeMenuClampShift(triggerRect.right, pad, width, window.innerWidth);
+      const nextValue = `${shift}px`;
       if (nextValue !== lastValue) {
         lastValue = nextValue;
         panel.style.setProperty("--dx", nextValue);

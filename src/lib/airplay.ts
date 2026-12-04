@@ -4,7 +4,7 @@ import type { AirPlayDeviceKind, AirPlaySpeaker, AirPlayState } from "./bridge";
 import { DEFAULT_AIRPLAY_LATENCY_MS, setAirPlayLatencyMs, type AirPlayLatencyMs } from "./settings";
 import { showToast } from "./toast";
 
-export type { AirPlayDeviceKind, AirPlaySpeaker, AirPlayState, AirPlayStatus } from "./bridge";
+export type { AirPlayDeviceKind } from "./bridge";
 
 const INITIAL_AIRPLAY: AirPlayState = {
   status: "disconnected",

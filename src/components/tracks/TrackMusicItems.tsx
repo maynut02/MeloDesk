@@ -10,6 +10,7 @@ import type { TrackMenuInfo } from "@/lib/music";
 import { musicHref } from "@/lib/routes";
 import type { Track } from "@/lib/song";
 import { showToast } from "@/lib/toast";
+import { resolveTrackMenuTargets } from "@/lib/trackMenuLogic";
 import { musicWatchUrl } from "@/lib/youtube";
 import { useRouter } from "@/router";
 
@@ -22,7 +23,7 @@ import { useRouter } from "@/router";
 const MENU_CACHE_TTL_MS = 30_000;
 const MAX_MENU_CACHE = 100;
 const menuInfoCache = new Map<string, { info: TrackMenuInfo; expiresAt: number }>();
-api.onAccountChange(() => menuInfoCache.clear());
+api.onAccountSessionChange(() => menuInfoCache.clear());
 
 function cacheMenuInfo(videoId: string, info: TrackMenuInfo): void {
   if (menuInfoCache.has(videoId)) menuInfoCache.delete(videoId);
@@ -99,9 +100,8 @@ function itemProps(order: number, disabled: boolean, run: () => void, onDone: ()
  */
 export function TrackAccountItems({ track, info, order, onDone }: Props) {
   const connected = useAccountStatus()?.connected === true;
-  const library = connected ? (info?.library ?? null) : null;
+  const { library, disliked } = resolveTrackMenuTargets(info, connected);
   const loading = connected && info === null;
-  const disliked = connected && info?.disliked === true;
   return (
     <>
       <button
@@ -154,9 +154,7 @@ export function TrackGoItems({
   const router = useRouter();
   const connected = useAccountStatus()?.connected === true;
   const loading = info === null;
-  const albumId = info?.albumId ?? fallbackAlbumId ?? null;
-  const artistId = info?.artistId ?? fallbackArtistId ?? null;
-  const pin = connected ? (info?.pin ?? null) : null;
+  const { albumId, artistId, pin } = resolveTrackMenuTargets(info, connected, fallbackAlbumId, fallbackArtistId);
   const go = (kind: "album" | "artist", id: string | null) =>
     itemProps(
       order + (kind === "album" ? 1 : 2),

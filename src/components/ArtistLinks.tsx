@@ -4,13 +4,11 @@ import { musicHref, searchHref } from "@/lib/routes";
 import { MarqueeText } from "./MarqueeText";
 import pillLink from "./PillLink.module.css";
 
-type Props = {
+type LinksProps = {
   /** 사람 이름 하나씩(아티스트, 참여자, 크레딧) */
   names: readonly string[];
   /** 아티스트 화면이 있는 이름과 그 화면의 ID(곡 정보의 artistIds). 여기에 있는 이름은 그 화면으로, 없는 이름은 검색으로 잇는다. */
   ids?: Readonly<Record<string, string>>;
-  /** 이름이 없을 때 대신 보일 글자 */
-  fallback?: string;
 };
 
 /**
@@ -20,10 +18,9 @@ type Props = {
 export const ArtistLinks = memo(function ArtistLinks({
   names,
   ids,
-  fallback = "",
   skipTab = false,
-}: Props & { skipTab?: boolean }) {
-  if (names.length === 0) return <>{fallback}</>;
+}: LinksProps & { skipTab?: boolean }) {
+  if (names.length === 0) return null;
   return names.map((name, index) => (
     <Fragment key={name}>
       {index > 0 ? ", " : null}
@@ -43,7 +40,11 @@ export const ArtistLinks = memo(function ArtistLinks({
  * 곡의 아티스트 한 줄(재생 화면, 대화상자 머리줄). 자리보다 길면 줄바꿈하지 않고 옆으로 흐른다.
  * 줄바꿈하면 두 줄에 걸친 이름에 마우스를 올렸을 때 알약 배경이 엉뚱한 자리에 뜬다.
  */
-export const ArtistLine = memo(function ArtistLine({ names, ids, fallback = "" }: Props) {
+export const ArtistLine = memo(function ArtistLine({
+  names,
+  ids,
+  fallback = "",
+}: LinksProps & { /** 이름이 없을 때 대신 보일 글자 */ fallback?: string }) {
   if (names.length === 0) return <MarqueeText text={fallback} />;
   return (
     <MarqueeText text={names.join(", ")} copy={<ArtistLinks names={names} ids={ids} skipTab />}>

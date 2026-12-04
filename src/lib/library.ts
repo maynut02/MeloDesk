@@ -1,4 +1,5 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
+import { getAccountStatus } from "./account";
 import { api, apiErrorMessage } from "./api";
 import type { EditablePlaylist, MoveTarget, MusicCollection, PlaylistPrivacy } from "./music";
 import type { Track } from "./song";
@@ -10,7 +11,7 @@ import { showToast } from "./toast";
  * 계정의 것을 고칠 때마다 revision이 올라, 보관함과 플레이리스트 화면이 새로 받는다(useLoaded의 revision).
  */
 
-const likeListeners = new Set<() => void>();
+const likeListeners = new Map<string, Set<() => void>>();
 const revisionListeners = new Set<() => void>();
 const epochListeners = new Set<() => void>();
 /** 계정에서 받은 좋아요 표시한 곡 */
@@ -24,20 +25,25 @@ let liked = new Set<string>();
 let revision = 0;
 /** 계정을 연결하거나 해제한 횟수. 앞 계정에 보낸 요청의 답은 버리고, 기다리던 요청은 보내지 않는다. */
 let epoch = 0;
-/** 좋아요 요청이 가 있는 곡. 답이 오기 전에 또 누른 것은 받지 않는다. */
-const likeBusy = new Set<string>();
-let started = false;
+/** 좋아요/싫어요 요청이 가 있는 곡(videoId -> 요청 시점의 epoch). 계정 전환 시 즉시 비워 새 계정 조작을 막지 않는다. */
+const likeBusy = new Map<string, number>();
+let accountListenerStarted = false;
+let likesLoadedEpoch = -1;
+let likesInFlightEpoch = -1;
 
 function emit(targets: ReadonlySet<() => void>): void {
   for (const listener of targets) listener();
 }
 
-function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  if (a.size !== b.size) return false;
-  for (const id of a) {
-    if (!b.has(id)) return false;
-  }
-  return true;
+function notifyLikeKey(videoId: string): void {
+  const targets = likeListeners.get(videoId);
+  if (!targets) return;
+  for (const listener of targets) listener();
+}
+
+function notifyLikeKeys(videoIds: Iterable<string>): void {
+  if (likeListeners.size === 0) return;
+  for (const videoId of videoIds) notifyLikeKey(videoId);
 }
 
 function rebuildLikes(): void {
@@ -46,64 +52,99 @@ function rebuildLikes(): void {
     if (value) next.add(videoId);
     else next.delete(videoId);
   }
-  if (sameStringSet(liked, next)) return;
+  const prev = liked;
+  if (prev.size === next.size) {
+    let same = true;
+    for (const id of prev) {
+      if (!next.has(id)) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return;
+  }
   liked = next;
-  emit(likeListeners);
+  if (likeListeners.size === 0) return;
+  for (const [videoId, targets] of likeListeners) {
+    if (prev.has(videoId) !== next.has(videoId)) {
+      for (const listener of targets) listener();
+    }
+  }
+}
+
+function recomputeLikeKey(videoId: string): void {
+  const shouldBeLiked = toggled.has(videoId) ? toggled.get(videoId) === true : loaded.has(videoId);
+  const wasLiked = liked.has(videoId);
+  if (shouldBeLiked === wasLiked) return;
+  if (shouldBeLiked) liked.add(videoId);
+  else liked.delete(videoId);
+  notifyLikeKey(videoId);
 }
 
 function applyLikeToggle(videoId: string, value: boolean): void {
   toggled.set(videoId, value);
-  if (value) {
-    if (liked.has(videoId)) return;
-    liked.add(videoId);
-  } else {
-    if (!liked.has(videoId)) return;
-    liked.delete(videoId);
-  }
-  emit(likeListeners);
+  recomputeLikeKey(videoId);
 }
 
 function loadLikes(): void {
+  if (getAccountStatus()?.connected === false) return;
   const account = epoch;
+  if (likesLoadedEpoch === account || likesInFlightEpoch === account) return;
+  likesInFlightEpoch = account;
   api.likedIds().then(
     (ids) => {
+      if (likesInFlightEpoch === account) likesInFlightEpoch = -1;
       if (account !== epoch) return;
+      likesLoadedEpoch = account;
       loaded = new Set(ids);
       rebuildLikes();
     },
     // 계정을 연결하지 않았거나 받지 못했다. 하트는 빈 채로 둔다.
-    () => {},
+    () => {
+      if (likesInFlightEpoch === account) likesInFlightEpoch = -1;
+    },
   );
 }
 
-function ensureStarted(): void {
-  if (started) return;
-  started = true;
-  loadLikes();
-  // 계정을 연결하거나 해제하면 다른 계정의 보관함이다.
-  api.onAccountChange(() => {
+function ensureAccountListener(): void {
+  if (accountListenerStarted) return;
+  accountListenerStarted = true;
+  // 연결 상태나 계정 식별자가 실제로 바뀌었을 때만 epoch를 올려 프로필 정보 갱신만으로 화면이 재마운트되지 않게 한다.
+  api.onAccountSessionChange((status) => {
     epoch += 1;
+    likesLoadedEpoch = -1;
+    likesInFlightEpoch = -1;
+    likeBusy.clear();
     loaded.clear();
     toggled.clear();
-    const hadLikes = liked.size > 0;
-    liked.clear();
+    const prevLiked = liked;
+    liked = new Set();
     emit(epochListeners);
-    if (hadLikes) emit(likeListeners);
+    if (prevLiked.size > 0) notifyLikeKeys(prevLiked);
     changed();
-    loadLikes();
+    if (status.connected && likeListeners.size > 0) loadLikes();
   });
 }
 
-function subscribeLikes(listener: () => void): () => void {
-  ensureStarted();
-  likeListeners.add(listener);
+function subscribeLikeKey(videoId: string, listener: () => void): () => void {
+  ensureAccountListener();
+  loadLikes();
+  let targets = likeListeners.get(videoId);
+  if (!targets) {
+    targets = new Set();
+    likeListeners.set(videoId, targets);
+  }
+  targets.add(listener);
   return () => {
-    likeListeners.delete(listener);
+    const currentTargets = likeListeners.get(videoId);
+    if (!currentTargets) return;
+    currentTargets.delete(listener);
+    if (currentTargets.size === 0) likeListeners.delete(videoId);
   };
 }
 
 function subscribeRevision(listener: () => void): () => void {
-  ensureStarted();
+  ensureAccountListener();
   revisionListeners.add(listener);
   return () => {
     revisionListeners.delete(listener);
@@ -111,7 +152,7 @@ function subscribeRevision(listener: () => void): () => void {
 }
 
 function subscribeEpoch(listener: () => void): () => void {
-  ensureStarted();
+  ensureAccountListener();
   epochListeners.add(listener);
   return () => {
     epochListeners.delete(listener);
@@ -132,9 +173,10 @@ function changed(): void {
   emit(revisionListeners);
 }
 
-/** 그 곡에 좋아요를 눌렀는지. 이 곡의 boolean 스냅샷만 구독해 다른 곡을 좋아요해도 다시 그리지 않는다. */
+/** 그 곡에 좋아요를 눌렀는지. videoId별 키 구독으로 해당 곡의 하트만 다시 그린다. */
 export function useLiked(videoId: string): boolean {
-  return useSyncExternalStore(subscribeLikes, () => liked.has(videoId));
+  const subscribe = useCallback((listener: () => void) => subscribeLikeKey(videoId, listener), [videoId]);
+  return useSyncExternalStore(subscribe, () => liked.has(videoId));
 }
 
 /** 계정의 좋아요·플레이리스트를 고친 횟수. 값이 달라지면 보관함과 플레이리스트 화면을 새로 받는다. */
@@ -149,11 +191,14 @@ export function useAccountEpoch(): number {
 
 /** 좋아요를 켜거나 끈다. 하트는 바로 바뀌고, 계정에 적지 못했으면 되돌린 뒤 알린다. */
 export function toggleLike(track: Track): void {
+  ensureAccountListener();
   const { videoId } = track;
-  if (likeBusy.has(videoId)) return;
-  const next = !liked.has(videoId);
   const account = epoch;
-  likeBusy.add(videoId);
+  if (likeBusy.get(videoId) === account) return;
+  const hadPriorToggle = toggled.has(videoId);
+  const priorToggle = toggled.get(videoId);
+  const next = !liked.has(videoId);
+  likeBusy.set(videoId, account);
   applyLikeToggle(videoId, next);
   api
     .setLiked(videoId, next)
@@ -165,11 +210,15 @@ export function toggleLike(track: Track): void {
       },
       (error: unknown) => {
         if (account !== epoch) return;
-        applyLikeToggle(videoId, !next);
+        if (hadPriorToggle && priorToggle !== undefined) toggled.set(videoId, priorToggle);
+        else toggled.delete(videoId);
+        recomputeLikeKey(videoId);
         showToast(apiErrorMessage(error, "좋아요를 변경하지 못했습니다."));
       },
     )
-    .finally(() => likeBusy.delete(videoId));
+    .finally(() => {
+      if (likeBusy.get(videoId) === account) likeBusy.delete(videoId);
+    });
 }
 
 /** 앞서 보낸 플레이리스트 요청. 줄을 잇달아 옮기면 뒤의 것이 먼저 닿아 순서가 어긋날 수 있어, 하나가 끝난 뒤에 다음을 보낸다. */
@@ -177,6 +226,7 @@ let lastEdit: Promise<unknown> = Promise.resolve();
 
 /** 계정의 플레이리스트를 고치는 요청 하나. 실패하면 알리고 null을, 되면 답을 `value`에 담아 돌려준다(답이 없는 요청도 있다). */
 async function edit<T>(run: () => Promise<T>, fallback: string): Promise<{ value: T } | null> {
+  ensureAccountListener();
   const account = epoch;
   const request = lastEdit.then(() => {
     // 앞의 요청을 기다리는 사이 계정이 바뀌었으면 다른 계정에 적게 되므로 보내지 않는다.
@@ -186,9 +236,11 @@ async function edit<T>(run: () => Promise<T>, fallback: string): Promise<{ value
   lastEdit = request.catch(() => undefined);
   try {
     const value = await request;
+    if (account !== epoch) return null;
     changed();
     return { value };
   } catch (error) {
+    if (account !== epoch) return null;
     showToast(apiErrorMessage(error, fallback));
     return null;
   }
@@ -241,13 +293,16 @@ export async function movePlaylistTrack(id: string, videoId: string, target: Mov
 
 /** 싫어요를 켜거나 끈다. 켜면 YouTube가 그 곡의 좋아요를 거두므로 하트도 비운다. 계정에 적었는지를 돌려준다. */
 export async function setDisliked(track: Track, disliked: boolean): Promise<boolean> {
+  ensureAccountListener();
   const { videoId } = track;
+  const account = epoch;
   // 좋아요와 싫어요는 YouTube에서 같은 상태를 고친다. 같은 곡의 요청이 뒤섞이지 않게 하트와 같은 잠금을 쓴다.
-  if (likeBusy.has(videoId)) return false;
-  likeBusy.add(videoId);
-  const done = await edit(() => api.setDisliked(videoId, disliked), "싫어요를 변경하지 못했습니다.")
-    .finally(() => likeBusy.delete(videoId));
-  if (done === null) return false;
+  if (likeBusy.get(videoId) === account) return false;
+  likeBusy.set(videoId, account);
+  const done = await edit(() => api.setDisliked(videoId, disliked), "싫어요를 변경하지 못했습니다.").finally(() => {
+    if (likeBusy.get(videoId) === account) likeBusy.delete(videoId);
+  });
+  if (done === null || account !== epoch) return false;
   if (disliked && liked.has(videoId)) {
     applyLikeToggle(videoId, false);
   }

@@ -1,11 +1,9 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
+import { memo, useCallback, useId, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { Dialog, DialogFooter, DialogList } from "@/components/Dialog";
 import { api } from "@/lib/api";
 import { formatTime } from "@/lib/lyrics";
-import { markLyricsSaved } from "@/lib/lyricsPresence";
 import type { Song } from "@/lib/song";
-import { useNowPlaying } from "./nowPlayingContext";
-import { useDialogMounted, useSongWhileOpen } from "./useSongWhileOpen";
+import { useDialogMounted, useLyricsMutation, useSongWhileOpen } from "./useSongWhileOpen";
 import styles from "./TranslationDialog.module.css";
 
 type Props = { song: Song; open: boolean; onClose: () => void };
@@ -28,21 +26,11 @@ function TranslationDialogBody({ song: playing, open, onClose }: Props) {
 }
 
 function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void }) {
-  const { reload } = useNowPlaying();
-  // 저장 중에 창을 닫았다가 다시 열면 이 편집기는 새것으로 바뀐다. 늦게 끝난 옛 저장이 새 창을 닫지 않게 한다.
-  const mountedRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const { saving, error: saveError, run } = useLyricsMutation(song.videoId, { onDone: onSaved });
   const idPrefix = useId();
   const fieldsRef = useRef<(HTMLTextAreaElement | null)[]>([]);
   const initial = useMemo(() => song.lines.map((line) => (line.translation ?? "").trim()), [song.lines]);
   const [translations, setTranslations] = useState(() => song.lines.map((line) => line.translation ?? ""));
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
 
   // 창을 닫은 뒤에도 이 편집기는 남아 있다. 그사이 가사를 바꿔 줄 수가 줄었으면 넘치는 줄에는 처음 값이 없다.
   const changed = translations.some((text, index) => text.trim() !== (initial[index] ?? ""));
@@ -87,23 +75,15 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
   }, []);
 
   const save = async () => {
-    if (!changed || saving) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      await api.saveTranslations(
-        song.videoId,
-        translations.map((text) => text.trim()),
-      );
-      markLyricsSaved(song.videoId, true);
-      // 곡 데이터를 다시 받아 번역을 띄운다. 재생은 멈추지 않는다.
-      reload(song.videoId);
-      if (mountedRef.current) onSaved();
-    } catch (error) {
-      if (mountedRef.current) setSaveError(error instanceof Error ? error.message : "저장에 실패했습니다.");
-    } finally {
-      if (mountedRef.current) setSaving(false);
-    }
+    if (!changed) return;
+    await run(() =>
+      api
+        .saveTranslations(
+          song.videoId,
+          translations.map((text) => text.trim()),
+        )
+        .then(() => {}),
+    );
   };
 
   return (

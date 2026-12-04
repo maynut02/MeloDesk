@@ -64,7 +64,7 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-function getStatus(): AccountStatus | null {
+export function getAccountStatus(): AccountStatus | null {
   return current;
 }
 
@@ -74,5 +74,5 @@ function getStatus(): AccountStatus | null {
  * 모든 화면이 하나의 구독을 나눠 써, 화면을 옮겨 다녀도 중복 요청과 리스너를 만들지 않는다.
  */
 export function useAccountStatus(): AccountStatus | null {
-  return useSyncExternalStore(subscribe, getStatus);
+  return useSyncExternalStore(subscribe, getAccountStatus);
 }

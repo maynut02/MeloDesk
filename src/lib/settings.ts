@@ -126,10 +126,12 @@ function isAirPlayLatencyMs(value: unknown): value is AirPlayLatencyMs {
   );
 }
 
-function parseEqBands(value: unknown): EqBands {
+export function parseEqBands(value: unknown): EqBands {
   if (!Array.isArray(value) || value.length !== 5) return DEFAULT_EQ_BANDS;
   const nums = value.map((item) =>
-    typeof item === "number" && Number.isFinite(item) ? Math.max(-12, Math.min(12, Math.round(item * 2) / 2)) : null,
+    typeof item === "number" && Number.isFinite(item)
+      ? Math.max(-12, Math.min(12, Math.round(item * 2) / 2)) + 0
+      : null,
   );
   if (nums.some((n) => n === null)) return DEFAULT_EQ_BANDS;
   return [nums[0]!, nums[1]!, nums[2]!, nums[3]!, nums[4]!];
@@ -194,21 +196,23 @@ function sameEqBands(a: EqBands, b: EqBands): boolean {
 
 function updateSettings(patch: Partial<Settings>, debouncePersist = false): void {
   const previous = getSnapshot();
+  const normalizedPatch: Partial<Settings> =
+    patch.eqBands !== undefined ? { ...patch, eqBands: parseEqBands(patch.eqBands) } : patch;
   let changed = false;
-  if (patch.upNext !== undefined && patch.upNext !== previous.upNext) changed = true;
-  if (patch.audioQuality !== undefined && patch.audioQuality !== previous.audioQuality) changed = true;
-  if (patch.crossfadeSeconds !== undefined && patch.crossfadeSeconds !== previous.crossfadeSeconds) changed = true;
-  if (patch.normalize !== undefined && patch.normalize !== previous.normalize) changed = true;
-  if (patch.eqBands !== undefined && !sameEqBands(patch.eqBands, previous.eqBands)) changed = true;
-  if (patch.airplayLatencyMs !== undefined && patch.airplayLatencyMs !== previous.airplayLatencyMs) changed = true;
+  if (normalizedPatch.upNext !== undefined && normalizedPatch.upNext !== previous.upNext) changed = true;
+  if (normalizedPatch.audioQuality !== undefined && normalizedPatch.audioQuality !== previous.audioQuality) changed = true;
+  if (normalizedPatch.crossfadeSeconds !== undefined && normalizedPatch.crossfadeSeconds !== previous.crossfadeSeconds) changed = true;
+  if (normalizedPatch.normalize !== undefined && normalizedPatch.normalize !== previous.normalize) changed = true;
+  if (normalizedPatch.eqBands !== undefined && !sameEqBands(normalizedPatch.eqBands, previous.eqBands)) changed = true;
+  if (normalizedPatch.airplayLatencyMs !== undefined && normalizedPatch.airplayLatencyMs !== previous.airplayLatencyMs) changed = true;
   if (
-    patch.sidePanels !== undefined &&
-    (patch.sidePanels.nav !== previous.sidePanels.nav || patch.sidePanels.queue !== previous.sidePanels.queue)
+    normalizedPatch.sidePanels !== undefined &&
+    (normalizedPatch.sidePanels.nav !== previous.sidePanels.nav || normalizedPatch.sidePanels.queue !== previous.sidePanels.queue)
   ) {
     changed = true;
   }
   if (!changed) return;
-  current = { ...previous, ...patch };
+  current = { ...previous, ...normalizedPatch };
   saveDirty = true;
   if (debouncePersist && typeof window !== "undefined") {
     ensureFlushListeners();
@@ -232,6 +236,7 @@ export function getAudioQuality(): AudioQuality {
 
 /** 오디오 품질을 저장한다. */
 export function setAudioQuality(audioQuality: AudioQuality): void {
+  if (!isAudioQuality(audioQuality)) return;
   updateSettings({ audioQuality });
 }
 
@@ -242,11 +247,13 @@ export function getCrossfadeSeconds(): CrossfadeSeconds {
 
 /** 크로스페이드 시간(초)을 저장한다. */
 export function setCrossfadeSeconds(crossfadeSeconds: CrossfadeSeconds): void {
+  if (!isCrossfadeSeconds(crossfadeSeconds)) return;
   updateSettings({ crossfadeSeconds });
 }
 
 /** 옆 패널 하나를 펼치거나 접는다. */
 export function toggleSidePanel(panel: SidePanel): void {
+  if (panel !== "nav" && panel !== "queue") return;
   const { sidePanels } = getSnapshot();
   updateSettings({ sidePanels: { ...sidePanels, [panel]: !sidePanels[panel] } });
 }
@@ -276,6 +283,7 @@ export function getNormalize(): boolean {
 }
 
 export function setNormalize(normalize: boolean): void {
+  if (typeof normalize !== "boolean") return;
   updateSettings({ normalize });
 }
 
@@ -288,7 +296,7 @@ export function getEqBands(): EqBands {
 }
 
 export function setEqBands(eqBands: EqBands): void {
-  updateSettings({ eqBands }, true);
+  updateSettings({ eqBands: parseEqBands(eqBands) }, true);
 }
 
 export function useEqBands(): EqBands {
@@ -300,6 +308,7 @@ export function getAirPlayLatencyMs(): AirPlayLatencyMs {
 }
 
 export function setAirPlayLatencyMs(airplayLatencyMs: AirPlayLatencyMs): void {
+  if (!isAirPlayLatencyMs(airplayLatencyMs)) return;
   updateSettings({ airplayLatencyMs });
 }
 

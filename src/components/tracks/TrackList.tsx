@@ -11,7 +11,6 @@ import {
   type MouseEvent,
   type PointerEvent,
 } from "react";
-import { flushSync } from "react-dom";
 import button from "@/components/Button.module.css";
 import { MoreHorizontalIcon } from "@/components/icons";
 import { MarqueeText, useRowFlow } from "@/components/MarqueeText";
@@ -20,33 +19,26 @@ import { usePlayingState, useQueue } from "@/components/player/nowPlayingContext
 import type { MenuOrigin } from "@/components/topbar/floatingPlace";
 import { prefersReducedMotion } from "@/lib/motion";
 import { trackMeta, type RankTrend, type Track } from "@/lib/song";
+import {
+  computeVirtualWindowFromMetrics,
+  INITIAL_VISIBLE_ROWS,
+  initialWindowFor,
+  OVERSCAN_ROWS,
+  VIRTUAL_THRESHOLD,
+  type VirtualWindow,
+} from "@/lib/virtualWindow";
 import { smallThumbnailUrl } from "@/lib/youtube";
 import styles from "./TrackList.module.css";
 
-/** 이 줄 수를 넘으면 스크롤 칸 기준으로 보이는 구간(±OVERSCAN_ROWS)만 DOM에 올린다. */
-const VIRTUAL_THRESHOLD = 80;
-const OVERSCAN_ROWS = 10;
-const INITIAL_VISIBLE_ROWS = 24;
 const FLIP_EASE = "cubic-bezier(0.23, 1, 0.32, 1)";
 const DROP_FLIP_MS = 220;
 const SHIFT_FLIP_MS = 200;
-
-type VirtualWindow = { start: number; end: number };
 
 function estimateRowStride(compact: boolean): number {
   const rem = typeof window !== "undefined" ? parseFloat(getComputedStyle(document.documentElement).fontSize) || 16 : 16;
   const dpr = typeof window !== "undefined" && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
   const rowGap = Math.max(1, Math.floor(dpr)) / dpr;
   return (compact ? 4 : 4.5) * rem + rowGap;
-}
-
-function initialWindowFor(count: number, activeIndex: number): VirtualWindow {
-  if (activeIndex >= 0 && activeIndex < count) {
-    const start = Math.max(0, activeIndex - 1 - OVERSCAN_ROWS);
-    const end = Math.min(count, activeIndex + INITIAL_VISIBLE_ROWS + OVERSCAN_ROWS);
-    return { start, end };
-  }
-  return { start: 0, end: Math.min(count, INITIAL_VISIBLE_ROWS + OVERSCAN_ROWS) };
 }
 
 function computeVirtualWindow(
@@ -66,12 +58,7 @@ function computeVirtualWindow(
     scaleY = rawScaleY > 0.01 ? rawScaleY : 1;
   }
   const viewTop = (scrollerRect.top - listRect.top) / scaleY;
-  const viewBottom = viewTop + scroller.clientHeight;
-  const rawStart = Math.floor(viewTop / stride) - OVERSCAN_ROWS;
-  const rawEnd = Math.ceil(viewBottom / stride) + OVERSCAN_ROWS;
-  const start = Math.max(0, Math.min(count, rawStart));
-  const end = Math.max(start, Math.min(count, rawEnd));
-  return { start, end };
+  return computeVirtualWindowFromMetrics(count, stride, viewTop, scroller.clientHeight);
 }
 
 type Props = {
@@ -88,6 +75,8 @@ type Props = {
   compact?: boolean;
   /** 차트(Top 100 등)처럼 곡 왼쪽에 1부터 시작하는 순위 번호를 표시할지 */
   numbered?: boolean;
+  /** 값이 바뀔 때 현재 곡 기준으로 가상화 창을 다시 맞춘다(패널 재열기 시 스크롤이 멀어져 있을 때). */
+  recenterKey?: number;
 };
 
 /**
@@ -117,11 +106,11 @@ const TrackListInner = memo(function TrackListInner({
   onMenu,
   compact = false,
   numbered = false,
+  recenterKey = 0,
   activeQueueIndex,
 }: Props & { activeQueueIndex: number }) {
   const listRef = useRef<HTMLOListElement>(null);
-  const [dragUnvirtualized, setDragUnvirtualized] = useState(false);
-  const shouldVirtualize = tracks.length > VIRTUAL_THRESHOLD && !dragUnvirtualized;
+  const shouldVirtualize = tracks.length > VIRTUAL_THRESHOLD;
 
   // 같은 곡(videoId)이 한 플레이리스트에 여러 번 담겨도 React 키 충돌이 나지 않도록 등장 횟수를 붙인다.
   const rowKeys = useMemo(() => {
@@ -136,13 +125,24 @@ const TrackListInner = memo(function TrackListInner({
   const [stride, setStride] = useState(() => estimateRowStride(compact));
   const [win, setWin] = useState<VirtualWindow>(() => initialWindowFor(tracks.length, activeQueueIndex));
   const [trackedQueueIndex, setTrackedQueueIndex] = useState(activeQueueIndex);
+  const [trackedRecenterKey, setTrackedRecenterKey] = useState(recenterKey);
+  const [trackedCount, setTrackedCount] = useState(tracks.length);
 
-  // 현재 재생목록(compact)에서 곡이 멀리 건너뛰면 QueuePanel의 자동 스크롤 effect가 li[aria-current="true"]와
-  // 직전 줄을 바로 찾을 수 있도록 렌더 단계에서 창을 맞춘다.
-  if (shouldVirtualize && activeQueueIndex !== trackedQueueIndex) {
-    setTrackedQueueIndex(activeQueueIndex);
-    if (activeQueueIndex >= 0 && (activeQueueIndex <= win.start || activeQueueIndex >= win.end)) {
+  // 현재 재생목록(compact)에서 곡이 멀리 건너뛰거나 패널이 다시 열리면 QueuePanel의 자동 스크롤 effect가
+  // li[aria-current="true"]와 직전 줄을 바로 찾을 수 있도록 렌더 단계에서 창을 맞춘다.
+  if (shouldVirtualize && (activeQueueIndex !== trackedQueueIndex || recenterKey !== trackedRecenterKey)) {
+    if (activeQueueIndex !== trackedQueueIndex) setTrackedQueueIndex(activeQueueIndex);
+    if (recenterKey !== trackedRecenterKey) setTrackedRecenterKey(recenterKey);
+    const missingPrev = activeQueueIndex > 0 && activeQueueIndex <= win.start;
+    if (activeQueueIndex >= 0 && (missingPrev || activeQueueIndex < win.start || activeQueueIndex >= win.end)) {
       setWin(initialWindowFor(tracks.length, activeQueueIndex));
+    }
+  }
+  if (shouldVirtualize && tracks.length !== trackedCount) {
+    setTrackedCount(tracks.length);
+    if (win.start >= tracks.length) {
+      const nextStart = Math.max(0, tracks.length - INITIAL_VISIBLE_ROWS - OVERSCAN_ROWS);
+      setWin({ start: nextStart, end: tracks.length });
     }
   }
 
@@ -210,7 +210,7 @@ const TrackListInner = memo(function TrackListInner({
     };
   }, [shouldVirtualize, tracks.length, compact]);
 
-  const reorder = useReorder(listRef, tracks, rowKeys, onMove, shouldVirtualize, setDragUnvirtualized);
+  const reorder = useReorder(listRef, tracks, rowKeys, onMove, shouldVirtualize, virtualStateRef);
   const { dragging, consumeFlip } = reorder;
 
   // 드롭·키보드 재정렬·행 삭제 후 남은 줄이 제자리로 부드럽게 안착하도록 WAAPI FLIP을 적용한다.
@@ -349,10 +349,41 @@ const TrackListInner = memo(function TrackListInner({
   };
 
   const count = tracks.length;
-  const start = shouldVirtualize ? Math.min(win.start, count) : 0;
-  const end = shouldVirtualize ? Math.min(Math.max(win.end, start), count) : count;
-  const topSpacer = shouldVirtualize ? start * stride : 0;
-  const bottomSpacer = shouldVirtualize ? (count - end) * stride : 0;
+  let start = shouldVirtualize ? Math.min(win.start, count) : 0;
+  let end = shouldVirtualize ? Math.min(Math.max(win.end, start), count) : count;
+  if (shouldVirtualize && count > 0 && start >= end) {
+    start = Math.max(0, count - INITIAL_VISIBLE_ROWS - OVERSCAN_ROWS);
+    end = count;
+  }
+  const draggedIndex = reorder.draggedIndex;
+  const pinAbove = shouldVirtualize && draggedIndex >= 0 && draggedIndex < start;
+  const pinBelow = shouldVirtualize && draggedIndex >= end && draggedIndex < count;
+  const topSpacer = shouldVirtualize ? (pinAbove ? draggedIndex : start) * stride : 0;
+  const topGapSpacer = pinAbove ? (start - draggedIndex - 1) * stride : 0;
+  const bottomGapSpacer = pinBelow ? (draggedIndex - end) * stride : 0;
+  const bottomSpacer = shouldVirtualize ? (count - (pinBelow ? draggedIndex + 1 : end)) * stride : 0;
+
+  const renderRow = (index: number) => {
+    const track = tracks[index];
+    const rowKey = rowKeys[index];
+    return (
+      <Row
+        key={rowKey}
+        rowKey={rowKey}
+        track={track}
+        index={index}
+        totalCount={shouldVirtualize ? count : undefined}
+        rank={numbered ? (track.rank ?? index + 1) : undefined}
+        rankTrend={numbered ? track.rankTrend : undefined}
+        style={reorder.rowStyle(index)}
+        dragged={draggedIndex === index}
+        reorderable={reorderable}
+        onPlay={handlePlay}
+        onMenu={hasMenu ? handleMenu : undefined}
+        isDragging={reorder.isDragging}
+      />
+    );
+  };
 
   return (
     <div className={styles.box}>
@@ -365,29 +396,13 @@ const TrackListInner = memo(function TrackListInner({
         onKeyDown={onKeyDown}
         {...(reorderable ? reorder.listDragProps : undefined)}
       >
-        {topSpacer > 0 ? <li aria-hidden="true" className={styles.spacer} style={{ height: topSpacer }} /> : null}
-        {tracks.slice(start, end).map((track, offset) => {
-          const index = start + offset;
-          const rowKey = rowKeys[index];
-          return (
-            <Row
-              key={rowKey}
-              rowKey={rowKey}
-              track={track}
-              index={index}
-              totalCount={shouldVirtualize ? count : undefined}
-              rank={numbered ? (track.rank ?? index + 1) : undefined}
-              rankTrend={numbered ? track.rankTrend : undefined}
-              style={reorder.rowStyle(index)}
-              dragged={reorder.draggedIndex === index}
-              reorderable={reorderable}
-              onPlay={handlePlay}
-              onMenu={hasMenu ? handleMenu : undefined}
-              isDragging={reorder.isDragging}
-            />
-          );
-        })}
-        {bottomSpacer > 0 ? <li aria-hidden="true" className={styles.spacer} style={{ height: bottomSpacer }} /> : null}
+        {topSpacer > 0 ? <li key="__spacer-top" aria-hidden="true" className={styles.spacer} style={{ height: topSpacer }} /> : null}
+        {pinAbove ? renderRow(draggedIndex) : null}
+        {topGapSpacer > 0 ? <li key="__spacer-top-gap" aria-hidden="true" className={styles.spacer} style={{ height: topGapSpacer }} /> : null}
+        {tracks.slice(start, end).map((_, offset) => renderRow(start + offset))}
+        {bottomGapSpacer > 0 ? <li key="__spacer-bottom-gap" aria-hidden="true" className={styles.spacer} style={{ height: bottomGapSpacer }} /> : null}
+        {pinBelow ? renderRow(draggedIndex) : null}
+        {bottomSpacer > 0 ? <li key="__spacer-bottom" aria-hidden="true" className={styles.spacer} style={{ height: bottomSpacer }} /> : null}
       </ol>
       {/* 키보드로 순서를 바꾸면 화면을 읽는 프로그램에 새 자리를 알린다. */}
       <p className={styles.announce} role="status">
@@ -541,6 +556,10 @@ type Pending = {
   timer: number | null;
 };
 
+type DragGeometry =
+  | { kind: "dom"; rows: readonly DOMRect[] }
+  | { kind: "virtual"; count: number; stride: number; rowHeight: number };
+
 type DragSession = {
   pointerId: number;
   /** 끄는 곡. 끄는 사이 목록이 바뀌어 그 자리에 다른 곡이 왔는지 본다. */
@@ -552,10 +571,10 @@ type DragSession = {
   startY: number;
   lastY: number;
   /**
-   * 끌기 시작한 순간 줄들의 자리(화면 좌표). 끄는 줄이 어느 줄을 지나쳤는지, 어디까지 갈 수 있는지를 여기서 센다.
-   * 줄 높이가 서로 달라도 된다(현재 재생목록은 지금 곡의 줄 위아래를 띄운다).
+   * 짧은 목록(<= 80)은 실측 DOMRect 배열을, 가상화 목록(> 80)은 고정 줄 간격(stride) 기반 O(1) 기하를 써
+   * 드래그 시작 시 전체 언버추얼라이즈(`flushSync`)와 N회 `getBoundingClientRect()`를 없앤다.
    */
-  rows: readonly DOMRect[];
+  geometry: DragGeometry;
   /** 끄는 줄이 차지하던 높이(위아래 바깥 여백 포함). 지나친 줄들이 이만큼 비켜난다. */
   span: number;
   /** 목록을 스크롤하는 칸(패널 안의 목록, 페이지). 끄는 동안 가장자리에 가면 이 칸을 스크롤한다. */
@@ -631,7 +650,7 @@ function useReorder(
   rowKeys: readonly string[],
   onMove: ((from: number, to: number) => void) | undefined,
   virtualized: boolean,
-  setDragUnvirtualized: (active: boolean) => void,
+  virtualStateRef: { readonly current: { count: number; stride: number; win: VirtualWindow } },
 ) {
   const [dragState, setDrag] = useState<Drag | null>(null);
   // 끄는 사이 목록이 바뀌어(다른 탭에서 고침) 그 자리에 다른 곡이 왔으면 끌기를 없던 일로 한다.
@@ -643,19 +662,16 @@ function useReorder(
   const rowKeysRef = useRef(rowKeys);
   const onMoveRef = useRef(onMove);
   const virtualizedRef = useRef(virtualized);
-  const setUnvirtualizedRef = useRef(setDragUnvirtualized);
   useLayoutEffect(() => {
     tracksRef.current = tracks;
     rowKeysRef.current = rowKeys;
     onMoveRef.current = onMove;
     virtualizedRef.current = virtualized;
-    setUnvirtualizedRef.current = setDragUnvirtualized;
     const session = sessionRef.current;
     if (session && tracks[session.from]?.videoId !== session.videoId) {
       cancelAnimationFrame(session.frame);
       session.row.style.transform = "";
       sessionRef.current = null;
-      setUnvirtualizedRef.current(false);
     }
   });
   /** 끌기를 끝낸 뒤 이 시각까지 따라오는 클릭(줄 재생)을 한 번 무시한다. 터치는 놓은 뒤 클릭이 조금 늦게 올 수 있다. */
@@ -671,7 +687,6 @@ function useReorder(
       session.row.style.transform = "";
       sessionRef.current = null;
       setDrag(null);
-      setUnvirtualizedRef.current(false);
     },
     [],
   );
@@ -705,18 +720,39 @@ function useReorder(
   const listDragProps = useMemo<ListDragProps>(() => {
     /** 지금 손가락 위치에서 끄는 줄이 움직인 거리. 목록 밖으로는 나가지 않는다. */
     const offsetOf = (session: DragSession) => {
-      const own = session.rows[session.from];
-      const first = session.rows[0];
-      const last = session.rows.at(-1);
-      if (!own || !first || !last) return 0;
       const scrolled = (session.scroller?.scrollTop ?? 0) - session.startScroll;
       const offset = session.lastY - session.startY + scrolled;
+      const geo = session.geometry;
+      if (geo.kind === "virtual") {
+        const minOffset = -session.from * geo.stride;
+        const maxOffset = Math.max(0, geo.count - 1 - session.from) * geo.stride;
+        return Math.min(Math.max(offset, minOffset), maxOffset);
+      }
+      const own = geo.rows[session.from];
+      const first = geo.rows[0];
+      const last = geo.rows.at(-1);
+      if (!own || !first || !last) return 0;
       return Math.min(Math.max(offset, first.top - own.top), last.bottom - own.bottom);
     };
 
     /** offset만큼 움직인 끄는 줄이 놓일 자리. 끄는 줄의 앞쪽 끝이 이웃 줄의 가운데를 넘으면 그 줄과 자리를 바꾼다. */
     const targetOf = (session: DragSession, offset: number) => {
-      const { rows, from } = session;
+      const geo = session.geometry;
+      const { from } = session;
+      if (geo.kind === "virtual") {
+        if (geo.stride <= 0 || geo.count <= 0) return from;
+        const half = geo.rowHeight / 2;
+        if (offset > 0) {
+          const steps = Math.ceil((offset + half) / geo.stride) - 1;
+          return Math.min(geo.count - 1, Math.max(from, from + steps));
+        }
+        if (offset < 0) {
+          const steps = Math.ceil((-offset + half) / geo.stride) - 1;
+          return Math.max(0, Math.min(from, from - steps));
+        }
+        return from;
+      }
+      const { rows } = geo;
       const own = rows[from];
       if (!own) return from;
       // 목록 끝을 넘은 자리는 NaN이라 어떤 비교도 거짓이 되어 거기서 멈춘다.
@@ -732,6 +768,10 @@ function useReorder(
 
     const paint = (session: DragSession) => {
       const offset = offsetOf(session);
+      if (!session.row.isConnected && listRef.current) {
+        const found = listRef.current.querySelector<HTMLLIElement>(`li[data-index="${session.from}"]`);
+        if (found) session.row = found;
+      }
       session.row.style.transform = `translate3d(0, ${offset}px, 0)`;
       const to = targetOf(session, offset);
       if (session.lastTo !== to) {
@@ -773,42 +813,34 @@ function useReorder(
       pendingRef.current = null;
     };
 
-    /** 누르고 있던 줄을 끌기 시작한다. 가상화 상태였다면 전체 줄을 동기 마운트해 드래그·자동 스크롤을 매끄럽게 유지한다. */
+    /** 누르고 있던 줄을 끌기 시작한다. 가상화 목록에서도 언버추얼라이즈 없이 O(1) 고정 줄 간격 기하로 드래그한다. */
     const begin = (pending: Pending, clientY: number) => {
       dropPending();
       const list = listRef.current;
       const { row, index } = pending;
       if (!list) return;
-      const scroller = scrollParent(list);
-      let unvirtualizedNow = false;
-      if (virtualizedRef.current) {
-        const beforeTop = row.getBoundingClientRect().top;
-        flushSync(() => setUnvirtualizedRef.current(true));
-        unvirtualizedNow = true;
-        if (scroller) {
-          const delta = row.getBoundingClientRect().top - beforeTop;
-          if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
-        }
-      }
-      // 길게 누르기를 기다리는 사이 목록이 바뀌어 그 줄이 그 자리에 없으면 그만둔다.
-      if (list.children[index] !== row) {
-        if (unvirtualizedNow) setUnvirtualizedRef.current(false);
-        return;
-      }
+      // 길게 누르기를 기다리는 사이 목록이 바뀌어 그 줄이 사라졌으면 그만둔다.
+      if (row.parentElement !== list || tracksRef.current[index]?.videoId !== pending.videoId) return;
       const margins = getComputedStyle(row);
       const span = row.offsetHeight + parseFloat(margins.marginTop) + parseFloat(margins.marginBottom);
-      if (!(span > 0)) {
-        if (unvirtualizedNow) setUnvirtualizedRef.current(false);
-        return;
-      }
+      if (!(span > 0)) return;
       try {
-        row.setPointerCapture(pending.pointerId);
+        list.setPointerCapture(pending.pointerId);
       } catch {
         // 그사이 손을 뗐다(놓는 신호를 받지 못했다).
-        if (unvirtualizedNow) setUnvirtualizedRef.current(false);
         return;
       }
       window.getSelection()?.removeAllRanges();
+      const scroller = scrollParent(list);
+      let geometry: DragGeometry;
+      if (virtualizedRef.current) {
+        const measuredStride = virtualStateRef.current.stride;
+        const rowHeight = row.getBoundingClientRect().height || span;
+        const effectiveStride = Number.isFinite(measuredStride) && measuredStride > 0 ? measuredStride : span;
+        geometry = { kind: "virtual", count: tracksRef.current.length, stride: effectiveStride, rowHeight };
+      } else {
+        geometry = { kind: "dom", rows: [...list.children].map((child) => child.getBoundingClientRect()) };
+      }
       const session: DragSession = {
         pointerId: pending.pointerId,
         videoId: pending.videoId,
@@ -818,7 +850,7 @@ function useReorder(
         lastTo: -1,
         startY: pending.startY,
         lastY: clientY,
-        rows: [...list.children].map((child) => child.getBoundingClientRect()),
+        geometry,
         span,
         scroller,
         scrollerRect: scroller ? scroller.getBoundingClientRect() : null,
@@ -848,7 +880,6 @@ function useReorder(
       }
       session.row.style.transform = "";
       setDrag(null);
-      setUnvirtualizedRef.current(false);
       suppressClickUntilRef.current = performance.now() + CLICK_AFTER_DRAG_MS;
       if (commit && to !== session.from && tracksRef.current[session.from]?.videoId === session.videoId) {
         onMoveRef.current?.(session.from, to);
@@ -879,7 +910,6 @@ function useReorder(
           cancelAnimationFrame(unfinished.frame);
           unfinished.row.style.transform = "";
           sessionRef.current = null;
-          setUnvirtualizedRef.current(false);
         }
         const pending: Pending = {
           pointerId: event.pointerId,
@@ -932,7 +962,7 @@ function useReorder(
         event.preventDefault();
       },
     };
-  }, [listRef]);
+  }, [listRef, virtualStateRef]);
 
   /** from번째 줄을 to번째로 옮긴다(Alt+위아래 화살표). 목록 밖이면 아무 일도 없다. */
   const moveByKey = (from: number, to: number) => {

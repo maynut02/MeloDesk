@@ -12,14 +12,14 @@ const QUEUE_DIVIDER_REM = 2;
 const QUEUE_VIEWPORT_REM = 18;
 const QUEUE_OVERSCAN_ROWS = 6;
 
-type QueueMetrics = {
+export type QueueMetrics = {
   rowBase: number;
   rowStride: number;
   dividerHeight: number;
   viewportHeight: number;
 };
 
-type QueueWindow = {
+export type QueueWindow = {
   tStart: number;
   tEnd: number;
   showDivider: boolean;
@@ -52,40 +52,50 @@ function sectionHeightPx(count: number, metrics: QueueMetrics): number {
   return count <= 0 ? 0 : metrics.rowBase + (count - 1) * metrics.rowStride;
 }
 
-function computeQueueWindow(
+export function computeQueueWindow(
   trackCount: number,
   upcomingCount: number,
   scrollTop: number,
   metrics: QueueMetrics,
 ): QueueWindow {
-  const hasUpcoming = upcomingCount > 0;
-  const tracksHeight = sectionHeightPx(trackCount, metrics);
+  const safeTracks = Number.isFinite(trackCount) && trackCount > 0 ? Math.floor(trackCount) : 0;
+  const safeUpcoming = Number.isFinite(upcomingCount) && upcomingCount > 0 ? Math.floor(upcomingCount) : 0;
+  const rowStride = Number.isFinite(metrics.rowStride) && metrics.rowStride > 0 ? metrics.rowStride : 1;
+  const rowBase = Number.isFinite(metrics.rowBase) && metrics.rowBase > 0 ? Math.min(metrics.rowBase, rowStride) : rowStride;
+  const dividerHeight = Number.isFinite(metrics.dividerHeight) && metrics.dividerHeight >= 0 ? metrics.dividerHeight : 0;
+  const viewportHeight =
+    Number.isFinite(metrics.viewportHeight) && metrics.viewportHeight > 0 ? metrics.viewportHeight : rowStride;
+  const safeMetrics: QueueMetrics = { rowBase, rowStride, dividerHeight, viewportHeight };
+
+  const hasUpcoming = safeUpcoming > 0;
+  const tracksHeight = sectionHeightPx(safeTracks, safeMetrics);
   const dividerTop = tracksHeight;
-  const upcomingTop = tracksHeight + (hasUpcoming ? metrics.dividerHeight : 0);
-  const upcomingHeight = sectionHeightPx(upcomingCount, metrics);
+  const upcomingTop = tracksHeight + (hasUpcoming ? safeMetrics.dividerHeight : 0);
+  const upcomingHeight = sectionHeightPx(safeUpcoming, safeMetrics);
   const totalHeight = upcomingTop + upcomingHeight;
 
   if (totalHeight <= 0) {
     return { tStart: 0, tEnd: 0, showDivider: false, uStart: 0, uEnd: 0, paddingTop: 0, paddingBottom: 0 };
   }
 
-  const maxScroll = Math.max(0, totalHeight - metrics.viewportHeight);
-  const viewTop = Math.max(0, Math.min(scrollTop, maxScroll));
-  const overscanPx = QUEUE_OVERSCAN_ROWS * metrics.rowStride;
+  const safeScrollTop = Number.isFinite(scrollTop) ? scrollTop : 0;
+  const maxScroll = Math.max(0, totalHeight - safeMetrics.viewportHeight);
+  const viewTop = Math.max(0, Math.min(safeScrollTop, maxScroll));
+  const overscanPx = QUEUE_OVERSCAN_ROWS * safeMetrics.rowStride;
   const winTop = Math.max(0, viewTop - overscanPx);
-  const winBottom = Math.min(totalHeight, viewTop + metrics.viewportHeight + overscanPx);
+  const winBottom = Math.min(totalHeight, viewTop + safeMetrics.viewportHeight + overscanPx);
 
   let tStart = 0;
   let tEnd = 0;
-  if (trackCount > 0 && winTop < tracksHeight && winBottom > 0) {
+  if (safeTracks > 0 && winTop < tracksHeight && winBottom > 0) {
     tStart =
-      winTop < metrics.rowBase
+      winTop < safeMetrics.rowBase
         ? 0
-        : Math.min(trackCount - 1, 1 + Math.floor((winTop - metrics.rowBase) / metrics.rowStride));
+        : Math.min(safeTracks - 1, 1 + Math.floor((winTop - safeMetrics.rowBase) / safeMetrics.rowStride));
     tEnd =
-      winBottom <= metrics.rowBase
+      winBottom <= safeMetrics.rowBase
         ? 1
-        : Math.min(trackCount, 1 + Math.ceil((winBottom - metrics.rowBase) / metrics.rowStride));
+        : Math.min(safeTracks, 1 + Math.ceil((winBottom - safeMetrics.rowBase) / safeMetrics.rowStride));
   }
 
   const showDivider = hasUpcoming && winTop < upcomingTop && winBottom > dividerTop;
@@ -97,32 +107,32 @@ function computeQueueWindow(
     const uWinBottom = winBottom - upcomingTop;
     if (uWinTop < upcomingHeight && uWinBottom > 0) {
       uStart =
-        uWinTop < metrics.rowBase
+        uWinTop < safeMetrics.rowBase
           ? 0
-          : Math.min(upcomingCount - 1, 1 + Math.floor((uWinTop - metrics.rowBase) / metrics.rowStride));
+          : Math.min(safeUpcoming - 1, 1 + Math.floor((uWinTop - safeMetrics.rowBase) / safeMetrics.rowStride));
       uEnd =
-        uWinBottom <= metrics.rowBase
+        uWinBottom <= safeMetrics.rowBase
           ? 1
-          : Math.min(upcomingCount, 1 + Math.ceil((uWinBottom - metrics.rowBase) / metrics.rowStride));
+          : Math.min(safeUpcoming, 1 + Math.ceil((uWinBottom - safeMetrics.rowBase) / safeMetrics.rowStride));
     }
   }
 
   const paddingTop =
     tEnd > tStart
-      ? trackOffsetPx(tStart, metrics)
+      ? trackOffsetPx(tStart, safeMetrics)
       : showDivider
         ? dividerTop
         : uEnd > uStart
-          ? upcomingTop + trackOffsetPx(uStart, metrics)
+          ? upcomingTop + trackOffsetPx(uStart, safeMetrics)
           : 0;
 
   const renderedBottom =
     uEnd > uStart
-      ? upcomingTop + sectionHeightPx(uEnd, metrics)
+      ? upcomingTop + sectionHeightPx(uEnd, safeMetrics)
       : showDivider
         ? upcomingTop
         : tEnd > tStart
-          ? sectionHeightPx(tEnd, metrics)
+          ? sectionHeightPx(tEnd, safeMetrics)
           : 0;
 
   const paddingBottom = Math.max(0, totalHeight - renderedBottom);
@@ -276,23 +286,26 @@ export const QueueList = memo(function QueueList({
     let rafId = 0;
 
     const calibrate = () => {
+      if (scroller.clientHeight <= 0 || scroller.offsetHeight <= 0) return;
       const style = getComputedStyle(scroller);
       const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
       const viewportHeight = Math.max(1, scroller.clientHeight - padY);
-      const rawScaleY =
-        scroller.offsetHeight > 0 ? scroller.getBoundingClientRect().height / scroller.offsetHeight : 1;
+      const rawScaleY = scroller.getBoundingClientRect().height / scroller.offsetHeight;
       const scaleY = rawScaleY > 0.01 ? rawScaleY : 1;
-      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
       const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
       const rowGap = Math.max(1, Math.floor(dpr)) / dpr;
       const baseEl = scroller.querySelector<HTMLLIElement>("li:not([data-sep])");
       const sepEl = scroller.querySelector<HTMLLIElement>("li[data-sep]");
       const divEl = scroller.querySelector<HTMLDivElement>("[data-queue-divider]");
       setMetrics((prev) => {
-        const nextBase = baseEl ? baseEl.getBoundingClientRect().height / scaleY : QUEUE_ROW_BASE_REM * rem;
-        const measuredStride = sepEl ? sepEl.getBoundingClientRect().height / scaleY : nextBase + rowGap;
+        const nextBase = baseEl ? baseEl.getBoundingClientRect().height / scaleY : prev.rowBase;
+        const measuredStride = sepEl
+          ? sepEl.getBoundingClientRect().height / scaleY
+          : baseEl
+            ? nextBase + rowGap
+            : prev.rowStride;
         const nextStride = Math.max(nextBase, measuredStride);
-        const nextDiv = divEl ? divEl.getBoundingClientRect().height / scaleY : QUEUE_DIVIDER_REM * rem;
+        const nextDiv = divEl ? divEl.getBoundingClientRect().height / scaleY : prev.dividerHeight;
         if (
           Math.abs(nextBase - prev.rowBase) < 0.05 &&
           Math.abs(nextStride - prev.rowStride) < 0.05 &&

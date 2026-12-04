@@ -1,71 +1,7 @@
-/*
- * 가져올 곳 고르기: 같은 너비의 알약 탭 여럿(--tab-count개, 고른 탭은 --tab-index번째. LyricsDialog가 넣는다).
- * 고른 탭 뒤의 밝은 알약(.indicator)은 GPU transform(translateX)만으로 건너가 레이아웃 재계산이 없다.
- */
+/* 공용 SegmentedTabs를 대화상자 가로폭에 꽉 채운다. */
 .tabs {
-  --tabs-pad: 0.25rem;
-  --tabs-gap: 0.25rem;
-  /* 탭 하나의 너비. 100%는 이 묶음의 너비다(쓰는 곳에서 풀린다). */
-  --tab-width: calc((100% - 2 * var(--tabs-pad) - (var(--tab-count) - 1) * var(--tabs-gap)) / var(--tab-count));
-
-  position: relative;
-  display: flex;
-  flex: none;
-  gap: var(--tabs-gap);
-  padding: var(--tabs-pad);
-  border-radius: 999px;
-  background-color: var(--glass);
-}
-
-.indicator {
-  position: absolute;
-  top: var(--tabs-pad);
-  bottom: var(--tabs-pad);
-  left: var(--tabs-pad);
-  width: var(--tab-width);
-  border-radius: 999px;
-  background-color: var(--glass-active);
-  box-shadow: var(--shadow-sm);
-  transform: translateX(calc(var(--tab-index) * (100% + var(--tabs-gap))));
-  transition: transform 280ms var(--ease-out);
-}
-
-.tab {
-  position: relative;
-  flex: 1;
-  /* 긴 탭 이름이 있어도 탭 너비가 같아야 알약(.indicator)이 맞는다. */
-  min-width: 0;
-  padding: 0.5rem 0.75rem;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--fg-muted);
-  font: inherit;
-  font-size: var(--text-body);
-  font-weight: 600;
-  cursor: pointer;
-  transition:
-    background-color var(--dur-md) var(--ease-out),
-    color var(--dur-lg) var(--ease-out);
-}
-
-.tab[aria-selected="true"] {
-  color: var(--fg);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .tab:hover {
-    color: var(--fg);
-  }
-}
-
-/* 알약은 고른 탭에만 있으므로, 키보드로 고르지 않은 탭에 왔을 때만 옅은 배경을 따로 띄운다. */
-.tab:focus-visible {
-  outline-offset: -2px;
-}
-
-.tab[aria-selected="false"]:focus-visible {
-  background-color: var(--glass);
+  display: grid;
+  width: 100%;
 }
 
 /* 남은 높이를 채우고 각자 스크롤한다. */
@@ -376,25 +312,14 @@
     animation: none;
   }
 
-  .indicator,
   .searchInput,
   .filterChip,
-  .tab,
   .candidate {
     transition: none;
   }
 }
 
 @media (forced-colors: active) {
-  .tabs {
-    border: 1px solid ButtonBorder;
-  }
-
-  .indicator {
-    display: none;
-  }
-
-  .tab[aria-selected="true"],
   .filterChip[aria-pressed="true"],
   .candidate[aria-checked="true"],
   .badge[data-match] {
@@ -405,7 +330,6 @@
     outline-offset: -1px;
   }
 
-  .tab[aria-selected="true"]:focus-visible,
   .filterChip[aria-pressed="true"]:focus-visible,
   .candidate[aria-checked="true"]:focus-visible {
     outline: 2px solid CanvasText;

@@ -33,7 +33,11 @@ export type RepeatMode = "off" | "all" | "one";
 
 export const EMPTY_QUEUE: Queue = { tracks: [], index: -1, suggested: null };
 
+/** 자동 재생으로 받아 두는 곡 수(목록으로 옮겨 가 줄면 다시 채운다), 믹스로 한 번에 붙이는 곡 수 */
+export const UP_NEXT_TRACKS = 20;
+
 const EMPTY_TRACKS: readonly Track[] = [];
+const upcomingCache = new WeakMap<readonly Track[], WeakMap<Suggested, readonly Track[]>>();
 
 /** 이 기기에 적어 둔다(localStorage). 앱을 껐다 켜도 듣던 목록이 남는다. */
 export const QUEUE_STORAGE_KEY = "lyrics-player:queue";
@@ -83,6 +87,17 @@ export function shuffled<T>(items: readonly T[]): T[] {
 
 /** from번째를 to번째 자리로 옮긴 새 목록 */
 export function moved<T>(items: readonly T[], from: number, to: number): T[] {
+  if (
+    !Number.isInteger(from) ||
+    !Number.isInteger(to) ||
+    from < 0 ||
+    from >= items.length ||
+    to < 0 ||
+    to >= items.length ||
+    from === to
+  ) {
+    return [...items];
+  }
   const result = [...items];
   const [item] = result.splice(from, 1);
   if (item !== undefined) result.splice(to, 0, item);
@@ -127,7 +142,9 @@ export function withAppended(queue: Queue, tracks: readonly Track[]): Queue {
       added.push(track);
     }
   }
-  return added.length === 0 ? queue : { ...queue, tracks: [...queue.tracks, ...added] };
+  return added.length === 0
+    ? queue
+    : { ...queue, tracks: [...queue.tracks, ...added], index: queue.index === -1 ? 0 : queue.index };
 }
 
 /** 그 곡을 뺀다. 지금 곡은 빼지 않는다. 자동 재생 곡이면 거기서 빼고, 뺀 곡으로 적어 둔다. */
@@ -169,7 +186,10 @@ export function withTrackInfo(queue: Queue, info: Track): Queue {
   const at = queue.tracks.findIndex((candidate) => candidate.videoId === info.videoId);
   const known = queue.tracks[at];
   if (!known) return queue;
-  const durationSec = info.durationSec ?? known.durationSec;
+  const durationSec =
+    info.durationSec !== null && Number.isFinite(info.durationSec) && info.durationSec > 0
+      ? info.durationSec
+      : known.durationSec;
   const artTrack = info.artTrack ?? known.artTrack;
   if (known.title === info.title && known.artist === info.artist && known.durationSec === durationSec && known.artTrack === artTrack) {
     return queue;
@@ -177,25 +197,35 @@ export function withTrackInfo(queue: Queue, info: Track): Queue {
   return { ...queue, tracks: queue.tracks.with(at, { ...info, durationSec, artTrack }) };
 }
 
-/** 목록 뒤에 이어질 자동 재생 곡: 받아 둔 곡 가운데 목록에 없는 것. 직접 넣어 목록에 들어간 곡은 빠진다. */
+/** 목록 뒤에 이어질 자동 재생 곡: 받아 둔 곡 가운데 목록·제외 목록에 없는 것. (tracks, suggested) 참조 쌍으로 메모이즈한다. */
 export function upcomingOf(queue: Queue): readonly Track[] {
-  const suggested = queue.suggested?.tracks;
-  if (!suggested || suggested.length === 0) return EMPTY_TRACKS;
-  const queued = new Set<string>();
-  for (const track of queue.tracks) queued.add(track.videoId);
+  const { suggested } = queue;
+  if (!suggested || suggested.tracks.length === 0) return EMPTY_TRACKS;
+  let bySuggested = upcomingCache.get(queue.tracks);
+  const cached = bySuggested?.get(suggested);
+  if (cached) return cached;
+
+  const excluded = new Set<string>(suggested.dropped);
+  for (const track of queue.tracks) excluded.add(track.videoId);
   let hasOverlap = false;
-  for (const track of suggested) {
-    if (queued.has(track.videoId)) {
+  for (const track of suggested.tracks) {
+    if (excluded.has(track.videoId)) {
       hasOverlap = true;
       break;
     }
   }
-  return hasOverlap ? suggested.filter((track) => !queued.has(track.videoId)) : suggested;
+  const result = hasOverlap ? suggested.tracks.filter((track) => !excluded.has(track.videoId)) : suggested.tracks;
+  if (!bySuggested) {
+    bySuggested = new WeakMap();
+    upcomingCache.set(queue.tracks, bySuggested);
+  }
+  bySuggested.set(suggested, result);
+  return result;
 }
 
 /**
  * 자동 재생 곡 가운데 그 곡까지를 목록 뒤로 옮기고 그 곡을 지금 곡으로 삼는다(그 앞의 자동 재생 곡은 지나간 곡이 된다).
- * 남은 자동 재생 곡은 옮긴 곡에 이어 그대로 남고, 다 옮겼으면 새로 받도록 비운다. 자동 재생 곡이 아니면 목록을 그대로 돌려준다.
+ * 남은 자동 재생 곡은 옮긴 곡에 이어 그대로 남고, 다 옮겼으면 새로 받도록 비우되 사용자가 뺀 곡(dropped) 기록은 유지한다.
  */
 export function withUpcoming(queue: Queue, videoId: string): Queue {
   const { suggested } = queue;
@@ -203,11 +233,24 @@ export function withUpcoming(queue: Queue, videoId: string): Queue {
   const at = upcoming.findIndex((track) => track.videoId === videoId);
   if (!suggested || at === -1) return queue;
   const rest = upcoming.slice(at + 1);
+  let nextSuggested: Suggested | null;
+  if (rest.length > 0) {
+    nextSuggested = { ...suggested, seed: videoId, tracks: rest };
+  } else if (suggested.dropped.length > 0) {
+    const fallbackSeed = suggested.seed !== videoId ? suggested.seed : (queue.tracks.at(-1)?.videoId ?? suggested.seed);
+    nextSuggested = { ...suggested, seed: fallbackSeed, tracks: EMPTY_TRACKS, extendedFrom: null };
+  } else {
+    nextSuggested = null;
+  }
   return {
     tracks: [...queue.tracks, ...upcoming.slice(0, at + 1)],
     index: queue.tracks.length + at,
-    suggested: rest.length > 0 ? { ...suggested, seed: videoId, tracks: rest } : null,
+    suggested: nextSuggested,
   };
+}
+
+function normalizeLimit(limit: number): number {
+  return Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
 }
 
 /**
@@ -216,12 +259,13 @@ export function withUpcoming(queue: Queue, videoId: string): Queue {
  */
 export function withSuggested(queue: Queue, seed: string, tracks: readonly Track[], limit: number): Queue {
   if (queue.tracks.at(-1)?.videoId !== seed) return queue;
+  const cap = normalizeLimit(limit);
   const dropped = queue.suggested?.dropped ?? [];
   const known = new Set<string>(dropped);
   for (const track of queue.tracks) known.add(track.videoId);
   const fresh: Track[] = [];
   for (const track of tracks) {
-    if (fresh.length >= limit) break;
+    if (fresh.length >= cap) break;
     if (!known.has(track.videoId)) {
       known.add(track.videoId);
       fresh.push(track);
@@ -238,7 +282,8 @@ export function withMoreSuggested(queue: Queue, from: string, tracks: readonly T
   const { suggested } = queue;
   const upcoming = upcomingOf(queue);
   if (!suggested || upcoming.at(-1)?.videoId !== from) return queue;
-  const remaining = Math.max(0, limit - upcoming.length);
+  const cap = normalizeLimit(limit);
+  const remaining = Math.max(0, cap - upcoming.length);
   const known = new Set<string>(suggested.dropped);
   for (const track of queue.tracks) known.add(track.videoId);
   for (const track of suggested.tracks) known.add(track.videoId);
@@ -260,27 +305,86 @@ export function withMoreSuggested(queue: Queue, from: string, tracks: readonly T
   };
 }
 
+/**
+ * 자동 재생 곡을 물을 곡. 마지막 곡이 바뀌었으면 그 곡으로 새로 받고(extend: false), 자동 재생 곡이 limit곡보다 줄었으면
+ * 그 끝 곡에 이어 더 받는다(extend: true). 그 끝 곡으로 이미 물었으면(더 줄 곡이 없었다) 묻지 않는다.
+ */
+export function askFor(
+  queue: Queue,
+  upcoming: readonly Track[],
+  limit = UP_NEXT_TRACKS,
+): { from: string; extend: boolean } | null {
+  const lastId = queue.tracks.at(-1)?.videoId;
+  if (!lastId) return null;
+  const { suggested } = queue;
+  if (suggested?.seed !== lastId) return { from: lastId, extend: false };
+  const tail = upcoming.at(-1)?.videoId;
+  if (!tail || upcoming.length >= limit || suggested.extendedFrom === tail) return null;
+  return { from: tail, extend: true };
+}
+
+/**
+ * 자연 종료 시 크로스페이드로 이어질 다음 곡 ID를 계산한다.
+ * 한 곡 반복(`repeat === "one"`) 중에는 크로스페이드하지 않는다.
+ */
+export function selectNextCrossfadeVideoId(
+  queue: Queue,
+  repeat: RepeatMode,
+  upNext: boolean,
+  upcoming: readonly Track[],
+): string | null {
+  if (repeat === "one" || queue.index < 0) return null;
+  const currentId = queue.tracks[queue.index]?.videoId ?? null;
+  let candidate: string | null = null;
+  if (queue.tracks[queue.index + 1]) {
+    candidate = queue.tracks[queue.index + 1].videoId;
+  } else if (repeat === "all" && queue.tracks.length > 1) {
+    candidate = queue.tracks[0].videoId;
+  } else if (upNext && upcoming[0]) {
+    candidate = upcoming[0].videoId;
+  }
+  return candidate && candidate !== currentId ? candidate : null;
+}
+
 function parseSuggested(value: unknown): Suggested | null {
   if (typeof value !== "object" || value === null) return null;
   const { seed, tracks, extendedFrom, dropped } = value as Record<string, unknown>;
   if (typeof seed !== "string" || !isVideoId(seed)) return null;
+  const droppedList = Array.isArray(dropped)
+    ? Array.from(new Set(dropped.filter((id): id is string => typeof id === "string" && isVideoId(id))))
+    : [];
+  const droppedSet = new Set(droppedList);
+  const parsedTracks = parseTracks(tracks);
   return {
     seed,
-    tracks: parseTracks(tracks),
+    tracks: droppedSet.size > 0 ? parsedTracks.filter((track) => !droppedSet.has(track.videoId)) : parsedTracks,
     extendedFrom: typeof extendedFrom === "string" && isVideoId(extendedFrom) ? extendedFrom : null,
-    dropped: Array.isArray(dropped) ? dropped.filter((id): id is string => typeof id === "string" && isVideoId(id)) : [],
+    dropped: droppedList,
   };
 }
 
-/** 저장해 둔 재생목록. 없거나 깨졌으면 null이다. */
+/** 저장해 둔 재생목록. 없거나 깨졌으면 null이다. 앞선 깨진 항목이 걸러져도 원래 선택했던 곡의 videoId로 index를 재매핑한다. */
 export function readStoredQueue(): Queue | null {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(QUEUE_STORAGE_KEY) ?? "null");
     if (typeof parsed !== "object" || parsed === null) return null;
     const { tracks: storedTracks, index, suggested } = parsed as Record<string, unknown>;
+    if (!Array.isArray(storedTracks) || typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= storedTracks.length) {
+      return null;
+    }
+    const rawTarget = storedTracks[index];
+    const targetVideoId =
+      typeof rawTarget === "object" &&
+      rawTarget !== null &&
+      typeof (rawTarget as Record<string, unknown>).videoId === "string" &&
+      isVideoId((rawTarget as Record<string, unknown>).videoId as string)
+        ? ((rawTarget as Record<string, unknown>).videoId as string)
+        : null;
+    if (targetVideoId === null) return null;
     const tracks = parseTracks(storedTracks);
-    if (typeof index !== "number" || !Number.isInteger(index) || !tracks[index]) return null;
-    return { tracks, index, suggested: parseSuggested(suggested) };
+    const mappedIndex = tracks.findIndex((track) => track.videoId === targetVideoId);
+    if (mappedIndex === -1) return null;
+    return { tracks, index: mappedIndex, suggested: parseSuggested(suggested) };
   } catch {
     return null;
   }

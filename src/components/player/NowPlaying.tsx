@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "@/lib/api";
+import { ensureSortedLines } from "@/lib/lyrics";
 import { markLyricsPresence } from "@/lib/lyricsPresence";
 import {
+  askFor,
   EMPTY_QUEUE,
   readStoredQueue,
+  selectNextCrossfadeVideoId,
   storeQueue,
   uniqueTracks,
+  UP_NEXT_TRACKS,
   upcomingOf,
   withAppended,
   withNext,
@@ -19,7 +23,7 @@ import {
 } from "@/lib/queue";
 import { playHref, playVideoId } from "@/lib/routes";
 import { getAirPlayLatencyMs, getAudioQuality, getCrossfadeSeconds, getEqBands, getNormalize, useUpNext } from "@/lib/settings";
-import { playPageTitle, type Song, type Track } from "@/lib/song";
+import { playPageTitle, type LyricLine, type Song, type Track } from "@/lib/song";
 import { useCoverTitle } from "@/lib/title";
 import { setAddress, usePathname, useRouter } from "@/router";
 import { NowPlayingSheet } from "./NowPlayingSheet";
@@ -38,8 +42,6 @@ import {
 const PANEL_ENTRY = "nowPlayingPanel";
 
 const NEXT_REPEAT: Record<RepeatMode, RepeatMode> = { off: "all", all: "one", one: "off" };
-/** 자동 재생으로 받아 두는 곡 수(목록으로 옮겨 가 줄면 다시 채운다), 믹스로 한 번에 붙이는 곡 수 */
-const UP_NEXT_TRACKS = 20;
 /** 목록을 고친 뒤 이만큼 더 고치지 않으면 그때의 마지막 곡으로 자동 재생 곡을 묻는다(ms). 잇달아 고치는 동안 거듭 묻지 않는다. */
 const SUGGEST_DELAY_MS = 300;
 const NO_TRACKS: readonly Track[] = [];
@@ -69,20 +71,6 @@ function previewSong(videoId: string, preview: SongPreview): Song {
 function freshTracks(queue: Queue, tracks: readonly Track[]): Track[] {
   const queued = new Set(queue.tracks.map((track) => track.videoId));
   return uniqueTracks(tracks.filter((track) => !queued.has(track.videoId))).slice(0, UP_NEXT_TRACKS);
-}
-
-/**
- * 자동 재생 곡을 물을 곡. 마지막 곡이 바뀌었으면 그 곡으로 새로 받고(extend: false), 자동 재생 곡이 UP_NEXT_TRACKS곡보다 줄었으면
- * 그 끝 곡에 이어 더 받는다(extend: true). 그 끝 곡으로 이미 물었으면(더 줄 곡이 없었다) 묻지 않는다.
- */
-function askFor(queue: Queue, upcoming: readonly Track[]): { from: string; extend: boolean } | null {
-  const lastId = queue.tracks.at(-1)?.videoId;
-  if (!lastId) return null;
-  const { suggested } = queue;
-  if (suggested?.seed !== lastId) return { from: lastId, extend: false };
-  const tail = upcoming.at(-1)?.videoId;
-  if (!tail || upcoming.length >= UP_NEXT_TRACKS || suggested.extendedFrom === tail) return null;
-  return { from: tail, extend: true };
 }
 
 /**
@@ -193,6 +181,8 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   const wantedRef = useRef<string | null>(boot.wantedId);
   /** 마지막으로 보낸 곡 데이터 요청 번호. 같은 곡을 여러 번 요청하면 마지막 응답만 쓴다. */
   const requestRef = useRef(0);
+  /** 미리보기 없는 새 목록 요청이 실패했을 때 직전 재생목록·반복 상태를 복원하기 위한 스냅샷 */
+  const rollbackQueueRef = useRef<{ queue: Queue; repeat: RepeatMode } | null>(null);
   /** 접기로 뒤로 가는 중이다. 주소가 바뀌기 전에 한 번 더 접으면 두 번 뒤로 가 아래 페이지까지 지나친다. */
   const collapsingRef = useRef(false);
 
@@ -227,6 +217,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
 
   const display = useCallback(
     (next: Song) => {
+      rollbackQueueRef.current = null;
       shownRef.current = next.videoId;
       // 제목을 모르고 넣은 줄(주소·링크로 튼 곡)을 받은 정보로 채운다.
       commitQueue(
@@ -249,8 +240,10 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
       const request = requestRef.current;
       void (async () => {
         try {
-          const next = await api.song(videoId);
-          if (!next) throw new Error("YouTube에 없는 영상입니다.");
+          const loaded = await api.song(videoId);
+          if (!loaded) throw new Error("YouTube에 없는 영상입니다.");
+          const sortedLines = ensureSortedLines(loaded.lines);
+          const next = sortedLines === loaded.lines ? loaded : { ...loaded, lines: sortedLines as LyricLine[] };
           // 검색 결과 목록이 받아 둔 가사 유무가 낡지 않도록 알린다(가사를 저장하거나 지운 뒤 다시 받은 곡도 여기로 온다).
           markLyricsPresence(videoId, next.lines.length > 0);
           if (request === requestRef.current && wantedRef.current === videoId) display(next);
@@ -264,7 +257,31 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
           wantedRef.current = shown;
           const { tracks, index: failed } = queueRef.current;
           const index = tracks.findIndex((track) => track.videoId === shown);
-          if (index !== failed) commitQueue(index === -1 ? EMPTY_QUEUE : { ...queueRef.current, index });
+          const snapshot = rollbackQueueRef.current;
+          rollbackQueueRef.current = null;
+          if (index !== -1) {
+            if (index !== failed) commitQueue({ ...queueRef.current, index });
+            return;
+          }
+          if (shown !== null && snapshot) {
+            const restoredIndex = snapshot.queue.tracks.findIndex((track) => track.videoId === shown);
+            if (restoredIndex !== -1) {
+              generationRef.current += 1;
+              setMixing(false);
+              repeatRef.current = snapshot.repeat;
+              setRepeat(snapshot.repeat);
+              commitQueue(restoredIndex === snapshot.queue.index ? snapshot.queue : { ...snapshot.queue, index: restoredIndex });
+              return;
+            }
+          }
+          generationRef.current += 1;
+          setMixing(false);
+          if (shown !== null) {
+            shownRef.current = null;
+            wantedRef.current = null;
+            setSong(null);
+          }
+          if (failed !== -1 || tracks.length > 0) commitQueue(EMPTY_QUEUE);
         }
       })();
     },
@@ -363,6 +380,11 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
    */
   const startNewQueue = useCallback(
     (tracks: readonly Track[], index: number) => {
+      if (shownRef.current !== null && queueRef.current.index !== -1) {
+        rollbackQueueRef.current = { queue: queueRef.current, repeat: repeatRef.current };
+      } else {
+        rollbackQueueRef.current = null;
+      }
       generationRef.current += 1;
       setMixing(false);
       repeatRef.current = "off";
@@ -408,7 +430,8 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
       const first = tracks[startIndex];
       if (!first) return;
       const unique = uniqueTracks(tracks);
-      startNewQueue(unique, unique.indexOf(first));
+      const uniqueIndex = unique.findIndex((track) => track.videoId === first.videoId);
+      if (uniqueIndex !== -1) startNewQueue(unique, uniqueIndex);
     },
     [startNewQueue],
   );
@@ -619,19 +642,10 @@ function NextTrackPreloader({
   upcoming: readonly Track[];
   videoId: string | null;
 }) {
-  const nextVideoId = useMemo(() => {
-    if (repeat === "one" || queue.index < 0) return null;
-    const currentId = queue.tracks[queue.index]?.videoId ?? null;
-    let candidate: string | null = null;
-    if (queue.tracks[queue.index + 1]) {
-      candidate = queue.tracks[queue.index + 1].videoId;
-    } else if (repeat === "all" && queue.tracks.length > 1) {
-      candidate = queue.tracks[0].videoId;
-    } else if (upNext && upcoming[0]) {
-      candidate = upcoming[0].videoId;
-    }
-    return candidate && candidate !== currentId ? candidate : null;
-  }, [queue, repeat, upNext, upcoming]);
+  const nextVideoId = useMemo(
+    () => selectNextCrossfadeVideoId(queue, repeat, upNext, upcoming),
+    [queue, repeat, upNext, upcoming],
+  );
 
   useEffect(() => {
     void api.setNext(nextVideoId).catch(() => {});

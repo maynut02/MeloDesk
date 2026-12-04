@@ -1,9 +1,24 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isAirPlayVolumeActive } from "@/lib/airplay";
 import { api } from "@/lib/api";
-import { createLocalStore, readJson } from "@/lib/localStore";
 import { IDLE_PLAYER, isPlaying, type PlayerState } from "@/lib/player";
-import { isVideoId } from "@/lib/youtube";
+import {
+  clampSeekTarget,
+  clampVolume,
+  clearPlaybackPosition,
+  DRIFT_RESYNC_MS,
+  MIN_RESTORE_MS,
+  POSITION_SAVE_INTERVAL_MS,
+  positionStore,
+  readInterpolatedMs,
+  savePlaybackPosition,
+  SEEK_SETTLE_MS,
+  sendPlayerCommand as send,
+  settleIncomingPosition,
+  soundStore,
+  useSoundPersistence,
+  type PendingSeek,
+} from "@/lib/playerStores";
 
 /**
  * Rust 오디오 엔진이 자연 크로스페이드로 이미 다음 곡(Deck B)을 재생하기 시작했을 때 기록한다.
@@ -61,73 +76,8 @@ type Options = {
 /** 화면을 다시 그리게 하는 상태. 재생 위치는 여기 두지 않는다(재생 중에는 초당 몇 번 바뀐다). */
 type View = Pick<PlayerState, "status" | "durationMs" | "volume" | "muted" | "error" | "ad">;
 
-/** 이동 직후 엔진이 아직 옛 위치를 알려 오는 동안, 최대 이만큼 목표 위치를 대신 돌려준다. */
-const SEEK_SETTLE_MS = 1500;
-/** 알려 온 위치가 목표에서 이 범위 안이면 이동이 끝난 것으로 본다. */
-const SEEK_TOLERANCE_MS = 1000;
 /** togglePlay로 미리 그린 효과와 뒤따르는 상태 변화를 같은 동작으로 볼 시간 */
 const FLASH_MATCH_MS = 2000;
-/** 엔진 하트비트와 GPU 진행 막대 기준점의 오차가 이 값을 넘으면 진행 막대를 즉시 재동기화한다(ms). */
-const DRIFT_RESYNC_MS = 350;
-/** 재생 중 마지막 재생 위치를 저장하는 최소 간격(ms) */
-const POSITION_SAVE_INTERVAL_MS = 5000;
-/** 앱 재실행 시 이 값 이상 들었던 곡만 이어 듣기 위치로 복원한다(ms) */
-const MIN_RESTORE_MS = 3000;
-/** 곡 종료 직전(5초 이내)은 이어 듣기 대신 처음부터 재생한다(ms) */
-const END_GUARD_MS = 5000;
-/** 음량 막대를 드래그하는 동안 동기 localStorage 쓰기를 몰아서 적는 지연(ms) */
-const SOUND_SAVE_DEBOUNCE_MS = 150;
-
-type StoredPosition = { videoId: string; positionMs: number; durationMs: number };
-
-const positionStore = createLocalStore<StoredPosition | null>("lyrics-player:position", (raw) => {
-  const stored = readJson(raw);
-  if (typeof stored !== "object" || stored === null) return null;
-  const { videoId, positionMs, durationMs } = stored as Record<string, unknown>;
-  if (typeof videoId !== "string" || !isVideoId(videoId)) return null;
-  if (typeof positionMs !== "number" || !Number.isFinite(positionMs) || positionMs < 0) return null;
-  return {
-    videoId,
-    positionMs,
-    durationMs: typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
-  };
-});
-
-/** 마지막으로 저장한 재생 위치 키. 같은 값으로 localStorage에 거듭 쓰지 않는다. */
-let lastSavedPositionKey: string | null | undefined;
-
-function clearPlaybackPosition(): void {
-  if (lastSavedPositionKey === null) return;
-  lastSavedPositionKey = null;
-  positionStore.write(null);
-}
-
-function savePlaybackPosition(videoId: string, posMs: number, durationMs: number): void {
-  if (!isVideoId(videoId)) return;
-  if (posMs < MIN_RESTORE_MS || (durationMs > 0 && durationMs - posMs < END_GUARD_MS)) {
-    clearPlaybackPosition();
-    return;
-  }
-  const roundedPos = Math.round(posMs);
-  const roundedDur = Math.round(durationMs);
-  const key = `${videoId}:${roundedPos}:${roundedDur}`;
-  if (lastSavedPositionKey === key) return;
-  lastSavedPositionKey = key;
-  positionStore.write({ videoId, positionMs: roundedPos, durationMs: roundedDur });
-}
-
-/**
- * 사용자가 정한 음량과 음소거. 오디오 엔진은 켤 때마다 기본 음량(100)으로 시작하므로,
- * 이 기기에 적어 두었다가 패널이 뜰 때 엔진에 다시 넣는다. 사용자가 바꿀 때만 적는다(엔진이 알려 오는 값은 적지 않는다).
- */
-const soundStore = createLocalStore<Pick<PlayerState, "volume" | "muted">>("lyrics-player:sound", (raw) => {
-  const stored = readJson(raw);
-  const { volume, muted } = typeof stored === "object" && stored !== null ? (stored as Record<string, unknown>) : {};
-  return {
-    volume: typeof volume === "number" && Number.isInteger(volume) && volume >= 0 && volume <= 100 ? volume : IDLE_PLAYER.volume,
-    muted: typeof muted === "boolean" ? muted : IDLE_PLAYER.muted,
-  };
-});
 
 function viewOf(state: PlayerState): View {
   return { status: state.status, durationMs: state.durationMs, volume: state.volume, muted: state.muted, error: state.error, ad: state.ad };
@@ -142,11 +92,6 @@ function sameView(a: View, b: View): boolean {
     a.error === b.error &&
     a.ad === b.ad
   );
-}
-
-/** 요청이 거절돼도(앱이 닫히는 중 등) 할 일이 없다. 재생 상태는 엔진이 따로 알려 온다. */
-function send(request: Promise<unknown>): void {
-  request.catch(() => {});
 }
 
 /**
@@ -172,7 +117,7 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
   const syncAnchorRef = useRef({ posMs: 0, perfMs: 0 });
   const [clockVersion, setClockVersion] = useState(0);
   const bumpClock = useCallback(() => setClockVersion((value) => value + 1), []);
-  const pendingSeekRef = useRef<{ ms: number; until: number } | null>(null);
+  const pendingSeekRef = useRef<PendingSeek | null>(null);
   const lastSavedPerfRef = useRef(0);
   const restoredDurationRef = useRef<{ videoId: string; durationMs: number } | null>(null);
   const [view, setView] = useState<View>(() => ({ ...viewOf(IDLE_PLAYER), ...soundStore.read() }));
@@ -180,24 +125,7 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
   useLayoutEffect(() => {
     viewRef.current = view;
   }, [view]);
-  /** 사용자가 정한 음량·음소거의 메모리 캐시. 드래그·토글마다 localStorage를 동기 읽기/파싱하지 않는다. */
-  const soundPrefRef = useRef<Pick<PlayerState, "volume" | "muted">>({ volume: view.volume, muted: view.muted });
-  /** 화면(view)과 동일한 최신 음량·음소거. readSound()로 구독 없이 즉시 읽는다. */
-  const viewSoundRef = useRef<Pick<PlayerState, "volume" | "muted">>({ volume: view.volume, muted: view.muted });
-  const soundSaveTimerRef = useRef<number | undefined>(undefined);
-  const soundDirtyRef = useRef(false);
-  const flushSoundSave = useCallback(() => {
-    window.clearTimeout(soundSaveTimerRef.current);
-    soundSaveTimerRef.current = undefined;
-    if (!soundDirtyRef.current) return;
-    soundDirtyRef.current = false;
-    soundStore.write(soundPrefRef.current);
-  }, []);
-  const scheduleSoundSave = useCallback(() => {
-    soundDirtyRef.current = true;
-    window.clearTimeout(soundSaveTimerRef.current);
-    soundSaveTimerRef.current = window.setTimeout(flushSoundSave, SOUND_SAVE_DEBOUNCE_MS);
-  }, [flushSoundSave]);
+  const { soundPrefRef, viewSoundRef, flushSoundSave, commitSoundPref } = useSoundPersistence(view);
   const [flash, setFlash] = useState<PlayFlash | null>(null);
   const flashIdRef = useRef(0);
   /** 마지막으로 머문 재생·일시정지 상태. 시작 전·끝난 뒤는 null이라 자동 재생·반복 재시작은 효과를 띄우지 않는다. */
@@ -257,27 +185,37 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
       stateRef.current = normalizedState;
       const nowPerf = performance.now();
       const transit = normalizedState.status === "playing" && normalizedState.at > 0 ? Math.max(0, Date.now() - normalizedState.at) : 0;
-      const incomingPos = normalizedState.positionMs + transit;
-      anchorRef.current = { posMs: incomingPos, perfMs: nowPerf };
+      const rawIncomingPos = normalizedState.positionMs + transit;
+      if (normalizedState.status === "ended" || normalizedState.status === "error") {
+        pendingSeekRef.current = null;
+      }
+      const settled = settleIncomingPosition(rawIncomingPos, pendingSeekRef.current, nowPerf);
+      pendingSeekRef.current = settled.nextPending;
+      const incomingPos = settled.posMs;
+      if (!settled.held) {
+        anchorRef.current = { posMs: incomingPos, perfMs: nowPerf };
+      }
       if (normalizedState.status !== prevStatus || normalizedState.durationMs !== prevDuration) {
-        syncAnchorRef.current = { posMs: incomingPos, perfMs: nowPerf };
+        if (!settled.held) {
+          syncAnchorRef.current = { posMs: incomingPos, perfMs: nowPerf };
+        }
         bumpClock();
-      } else if (normalizedState.status === "playing") {
+      } else if (!settled.held && normalizedState.status === "playing") {
         const expected = syncAnchorRef.current.posMs + Math.max(0, nowPerf - syncAnchorRef.current.perfMs);
         if (Math.abs(incomingPos - expected) > DRIFT_RESYNC_MS) {
           syncAnchorRef.current = { posMs: incomingPos, perfMs: nowPerf };
           bumpClock();
         }
-      } else if (Math.abs(incomingPos - syncAnchorRef.current.posMs) > 50) {
+      } else if (!settled.held && Math.abs(incomingPos - syncAnchorRef.current.posMs) > 50) {
         syncAnchorRef.current = { posMs: incomingPos, perfMs: nowPerf };
         bumpClock();
       }
-      if (normalizedState.status === "playing") {
+      if (!settled.held && normalizedState.status === "playing") {
         if (nowPerf - lastSavedPerfRef.current >= POSITION_SAVE_INTERVAL_MS) {
           lastSavedPerfRef.current = nowPerf;
           savePlaybackPosition(normalizedState.videoId ?? "", incomingPos, normalizedState.durationMs);
         }
-      } else if (normalizedState.status === "paused") {
+      } else if (!settled.held && normalizedState.status === "paused") {
         lastSavedPerfRef.current = nowPerf;
         savePlaybackPosition(normalizedState.videoId ?? "", incomingPos, normalizedState.durationMs);
       } else if (normalizedState.status === "ended") {
@@ -326,7 +264,7 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
         onEndedRef.current();
       }
     },
-    [showFlash, bumpClock],
+    [showFlash, bumpClock, viewSoundRef],
   );
 
   useEffect(() => {
@@ -356,7 +294,7 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
     const { volume, muted } = soundPrefRef.current;
     send(api.setVolume(volume));
     send(api.setMuted(muted));
-  }, []);
+  }, [soundPrefRef]);
 
   // 곡이 바뀌면 엔진에 넣는다. 화면을 그리기 전에 넣어야 재생 시계가 새 곡의 가사에 앞 곡의 위치를 한 프레임이라도 넘기지 않는다
   // (stateRef를 여기서 비운다). 자연 크로스페이드로 전환된 곡은 Rust Deck B가 이미 재생 중이므로 api.loadTrack을 건너뛴다.
@@ -436,16 +374,7 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
 
   const readMs = useCallback(() => {
     const state = stateRef.current;
-    const { posMs, perfMs } = anchorRef.current;
-    const elapsed = state.status === "playing" ? Math.max(0, performance.now() - perfMs) : 0;
-    const reported = state.durationMs > 0 ? Math.min(posMs + elapsed, state.durationMs) : posMs + elapsed;
-    const pending = pendingSeekRef.current;
-    if (pending) {
-      const settled = Math.abs(reported - pending.ms) < SEEK_TOLERANCE_MS || performance.now() > pending.until;
-      if (!settled) return pending.ms;
-      pendingSeekRef.current = null;
-    }
-    return reported;
+    return readInterpolatedMs(state.status, state.durationMs, anchorRef.current, performance.now());
   }, []);
 
   const togglePlay = useCallback(() => {
@@ -461,7 +390,8 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
   const seek = useCallback(
     (ms: number) => {
       const { durationMs } = stateRef.current;
-      const target = Math.max(0, durationMs > 0 ? Math.min(ms, durationMs) : ms);
+      const target = clampSeekTarget(ms, durationMs);
+      if (target === null) return;
       const nowPerf = performance.now();
       pendingSeekRef.current = { ms: target, until: nowPerf + SEEK_SETTLE_MS };
       anchorRef.current = { posMs: target, perfMs: nowPerf };
@@ -494,37 +424,36 @@ export function usePlayer(videoId: string, { loop, onEnded, playRequest, autopla
     };
   }, [readMs, flushSoundSave]);
 
-  const readSound = useCallback(() => viewSoundRef.current, []);
+  const readSound = useCallback(() => viewSoundRef.current, [viewSoundRef]);
 
   // 음량과 음소거는 엔진의 답을 기다리지 않고 바로 그린다(막대를 끄는 동안 값이 되돌아가 보이지 않게).
   // AirPlay 연결 중에는 기기(HomePod) 자체 볼륨을 제어하므로 로컬 PC 기본 음량(soundStore)을 덮어쓰지 않는다.
   const setVolume = useCallback(
     (next: number) => {
-      const muted = next > 0 ? false : viewSoundRef.current.muted;
-      viewSoundRef.current = { volume: next, muted };
+      const clamped = clampVolume(next);
+      if (clamped === null) return;
+      const muted = clamped > 0 ? false : viewSoundRef.current.muted;
+      viewSoundRef.current = { volume: clamped, muted };
       if (!isAirPlayVolumeActive()) {
-        soundPrefRef.current = { volume: next, muted };
-        scheduleSoundSave();
+        commitSoundPref({ volume: clamped, muted }, false);
       }
-      viewRef.current = { ...viewRef.current, volume: next, muted };
-      setView((current) => (current.volume === next && current.muted === muted ? current : { ...current, volume: next, muted }));
-      send(api.setVolume(next));
+      viewRef.current = { ...viewRef.current, volume: clamped, muted };
+      setView((current) => (current.volume === clamped && current.muted === muted ? current : { ...current, volume: clamped, muted }));
+      send(api.setVolume(clamped));
     },
-    [scheduleSoundSave],
+    [commitSoundPref, viewSoundRef],
   );
 
   const toggleMute = useCallback(() => {
     const next = !viewSoundRef.current.muted;
     viewSoundRef.current = { volume: viewSoundRef.current.volume, muted: next };
     if (!isAirPlayVolumeActive()) {
-      soundPrefRef.current = { volume: soundPrefRef.current.volume, muted: next };
-      soundDirtyRef.current = true;
-      flushSoundSave();
+      commitSoundPref({ volume: soundPrefRef.current.volume, muted: next }, true);
     }
     viewRef.current = { ...viewRef.current, muted: next };
     setView((current) => (current.muted === next ? current : { ...current, muted: next }));
     send(api.setMuted(next));
-  }, [flushSoundSave]);
+  }, [commitSoundPref, soundPrefRef, viewSoundRef]);
 
   const playing = isPlaying(view.status);
   const advancing = view.status === "playing";

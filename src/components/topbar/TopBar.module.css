@@ -176,14 +176,6 @@
   width: min(var(--menu-width, 19rem), calc(100vw - 2rem));
 }
 
-.updateBody {
-  display: flex;
-  flex-direction: column;
-  gap: 0.625rem;
-  margin-top: 0.375rem;
-  padding: 0 0.25rem 0.125rem;
-}
-
 /*
  * 닫기는 가리키면 창 닫기 버튼의 관례대로 붉게 칠한다. 버튼의 가리킨 색(Button.module.css의 .icon:hover)에 덮이지 않도록 더 구체적으로 고른다.
  * 붉은색은 곡의 색을 따르지 않아 어느 바탕에서도 같은 뜻으로 읽힌다.
@@ -388,48 +380,45 @@
   padding-right: var(--input-height);
 }
 
-/* 입력칸이 비어 있고 초점이 없을 때 오른쪽에 보이는 `/` 단축키 알약 배지(원형 버튼과 구분되도록 가로로 넓은 알약 형태, 오른쪽 호와 동심원). */
-.slashHint {
-  position: absolute;
-  top: 50%;
-  right: 0.5rem;
-  z-index: 2;
+/* 입력칸 `/` 배지(.slashHint)와 메뉴 키캡 배지(.enterHint)의 공통 알약 스타일 */
+.slashHint,
+.enterHint {
   display: inline-grid;
   place-items: center;
   min-width: 2rem;
   height: 1.5rem;
-  padding: 0 0.625rem;
   border-radius: 999px;
-  background-color: var(--glass);
   color: var(--fg-muted);
   font-family: inherit;
   font-size: var(--text-caption);
   font-weight: 600;
   line-height: 1;
+}
+
+.slashHint {
+  position: absolute;
+  top: 50%;
+  right: 0.5rem;
+  z-index: 2;
+  padding: 0 0.625rem;
+  background-color: var(--glass);
   pointer-events: none;
   transform: translateY(-50%);
   transition: opacity var(--dur-xs) ease;
+}
+
+.enterHint {
+  flex: none;
+  padding: 0 0.5rem;
+  background-color: var(--glass-hover);
 }
 
 .search:focus-within .slashHint {
   opacity: 0;
 }
 
-.suggestionIcon {
-  flex: none;
-  color: var(--fg);
-  font-size: var(--icon-sm);
-  opacity: var(--fg-muted-alpha);
-}
-
 .thumbRound {
   border-radius: 50%;
-}
-
-.suggestionDivider {
-  height: 1px;
-  margin: 0.375rem 0.75rem;
-  background-image: var(--divider-line);
 }
 
 /*
@@ -446,7 +435,9 @@
   z-index: 2;
 }
 
-.clear::after {
+.clear::after,
+.historyRemove::after,
+.airplayRefresh::after {
   content: "";
   position: absolute;
   inset: -0.375rem;
@@ -654,10 +645,7 @@
   --menu-width: 19rem;
 }
 
-.navMenu .menuTitle {
-  padding: 0 0.75rem 0 calc(var(--origin) + 0.5rem);
-}
-
+.navMenu .menuTitle,
 .navMenu .menuBackRow {
   padding: 0 0.75rem 0 calc(var(--origin) + 0.5rem);
 }
@@ -1213,13 +1201,6 @@
   position: relative;
 }
 
-.historyRemove::after {
-  content: "";
-  position: absolute;
-  inset: -0.375rem;
-  border-radius: 50%;
-}
-
 /* 썸네일 자리. 지금 곡 표시(PlayingBars)를 썸네일과 같은 모양으로 덮는다. */
 .thumbBox {
   position: relative;
@@ -1290,23 +1271,6 @@
   }
 }
 
-/* 버튼처럼 좌우가 완전히 둥근 키캡 배지(Enter, ? 등). 1글자 키도 균형 잡힌 알약이 되도록 최소 너비를 둔다. */
-.enterHint {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  min-width: 2rem;
-  height: 1.5rem;
-  padding: 0 0.5rem;
-  border-radius: 999px;
-  background-color: var(--glass-hover);
-  color: var(--fg-muted);
-  font-family: inherit;
-  font-size: var(--text-caption);
-  font-weight: 600;
-  line-height: 1;
-}
-
 /* 안내 문구("검색 기록이 없습니다." 등). 검색칸 글자와 같은 세로줄에서 시작한다. */
 .searchMessage {
   padding: 0.5rem calc(var(--input-height) * 0.4);
@@ -1316,12 +1280,16 @@
   text-wrap: pretty;
 }
 
-.groupLabel {
-  padding: 0.5rem 0.75rem 0.375rem;
+.groupLabel,
+.airplaySectionTitle {
   color: var(--fg-muted);
   font-size: var(--text-caption);
   font-weight: 600;
   letter-spacing: 0.02em;
+}
+
+.groupLabel {
+  padding: 0.5rem 0.75rem 0.375rem;
 }
 
 .item {
@@ -1409,7 +1377,9 @@
   gap: 0.375rem;
 }
 
-/* 하위 메뉴 화살표 */
+/* 동작 항목·검색 제안 아이콘 및 하위 메뉴 화살표. 반투명 color 대신 불투명 색 + opacity로 fill+stroke 겹침을 막는다. */
+.itemIcon,
+.suggestionIcon,
 svg.itemEnd,
 .itemChevron {
   flex: none;
@@ -1424,29 +1394,40 @@ svg.itemCheck {
   opacity: 1;
 }
 
-.item[role="menuitemradio"][aria-checked="true"] {
+.item[role="menuitemradio"][aria-checked="true"],
+.airplayDevice[aria-checked="true"] {
   background-color: var(--glass);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .item[role="menuitemradio"][aria-checked="true"]:hover {
+  .item[role="menuitemradio"][aria-checked="true"]:hover,
+  .airplayDevice[aria-checked="true"]:hover {
     background-color: var(--glass-hover);
   }
 }
 
-.item[role="menuitemradio"][aria-checked="true"]:focus-visible {
+.item[role="menuitemradio"][aria-checked="true"]:focus-visible,
+.airplayDevice[aria-checked="true"]:focus-visible {
   background-color: var(--glass-hover);
 }
 
 /*
- * 항목 묶음 사이의 구분선(곡 메뉴: 곡을 어디에 넣는 항목들과 검색·복사 사이). 현재 재생목록 패널의 구분선과 같은 모양이다:
- * 양 끝이 서서히 사라지는 1px 선, 패널 바탕에서 뽑은 옅은 색(globals.css의 --divider-line).
- * 항목의 아이콘·글자와 같은 세로줄에서 시작하고 끝난다.
+ * 항목 묶음 사이의 구분선(곡 메뉴·검색 제안·AirPlay/정보 패널): 양 끝이 서서히 사라지는 1px 선(--divider-line).
  */
-.menuDivider {
+.menuDivider,
+.suggestionDivider,
+.airplayDivider {
   height: 1px;
   margin: 0.5rem 0.75rem;
   background-image: var(--divider-line);
+}
+
+.suggestionDivider {
+  margin-block: 0.375rem;
+}
+
+.airplayDivider {
+  margin-block: 0;
 }
 
 /* 켜고 끄는 항목의 스위치. 항목의 한가운데에 놓인다(.itemEnd). 손잡이는 둘레에서 0.125rem씩 떨어진다. */
@@ -1515,16 +1496,30 @@ svg.itemCheck {
   padding: 0.375rem 0.75rem 0.5rem;
 }
 
-/* AirPlay 출력 장치 선택 · 지연 설정 */
-.airplayPanel {
+/* AirPlay 출력 장치 선택 · 정보/업데이트 하위 패널 공통 수직 스택 */
+.airplayPanel,
+.aboutPanel,
+.updateBody {
   display: flex;
   flex-direction: column;
   gap: 0.625rem;
   margin-top: 0.375rem;
+}
+
+.airplayPanel {
   padding-bottom: 0.25rem;
 }
 
-.airplayGroup {
+.aboutPanel {
+  padding-bottom: 0.125rem;
+}
+
+.updateBody {
+  padding: 0 0.25rem 0.125rem;
+}
+
+.airplayGroup,
+.airplayList {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
@@ -1554,31 +1549,11 @@ svg.itemCheck {
   padding: 0 0.375rem 0 0.75rem;
 }
 
-.airplaySectionTitle {
-  color: var(--fg-muted);
-  font-size: var(--text-caption);
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
 .airplayRefresh {
   --button-size: 1.75rem;
   --button-icon: 1rem;
 
   position: relative;
-}
-
-.airplayRefresh::after {
-  content: "";
-  position: absolute;
-  inset: -0.375rem;
-  border-radius: 50%;
-}
-
-.airplayList {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
 }
 
 .airplayDevice {
@@ -1609,20 +1584,6 @@ svg.itemCheck {
 .airplayDevice:focus-visible {
   background-color: var(--glass);
   outline-offset: -2px;
-}
-
-.airplayDevice[aria-checked="true"] {
-  background-color: var(--glass);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .airplayDevice[aria-checked="true"]:hover {
-    background-color: var(--glass-hover);
-  }
-}
-
-.airplayDevice[aria-checked="true"]:focus-visible {
-  background-color: var(--glass-hover);
 }
 
 .airplayBadge {
@@ -1684,19 +1645,26 @@ svg.itemCheck {
   white-space: nowrap;
 }
 
-.airplayDot {
+.airplayDot,
+.aboutStatusDot {
   flex: none;
   width: 0.375rem;
   height: 0.375rem;
   border-radius: 50%;
 }
 
-.airplayDot[data-status="connected"] {
+.airplayDot[data-status="connected"],
+.aboutStatusDot[data-status="ok"] {
   background-color: #4ade80;
 }
 
-.airplayDot[data-status="busy"] {
+.airplayDot[data-status="busy"],
+.aboutStatusDot[data-status="busy"] {
   background-color: #fbbf24;
+}
+
+.aboutStatusDot[data-status="busy"] {
+  animation: skeleton-pulse 0.9s ease-in-out infinite alternate;
 }
 
 .airplayEmpty {
@@ -1710,12 +1678,8 @@ svg.itemCheck {
   text-wrap: pretty;
 }
 
-.airplayMeta {
-  font-variant-numeric: tabular-nums;
-}
-
-.airplayError {
-  margin: 0.25rem 0.25rem 0;
+.airplayError,
+.aboutError {
   padding: 0.5rem 0.75rem;
   border-radius: 0.75rem;
   background-color: var(--danger-glass);
@@ -1728,10 +1692,8 @@ svg.itemCheck {
   user-select: text;
 }
 
-.airplayDivider {
-  height: 1px;
-  margin: 0 0.75rem;
-  background-image: var(--divider-line);
+.airplayError {
+  margin: 0.25rem 0.25rem 0;
 }
 
 .airplayLatency {
@@ -1808,23 +1770,6 @@ svg.itemCheck {
   transform: scale(0.96);
 }
 
-.airplayLatencyOptionActive {
-  background-color: var(--control-on);
-  color: var(--control-hole);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .airplayLatencyOptionActive:hover {
-    background-color: var(--control-on);
-    color: var(--control-hole);
-  }
-}
-
-.airplayLatencyOptionActive:focus-visible {
-  background-color: var(--control-on);
-  color: var(--control-hole);
-}
-
 /* 5밴드 그래픽 이퀄라이저 하위 화면 */
 .eqPanel {
   display: flex;
@@ -1869,16 +1814,24 @@ svg.itemCheck {
   transform: scale(0.96);
 }
 
+.airplayLatencyOptionActive,
 .eqPresetActive {
   background-color: var(--control-on);
   color: var(--control-hole);
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .airplayLatencyOptionActive:hover,
   .eqPresetActive:hover {
     background-color: var(--control-on);
     color: var(--control-hole);
   }
+}
+
+.airplayLatencyOptionActive:focus-visible,
+.eqPresetActive:focus-visible {
+  background-color: var(--control-on);
+  color: var(--control-hole);
 }
 
 .eqBands {
@@ -2055,24 +2008,20 @@ svg.itemCheck {
   background-color: #60a5fa;
 }
 
-/* 앱 정보 및 인앱 업데이트 하위 화면 */
-.aboutPanel {
+/* 앱 정보 및 계정 요약 카드 공통 표면 */
+.aboutCard,
+.accountCard {
   display: flex;
   flex-direction: column;
-  gap: 0.625rem;
-  margin-top: 0.375rem;
-  padding-bottom: 0.125rem;
-}
-
-.aboutCard {
-  display: flex;
-  flex-direction: column;
-  gap: 0.375rem;
-  padding: 0.875rem;
   border: 1px solid rgb(255 255 255 / 0.07);
   border-radius: calc(var(--radius) - var(--pad));
   background-color: rgb(255 255 255 / 0.05);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06);
+}
+
+.aboutCard {
+  gap: 0.375rem;
+  padding: 0.875rem;
 }
 
 .aboutHead {
@@ -2097,7 +2046,8 @@ svg.itemCheck {
   letter-spacing: -0.01em;
 }
 
-.aboutVersion {
+.aboutVersion,
+.aboutVersionCurrent {
   color: var(--fg-muted);
   font-size: var(--text-meta);
   font-weight: 500;
@@ -2114,15 +2064,9 @@ svg.itemCheck {
 }
 
 .accountCard {
-  display: flex;
-  flex-direction: column;
   gap: 0.25rem;
   margin: 0.375rem 0 0.25rem;
   padding: 0.75rem 0.875rem;
-  border: 1px solid rgb(255 255 255 / 0.07);
-  border-radius: calc(var(--radius) - var(--pad));
-  background-color: rgb(255 255 255 / 0.05);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06);
 }
 
 .accountName {
@@ -2184,22 +2128,6 @@ svg.itemCheck {
   min-width: 0;
 }
 
-.aboutStatusDot {
-  flex: none;
-  width: 0.375rem;
-  height: 0.375rem;
-  border-radius: 50%;
-}
-
-.aboutStatusDot[data-status="ok"] {
-  background-color: #4ade80;
-}
-
-.aboutStatusDot[data-status="busy"] {
-  background-color: #fbbf24;
-  animation: skeleton-pulse 0.9s ease-in-out infinite alternate;
-}
-
 .aboutStatusText {
   color: var(--fg);
   font-size: var(--text-meta);
@@ -2222,13 +2150,7 @@ svg.itemCheck {
 }
 
 .aboutVersionCurrent {
-  color: var(--fg-muted);
-  font-size: var(--text-meta);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
   line-height: 1.35;
-  cursor: text;
-  user-select: text;
 }
 
 .aboutVersionArrow {
@@ -2341,19 +2263,6 @@ svg.itemCheck {
   animation-play-state: paused;
 }
 
-.aboutError {
-  padding: 0.5rem 0.75rem;
-  border-radius: 0.75rem;
-  background-color: var(--danger-glass);
-  color: var(--danger);
-  font-size: var(--text-caption);
-  line-height: 1.45;
-  word-break: keep-all;
-  text-wrap: pretty;
-  cursor: text;
-  user-select: text;
-}
-
 .aboutActions {
   display: flex;
   flex-direction: column;
@@ -2393,27 +2302,11 @@ svg.itemCheck {
   flex-direction: column;
 }
 
-/* 동작 항목(곡 메뉴 등) 앞의 아이콘. 반투명 color 대신 불투명 색 + opacity를 써서 fill+stroke 겹침 현상을 막는다. */
-.itemIcon {
-  flex: none;
-  color: var(--fg);
-  font-size: var(--icon-sm);
-  opacity: var(--fg-muted-alpha);
-}
-
 /* Windows 고대비 테마(forced-colors): 배경색만으로 그리는 스위치·EQ·진행 막대·활성 항목·패널 경계를 시스템 색으로 뚜렷하게 세운다. */
 @media (forced-colors: active) {
   .morph,
   .menu,
-  .searchPanel {
-    outline: 1px solid ButtonBorder;
-    outline-offset: -1px;
-    background-color: Canvas;
-    color: CanvasText;
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
-
+  .searchPanel,
   .input {
     outline: 1px solid ButtonBorder;
     outline-offset: -1px;
@@ -2438,25 +2331,6 @@ svg.itemCheck {
   .floatingClose {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
-  }
-
-  .floatingClose {
-    border: 1px solid ButtonBorder;
-    background-color: Canvas;
-    color: CanvasText;
-  }
-
-  .searchCompactTrigger[aria-pressed="true"] {
-    forced-color-adjust: none;
-    outline: 1px solid Highlight;
-    outline-offset: -1px;
-    background-color: Highlight;
-    color: HighlightText;
-  }
-
-  .searchCompactTrigger[aria-pressed="true"]:focus-visible {
-    outline: 2px solid CanvasText;
-    outline-offset: 2px;
   }
 
   .menuButton.navButton[aria-pressed="true"] > :is(svg, [data-icon-swap]),
@@ -2544,24 +2418,6 @@ svg.itemCheck {
     background-color: HighlightText;
   }
 
-  .airplayBadge {
-    border: 1px solid ButtonBorder;
-    background-color: Canvas;
-    color: CanvasText;
-  }
-
-  .airplayDevice[aria-checked="true"] .airplayBadge {
-    forced-color-adjust: none;
-    border-color: HighlightText;
-    background-color: HighlightText;
-    color: Highlight;
-  }
-
-  .airplayLatencyGrid {
-    border: 1px solid ButtonBorder;
-    background-color: Canvas;
-  }
-
   .airplayLatencyOption,
   .eqPreset {
     outline: 1px solid ButtonBorder;
@@ -2576,6 +2432,7 @@ svg.itemCheck {
     outline-offset: 2px;
   }
 
+  .searchCompactTrigger[aria-pressed="true"],
   .airplayLatencyOptionActive,
   .airplayLatencyOptionActive:hover,
   .airplayLatencyOptionActive:focus-visible,
@@ -2589,6 +2446,7 @@ svg.itemCheck {
     color: HighlightText;
   }
 
+  .searchCompactTrigger[aria-pressed="true"]:focus-visible,
   .airplayLatencyOptionActive:focus-visible,
   .eqPresetActive:focus-visible {
     outline: 2px solid CanvasText;
@@ -2643,18 +2501,16 @@ svg.itemCheck {
     background-image: none;
   }
 
+  .floatingClose,
+  .airplayBadge,
+  .airplayLatencyGrid,
   .aboutCard,
   .accountCard,
   .aboutNotes,
   .aboutProgressBlock,
   .airplayEmpty,
   .airplayError,
-  .aboutError {
-    border: 1px solid ButtonBorder;
-    background-color: Canvas;
-    color: CanvasText;
-  }
-
+  .aboutError,
   .slashHint,
   .enterHint,
   .accountBadge,
@@ -2662,6 +2518,13 @@ svg.itemCheck {
     border: 1px solid ButtonBorder;
     background-color: Canvas;
     color: CanvasText;
+  }
+
+  .airplayDevice[aria-checked="true"] .airplayBadge {
+    forced-color-adjust: none;
+    border-color: HighlightText;
+    background-color: HighlightText;
+    color: Highlight;
   }
 
   .aboutVersionPill {

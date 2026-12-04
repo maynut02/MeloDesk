@@ -2,8 +2,6 @@ import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from "
 import type { BackdropColors } from "@/lib/palette";
 import styles from "./Backdrop.module.css";
 
-export { useAlbumColors } from "./useAlbumColors";
-
 /**
  * 활성 배경이 재생 중 실제로 움직인 누적 시간(ms).
  * 마운트된 동안에는 `--backdrop-phase`를 덮어쓰지 않고 `animation-play-state`만 전환해

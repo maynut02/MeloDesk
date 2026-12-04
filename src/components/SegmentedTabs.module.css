@@ -63,18 +63,6 @@
   transform: scale(0.97);
 }
 
-/* 툴바 검색칸(2.25rem)과 높이를 맞춘 컴팩트 단계 */
-.compact {
-  --tabs-pad: 0.1875rem;
-  --tabs-gap: 0.1875rem;
-}
-
-.compact .tab {
-  min-height: 1.875rem;
-  padding: 0 0.875rem;
-  font-size: var(--text-meta);
-}
-
 .tab[aria-selected="true"] {
   color: var(--fg);
 }
