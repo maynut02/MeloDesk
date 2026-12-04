@@ -1,7 +1,4 @@
-import { Icon, type IconProps } from "./iconsBase";
-
-const SPEAKER_PATH =
-  "M3.05 6 L4.75 6 L6.657 4.239 C7.17 3.766 8 4.13 8 4.827 L8 11.173 C8 11.87 7.17 12.234 6.657 11.761 L4.75 10 L3.05 10 C2.608 10 2.25 9.642 2.25 9.2 L2.25 6.8 C2.25 6.358 2.608 6 3.05 6 Z";
+import { Icon, SPEAKER_PATH, type IconProps } from "./iconsBase";
 
 /** play (solid). 삼각형 무게중심을 x = 8.0에 맞추기 위해 오른쪽으로 +0.5 단위 광학 보정했다. */
 export function PlayIcon(props: IconProps) {
@@ -57,40 +54,44 @@ export function VolumeOffIcon(props: IconProps) {
   );
 }
 
-/** 이전 곡 (solid). 재생 아이콘의 세모를 왼쪽으로 뒤집고 앞에 막대를 세웠다. */
+/** 이전 곡 (solid). NextIcon의 정확한 좌우 반전(x → 16 - x)으로 20px에서도 막대와 세모 사이 간격을 확보한다. */
 export function PreviousIcon(props: IconProps) {
   return (
     <Icon solid {...props}>
       <path
-        d="M11.213 3.728 L5.826 7.156 C5.208 7.549 5.208 8.451 5.826 8.844 L11.213 12.272 C11.879 12.696 12.75 12.217 12.75 11.428 L12.75 4.572 C12.75 3.783 11.879 3.304 11.213 3.728 Z"
+        d="M11.65 3.728 L6.26 7.156 C5.64 7.549 5.64 8.451 6.26 8.844 L11.65 12.272 C12.31 12.696 13.18 12.217 13.18 11.428 V4.572 C13.18 3.783 12.31 3.304 11.65 3.728 Z"
         fill="currentColor"
       />
-      <rect x="3.25" y="3.5" width="1.5" height="9" rx="0.75" fill="currentColor" />
+      <rect x="2.8" y="3.5" width="1.5" height="9" rx="0.75" fill="currentColor" />
     </Icon>
   );
 }
 
-/** 다음 곡 (solid). 재생 아이콘의 세모 뒤에 막대를 세웠다. */
+/** 다음 곡 (solid). 재생 아이콘의 세모 뒤에 막대를 세우고 20px에서도 여백이 분리되도록 배치했다. */
 export function NextIcon(props: IconProps) {
   return (
     <Icon solid {...props}>
       <path
-        d="M4.787 3.728 L10.174 7.156 C10.792 7.549 10.792 8.451 10.174 8.844 L4.787 12.272 C4.121 12.696 3.25 12.217 3.25 11.428 L3.25 4.572 C3.25 3.783 4.121 3.304 4.787 3.728 Z"
+        d="M4.35 3.728 L9.74 7.156 C10.36 7.549 10.36 8.451 9.74 8.844 L4.35 12.272 C3.69 12.696 2.82 12.217 2.82 11.428 V4.572 C2.82 3.783 3.69 3.304 4.35 3.728 Z"
         fill="currentColor"
       />
-      <rect x="11.25" y="3.5" width="1.5" height="9" rx="0.75" fill="currentColor" />
+      <rect x="11.7" y="3.5" width="1.5" height="9" rx="0.75" fill="currentColor" />
     </Icon>
   );
 }
 
-/** 현재 재생목록 (outline). 줄 셋과 재생 세모. */
+/** 현재 재생목록 (outline). 줄 셋과 둥근 채움 재생 세모(stroke="none"으로 1.75px 외곽선 비대를 막는다). */
 export function QueueIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <line x1="2.25" y1="3.5" x2="13.75" y2="3.5" />
-      <line x1="2.25" y1="8" x2="7.75" y2="8" />
-      <line x1="2.25" y1="12.5" x2="7.75" y2="12.5" />
-      <path d="M10.75 7.75 L13.75 10.125 L10.75 12.5 Z" fill="currentColor" />
+      <line x1="2.25" y1="3.75" x2="13.75" y2="3.75" />
+      <line x1="2.25" y1="8" x2="7.5" y2="8" />
+      <line x1="2.25" y1="12.25" x2="7.5" y2="12.25" />
+      <path
+        d="M11.1 7.4 L14.0 9.45 C14.48 9.79 14.48 10.46 14.0 10.8 L11.1 12.85 C10.6 13.2 9.95 12.84 9.95 12.2 V8.05 C9.95 7.41 10.6 7.05 11.1 7.4 Z"
+        fill="currentColor"
+        stroke="none"
+      />
     </Icon>
   );
 }

@@ -1,5 +1,5 @@
 import type { AirPlayDeviceKind } from "@/lib/bridge";
-import { Icon, SOLID_STROKE, type IconProps } from "./iconsBase";
+import { Icon, SPEAKER_PATH, type IconProps } from "./iconsBase";
 
 /** repeat-one (outline) */
 export function RepeatOneIcon(props: IconProps) {
@@ -130,8 +130,8 @@ export function MaximizeIcon(props: IconProps) {
 export function RestoreIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <rect x="3.25" y="5.5" width="7.25" height="7.25" rx="2" />
-      <path d="M5.75 3.25 H10.75 A2 2 0 0 1 12.75 5.25 V10.25" />
+      <rect x="2.75" y="5.5" width="7.5" height="7.5" rx="1.75" />
+      <path d="M5.5 3 H11.25 A2 2 0 0 1 13.25 5 V10.75" />
     </Icon>
   );
 }
@@ -190,11 +190,11 @@ export function PlaylistIcon(props: IconProps) {
 export function ShuffleIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <path d="M2.25 4.5 H4.1 C4.95 4.5 5.74 4.93 6.2 5.64 L9.3 10.36 C9.76 11.07 10.55 11.5 11.4 11.5 H13.5" />
-      <path d="M2.25 11.5 H4.1 C4.95 11.5 5.74 11.07 6.2 10.36 L6.45 9.98" />
-      <path d="M9.05 6.02 L9.3 5.64 C9.76 4.93 10.55 4.5 11.4 4.5 H13.5" />
-      <path d="M11.75 2.5 L13.75 4.5 L11.75 6.5" />
-      <path d="M11.75 9.5 L13.75 11.5 L11.75 13.5" />
+      <path d="M2.25 4.5 H4.1 C5.1 4.5 5.95 5.0 6.5 5.85 L9.5 10.15 C10.05 11.0 10.9 11.5 11.9 11.5 H13.5" />
+      <path d="M2.25 11.5 H4.1 C5.1 11.5 5.95 11.0 6.5 10.15 L6.75 9.8" />
+      <path d="M9.25 6.2 L9.5 5.85 C10.05 5.0 10.9 4.5 11.9 4.5 H13.5" />
+      <path d="M11.5 2.5 L13.5 4.5 L11.5 6.5" />
+      <path d="M11.5 9.5 L13.5 11.5 L11.5 13.5" />
     </Icon>
   );
 }
@@ -319,16 +319,24 @@ export function HeartIcon({ solid = false, ...props }: IconProps & { solid?: boo
   );
 }
 
-/** 엄지 내림 (outline, solid). 싫어요에 쓴다. solid는 속을 채운 모양이다(싫어요를 누른 곡). */
+/** 엄지 내림 (outline, solid). 싫어요에 쓴다. solid는 소매와 손등 사이에 선명한 여백을 둔 채움 모양이다. */
 export function ThumbDownIcon({ solid = false, ...props }: IconProps & { solid?: boolean }) {
-  const fill = solid ? "currentColor" : "none";
+  if (solid) {
+    return (
+      <Icon solid {...props}>
+        <rect x="1.85" y="2.8" width="2.55" height="6.5" rx="1.1" fill="currentColor" stroke="none" />
+        <path
+          d="M5.75 3.65 A0.85 0.85 0 0 1 6.6 2.8 H11.55 C12.75 2.8 13.7 3.65 13.9 4.85 L14.4 7.85 C14.62 9.15 13.62 10.35 12.3 10.35 H9.55 L9.92 12.1 C10.15 13.15 9.35 14.15 8.28 14.15 C7.68 14.15 7.13 13.82 6.86 13.28 L5.92 11.25 C5.8 11.0 5.75 10.72 5.75 10.45 Z"
+          fill="currentColor"
+          stroke="none"
+        />
+      </Icon>
+    );
+  }
   return (
     <Icon {...props}>
-      <path
-        d="M5.5 9 L7.75 13.4 C8.75 13.4 9.5 12.55 9.35 11.55 L9.05 9.75 H11.9 C12.85 9.75 13.55 8.9 13.35 7.95 L12.6 4.45 C12.45 3.75 11.85 3.25 11.15 3.25 H5.5 Z"
-        fill={fill}
-      />
-      <path d="M2.75 3.25 H5.5 V9 H2.75 Z" fill={fill} />
+      <path d="M5.25 3.15 H3.45 A1.2 1.2 0 0 0 2.25 4.35 V8.05 A1.2 1.2 0 0 0 3.45 9.25 H5.25" />
+      <path d="M5.25 3.15 H11.15 C12.1 3.15 12.9 3.82 13.06 4.75 L13.55 7.65 C13.73 8.7 12.92 9.65 11.85 9.65 H9.05 L9.42 11.75 C9.58 12.6 8.92 13.4 8.05 13.4 C7.58 13.4 7.15 13.14 6.94 12.72 L5.25 9.25 V3.15 Z" />
     </Icon>
   );
 }
@@ -345,26 +353,26 @@ export function BookmarkIcon({ solid = false, ...props }: IconProps & { solid?: 
   );
 }
 
-/** 믹스 (outline). 가운데 점에서 양옆으로 퍼지는 전파. 그 곡에서 시작하는 믹스와 설정의 자동 재생에 쓴다. */
+/** 믹스 (outline). 가운데 점에서 양옆으로 퍼지는 전파. 그 곡에서 시작하는 믹스와 설정의 동적 목록에 쓴다. */
 export function MixIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <circle cx="8" cy="8" r="1.1" fill="currentColor" />
-      <path d="M5.6 5.6 A3.4 3.4 0 0 0 5.6 10.4" />
-      <path d="M10.4 5.6 A3.4 3.4 0 0 1 10.4 10.4" />
-      <path d="M3.55 3.55 A6.3 6.3 0 0 0 3.55 12.45" />
-      <path d="M12.45 3.55 A6.3 6.3 0 0 1 12.45 12.45" />
+      <circle cx="8" cy="8" r="1.25" fill="currentColor" stroke="none" />
+      <path d="M5.49 5.49 A3.55 3.55 0 0 0 5.49 10.51" />
+      <path d="M10.51 5.49 A3.55 3.55 0 0 1 10.51 10.51" />
+      <path d="M3.99 3.54 A6 6 0 0 0 3.99 12.46" />
+      <path d="M12.01 3.54 A6 6 0 0 1 12.01 12.46" />
     </Icon>
   );
 }
 
-/** 압정 (outline). 다시 듣기에 고정에 쓴다. */
+/** 압정 (outline). 45° 기울인 둥근 압정 실루엣. 다시 듣기에 고정에 쓴다. */
 export function PinIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <line x1="5.5" y1="2.75" x2="10.5" y2="2.75" />
-      <path d="M6.5 2.75 V6.25 L4.5 9.25 H11.5 L9.5 6.25 V2.75" />
-      <line x1="8" y1="9.25" x2="8" y2="13.5" />
+      <line x1="9.5" y1="2.5" x2="13.5" y2="6.5" />
+      <path d="M10.25 3.25 L7.5 6.0 C6.2 5.7 5.0 6.0 4.25 6.75 L9.25 11.75 C10.0 11.0 10.3 9.8 10.0 8.5 L12.75 5.75" />
+      <line x1="6.75" y1="9.25" x2="2.75" y2="13.25" />
     </Icon>
   );
 }
@@ -413,28 +421,30 @@ export function RefreshIcon(props: IconProps) {
   );
 }
 
-/** 이퀄라이저 슬라이더 (outline). 설정의 이퀄라이저 항목에 쓴다. */
+/** 이퀄라이저 슬라이더 (outline). 빈 원형 노브와 끊어진 트랙선으로 20px 가독성을 확보한다. */
 export function SlidersIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <line x1="3.75" y1="2.75" x2="3.75" y2="13.25" />
-      <line x1="8" y1="2.75" x2="8" y2="13.25" />
-      <line x1="12.25" y1="2.75" x2="12.25" y2="13.25" />
-      <circle cx="3.75" cy="5.5" r="1.35" fill="currentColor" stroke="none" />
-      <circle cx="8" cy="10.25" r="1.35" fill="currentColor" stroke="none" />
-      <circle cx="12.25" cy="6.75" r="1.35" fill="currentColor" stroke="none" />
+      <line x1="3.5" y1="2.5" x2="3.5" y2="4.15" />
+      <circle cx="3.5" cy="5.75" r="1.6" />
+      <line x1="3.5" y1="7.35" x2="3.5" y2="13.5" />
+      <line x1="8" y1="2.5" x2="8" y2="8.4" />
+      <circle cx="8" cy="10" r="1.6" />
+      <line x1="8" y1="11.6" x2="8" y2="13.5" />
+      <line x1="12.5" y1="2.5" x2="12.5" y2="5.15" />
+      <circle cx="12.5" cy="6.75" r="1.6" />
+      <line x1="12.5" y1="8.35" x2="12.5" y2="13.5" />
     </Icon>
   );
 }
 
-/** 볼륨 평준화 (outline). 높낮이를 일정하게 맞춘 음량 막대. */
+/** 음량 평준화 (outline). IconMCP 스피커 본체와 균일 음량(=) 표식. */
 export function NormalizeIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <line x1="2.5" y1="4.5" x2="13.5" y2="4.5" />
-      <line x1="3.75" y1="12.5" x2="3.75" y2="7" />
-      <line x1="8" y1="12.5" x2="8" y2="7" />
-      <line x1="12.25" y1="12.5" x2="12.25" y2="7" />
+      <path d={SPEAKER_PATH} />
+      <line x1="10.5" y1="6.35" x2="13.75" y2="6.35" />
+      <line x1="10.5" y1="9.65" x2="13.75" y2="9.65" />
     </Icon>
   );
 }
@@ -475,11 +485,12 @@ export function ExternalLinkIcon(props: IconProps) {
 export function KeyboardIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <rect x="2" y="4" width="12" height="8" rx="1.75" />
-      <line x1="4.25" y1="6.75" x2="5" y2="6.75" />
-      <line x1="7.5" y1="6.75" x2="8.5" y2="6.75" />
-      <line x1="11" y1="6.75" x2="11.75" y2="6.75" />
-      <line x1="5" y1="9.5" x2="11" y2="9.5" />
+      <rect x="1.75" y="3.75" width="12.5" height="8.5" rx="2" />
+      <circle cx="4.5" cy="6.6" r="0.72" fill="currentColor" stroke="none" />
+      <circle cx="6.85" cy="6.6" r="0.72" fill="currentColor" stroke="none" />
+      <circle cx="9.15" cy="6.6" r="0.72" fill="currentColor" stroke="none" />
+      <circle cx="11.5" cy="6.6" r="0.72" fill="currentColor" stroke="none" />
+      <line x1="5.25" y1="9.6" x2="10.75" y2="9.6" />
     </Icon>
   );
 }
@@ -489,22 +500,26 @@ export function BellIcon({ solid = false, ...props }: IconProps & { solid?: bool
   return (
     <Icon {...props}>
       <path
-        d="M8 2.5 A3.5 3.5 0 0 0 4.5 6 V8.75 L3 11 H13 L11.5 8.75 V6 A3.5 3.5 0 0 0 8 2.5 Z"
+        d="M8 2.25 C5.75 2.25 4.35 3.85 4.35 6.1 V8.2 C4.35 9.05 3.9 9.75 3.25 10.25 C2.85 10.55 3.05 11.15 3.55 11.15 H12.45 C12.95 11.15 13.15 10.55 12.75 10.25 C12.1 9.75 11.65 9.05 11.65 8.2 V6.1 C11.65 3.85 10.25 2.25 8 2.25 Z"
         fill={solid ? "currentColor" : "none"}
       />
-      <path d="M6.5 11.25 A1.5 1.5 0 0 0 9.5 11.25" />
+      <path d="M6.5 13.2 A1.7 1.7 0 0 0 9.5 13.2" />
     </Icon>
   );
 }
 
-/** AirPlay 오디오 출력 (outline). 동심원 음파와 하단 삼각형. */
+/** AirPlay 오디오 출력 (outline). 동심원 음파와 하단 둥근 채움 삼각형(stroke="none"으로 CSS 외곽선 덮어쓰기를 피한다). */
 export function AirPlayIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <path d="M4.2 11.65 A5.5 5.5 0 1 1 11.8 11.65" />
-      <path d="M5.85 9.8 A3.1 3.1 0 1 1 10.15 9.8" />
-      <circle cx="8" cy="7.5" r="0.95" fill="currentColor" stroke="none" />
-      <path d="M8 10.7 L11.1 13.9 H4.9 Z" fill="currentColor" strokeWidth={SOLID_STROKE} />
+      <path d="M4.1 11.15 A5.25 5.25 0 1 1 11.9 11.15" />
+      <path d="M5.9 9.55 A2.85 2.85 0 1 1 10.1 9.55" />
+      <circle cx="8" cy="7.6" r="0.95" fill="currentColor" stroke="none" />
+      <path
+        d="M7.58 10.65 Q8 10.15 8.42 10.65 L10.92 13.52 Q11.32 13.98 10.7 13.98 H5.3 Q4.68 13.98 5.08 13.52 Z"
+        fill="currentColor"
+        stroke="none"
+      />
     </Icon>
   );
 }
@@ -535,8 +550,8 @@ export function ComputerIcon(props: IconProps) {
 function HomePodMiniIcon(props: IconProps) {
   return (
     <Icon {...props}>
-      <ellipse cx="8" cy="4.95" rx="3.2" ry="1.15" />
-      <path d="M4.8 4.95 C2.2 6.4 2.1 10.6 4.5 12.65 C4.95 13.05 5.5 13.25 6.15 13.25 H9.85 C10.5 13.25 11.05 13.05 11.5 12.65 C13.9 10.6 13.8 6.4 11.2 4.95" />
+      <ellipse cx="8" cy="4.4" rx="3.1" ry="1.05" />
+      <path d="M4.9 4.4 C2.3 5.8 2.2 10.0 4.55 12.05 C5.0 12.45 5.55 12.65 6.2 12.65 H9.8 C10.45 12.65 11.0 12.45 11.45 12.05 C13.8 10.0 13.7 5.8 11.1 4.4" />
     </Icon>
   );
 }
