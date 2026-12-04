@@ -13,6 +13,7 @@ import {
   END_GUARD_MS,
   MIN_RESTORE_MS,
   readInterpolatedMs,
+  resolveInitialRestore,
   resolveRestoredDurationMs,
   SEEK_SETTLE_MS,
   SEEK_TOLERANCE_MS,
@@ -236,6 +237,45 @@ describe("Settings, PlayerStores, Library, Updater, AirPlay & Version Manifests 
           assert.equal(res.held, true);
           assert.strictEqual(res.nextPending, pending);
           assert.equal(res.posMs, target, "stale heartbeat must not pull position backward");
+        }
+      },
+    );
+
+    forall(
+      "resolveInitialRestore preserves fallback duration when starting at 0:00 (saved=null or <MIN_RESTORE_MS) and restores >=MIN_RESTORE_MS positions safely",
+      300,
+      (rng) => {
+        const videoId = "dQw4w9WgXcQ";
+        const savedKind = rng.int(0, 3);
+        const saved =
+          savedKind === 0
+            ? null
+            : {
+                videoId: savedKind === 1 ? "otherVideo1" : videoId,
+                positionMs: savedKind === 2 ? rng.int(0, MIN_RESTORE_MS - 1) : rng.int(MIN_RESTORE_MS, 300_000),
+                durationMs: rng.bool(0.35) ? 0 : rng.int(1, 400_000),
+              };
+        const fallbackDur = rng.bool(0.2) ? gens.adversarialNumber(rng) : rng.int(0, 400_000);
+        return { videoId, saved, fallbackDur };
+      },
+      noShrink,
+      ({ videoId, saved, fallbackDur }) => {
+        const res = resolveInitialRestore(saved, videoId, fallbackDur);
+        assert.ok(Number.isFinite(res.startMs) && res.startMs >= 0);
+        assert.ok(Number.isFinite(res.durationMs) && res.durationMs >= 0);
+
+        const safeFallback = Number.isFinite(fallbackDur) && fallbackDur > 0 ? fallbackDur : 0;
+        const matched = saved && saved.videoId === videoId ? saved : null;
+        const safeSavedDur = matched && Number.isFinite(matched.durationMs) && matched.durationMs > 0 ? matched.durationMs : 0;
+
+        if (!matched || matched.positionMs < MIN_RESTORE_MS) {
+          assert.equal(res.startMs, 0);
+          assert.equal(res.durationMs, safeSavedDur > 0 ? safeSavedDur : safeFallback);
+        } else {
+          assert.equal(res.startMs, matched.positionMs);
+          const expectedDur =
+            safeSavedDur > matched.positionMs ? safeSavedDur : safeFallback > matched.positionMs ? safeFallback : 0;
+          assert.equal(res.durationMs, expectedDur);
         }
       },
     );

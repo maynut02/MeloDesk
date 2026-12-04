@@ -7,10 +7,10 @@ import {
   clampVolume,
   clearPlaybackPosition,
   DRIFT_RESYNC_MS,
-  MIN_RESTORE_MS,
   POSITION_SAVE_INTERVAL_MS,
   positionStore,
   readInterpolatedMs,
+  resolveInitialRestore,
   resolveRestoredDurationMs,
   savePlaybackPosition,
   SEEK_SETTLE_MS,
@@ -307,9 +307,6 @@ export function usePlayer(
   const autoplayRef = useRef(autoplay);
   const fallbackDurationRef = useRef(fallbackDurationMs);
   useLayoutEffect(() => {
-    fallbackDurationRef.current = fallbackDurationMs;
-  }, [fallbackDurationMs]);
-  useLayoutEffect(() => {
     // StrictMode가 같은 effect를 다시 실행해도 처음 정한 자동 재생·크로스페이드·복원 위치는 바꾸지 않는다.
     if (loadRef.current?.id !== videoId) {
       const firstLoad = loadRef.current === null;
@@ -319,17 +316,9 @@ export function usePlayer(
       let startMs = 0;
       let restoredDurationMs = 0;
       if (firstLoad && !play && !crossfaded) {
-        const saved = positionStore.read();
-        if (saved && saved.videoId === videoId && saved.positionMs >= MIN_RESTORE_MS) {
-          startMs = saved.positionMs;
-          const fallbackDur = Number.isFinite(fallbackDurationRef.current) ? fallbackDurationRef.current : 0;
-          restoredDurationMs =
-            saved.durationMs > saved.positionMs
-              ? saved.durationMs
-              : fallbackDur > saved.positionMs
-                ? fallbackDur
-                : 0;
-        }
+        const restored = resolveInitialRestore(positionStore.read(), videoId, fallbackDurationRef.current);
+        startMs = restored.startMs;
+        restoredDurationMs = restored.durationMs;
       } else if (!firstLoad) {
         clearPlaybackPosition();
       }
@@ -386,6 +375,25 @@ export function usePlayer(
       setView((current) => ({ ...current, status: "error", error: message }));
     });
   }, [videoId, receive, bumpClock]);
+
+  // 앱 시작 시 저장된 재생목록에 곡 길이가 없었더라도 곡 정보(`song.info.durationSec`)가 뒤늦게 도착하면
+  // 재생 전(paused/loading/buffering) 진행 막대가 `0:00 / 0:00`에 머물지 않도록 즉시 길이를 반영한다.
+  useLayoutEffect(() => {
+    fallbackDurationRef.current = fallbackDurationMs;
+    if (!Number.isFinite(fallbackDurationMs) || fallbackDurationMs <= 0) return;
+    const cur = stateRef.current;
+    if (cur.videoId !== videoId || cur.durationMs > 0) return;
+    const resolved = resolveRestoredDurationMs(cur.durationMs, cur.status, fallbackDurationMs);
+    if (resolved <= 0) return;
+    restoredDurationRef.current = { videoId, durationMs: resolved };
+    stateRef.current = { ...cur, durationMs: resolved };
+    if (viewRef.current.durationMs !== resolved) {
+      const nextView = { ...viewRef.current, durationMs: resolved };
+      viewRef.current = nextView;
+      setView((current) => (sameView(current, nextView) ? current : nextView));
+    }
+    bumpClock();
+  }, [videoId, fallbackDurationMs, bumpClock]);
 
   const playRequestRef = useRef(playRequest);
   useEffect(() => {

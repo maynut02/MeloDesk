@@ -7246,6 +7246,30 @@ mod tests {
         let clamped = engine.state();
         assert_eq!(clamped.position_ms, 240_000);
         assert_eq!(clamped.duration_ms, 240_000);
+
+        // Relaunching a track saved at 0:00 with a known duration hint must NOT pin progress at 0:00 / 0:00,
+        // and seeking while paused before Play must update start position while keeping duration_ms intact.
+        emitted.lock().unwrap().clear();
+        engine.load_at_with_duration("dQw4w9WgXcQ".to_string(), false, 0, 215_000);
+        let zero_start = engine.state();
+        assert_eq!(zero_start.status, PlayerStatus::Paused);
+        assert_eq!(zero_start.position_ms, 0);
+        assert_eq!(zero_start.duration_ms, 215_000);
+
+        engine.seek(60_000);
+        let sought_paused = engine.state();
+        assert_eq!(sought_paused.status, PlayerStatus::Paused);
+        assert_eq!(sought_paused.position_ms, 60_000);
+        assert_eq!(sought_paused.duration_ms, 215_000);
+
+        engine.play();
+        let after_seek_play = emitted.lock().unwrap().clone();
+        let loading_after_seek = after_seek_play
+            .iter()
+            .find(|s| s.status == PlayerStatus::Loading)
+            .expect("play() after paused seek must emit Loading snapshot");
+        assert_eq!(loading_after_seek.position_ms, 60_000);
+        assert_eq!(loading_after_seek.duration_ms, 215_000);
     }
 
     #[test]

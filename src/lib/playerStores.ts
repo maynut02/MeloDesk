@@ -105,6 +105,27 @@ export function readInterpolatedMs(
 }
 
 /**
+ * 앱 시작 시 자동 재생 없이 올려 둘 마지막 곡의 복원 위치(`startMs`)와 초기 곡 길이(`durationMs`)를 결정한다.
+ * - 저장 위치가 `MIN_RESTORE_MS` 이상이면 해당 위치를 복원하고, 그보다 큰 길이 힌트(`saved.durationMs` → `fallbackDurationMs`)를 채택한다.
+ * - 마지막 위치가 `0:00`이라 저장 위치가 비어 있더라도 곡 길이 힌트가 있으면 `durationMs`를 채워 재생 전 `0:00 / 0:00` 고정을 방지한다.
+ */
+export function resolveInitialRestore(
+  saved: StoredPosition | null,
+  videoId: string,
+  fallbackDurationMs: number,
+): { startMs: number; durationMs: number } {
+  const matched = saved && saved.videoId === videoId ? saved : null;
+  const savedDur = matched && Number.isFinite(matched.durationMs) && matched.durationMs > 0 ? matched.durationMs : 0;
+  const fallbackDur = Number.isFinite(fallbackDurationMs) && fallbackDurationMs > 0 ? fallbackDurationMs : 0;
+  if (matched && Number.isFinite(matched.positionMs) && matched.positionMs >= MIN_RESTORE_MS) {
+    const startMs = matched.positionMs;
+    const durationMs = savedDur > startMs ? savedDur : fallbackDur > startMs ? fallbackDur : 0;
+    return { startMs, durationMs };
+  }
+  return { startMs: 0, durationMs: savedDur > 0 ? savedDur : fallbackDur };
+}
+
+/**
  * 이어 듣기 복원 곡이 일시정지·불러오기·버퍼링 중에 엔진이 아직 실제 곡 길이를 확정하지 못해
  * `durationMs === 0`을 보낼 때도 직전/복원 곡 길이를 유지해 진행 막대가 0:00으로 튀지 않게 한다.
  */

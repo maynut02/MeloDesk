@@ -151,6 +151,8 @@ export function useMiniPlayerState(): MiniPlayerController {
     muted: bootstrap.view.muted,
   });
   const lastQueueRawRef = useRef<string | null>(bootstrap.rawQueue);
+  const queueRef = useRef<Queue | null>(bootstrap.queue);
+  const songRef = useRef<Song | null>(null);
   const anchorRef = useRef({ posMs: bootstrap.initialPosMs, perfMs: 0 });
   const syncAnchorRef = useRef({ posMs: bootstrap.initialPosMs, perfMs: 0 });
   const pendingSeekRef = useRef<PendingSeek | null>(null);
@@ -175,6 +177,7 @@ export function useMiniPlayerState(): MiniPlayerController {
     if (raw === lastQueueRawRef.current) return;
     lastQueueRawRef.current = raw;
     const next = readStoredQueue();
+    queueRef.current = next;
     setQueue((prev) => (sameQueue(prev, next) ? prev : next));
   }, []);
 
@@ -188,12 +191,24 @@ export function useMiniPlayerState(): MiniPlayerController {
       let normalized = incoming;
       if (incoming.durationMs === 0 && incoming.videoId) {
         const saved = positionStore.read();
+        const curQueue = queueRef.current;
+        const matchedTrack =
+          curQueue?.tracks[curQueue.index]?.videoId === incoming.videoId
+            ? curQueue.tracks[curQueue.index]
+            : curQueue?.tracks.find((t) => t.videoId === incoming.videoId) ?? null;
+        const songHintMs =
+          songRef.current?.videoId === incoming.videoId && (songRef.current.info?.durationSec ?? 0) > 0
+            ? (songRef.current.info?.durationSec ?? 0) * 1000
+            : 0;
+        const trackHintMs = (matchedTrack?.durationSec ?? 0) > 0 ? (matchedTrack?.durationSec ?? 0) * 1000 : 0;
         const hint =
           saved && saved.videoId === incoming.videoId && saved.durationMs > 0
             ? saved.durationMs
             : prev.videoId === incoming.videoId && prev.durationMs > 0
               ? prev.durationMs
-              : 0;
+              : songHintMs > 0
+                ? songHintMs
+                : trackHintMs;
         const restoredDur = resolveRestoredDurationMs(incoming.durationMs, incoming.status, hint);
         if (restoredDur !== incoming.durationMs) {
           normalized = { ...incoming, durationMs: restoredDur };
@@ -291,7 +306,23 @@ export function useMiniPlayerState(): MiniPlayerController {
       (loaded) => {
         if (!cancelled && loaded && loaded.videoId === activeVideoId) {
           const sortedLines = ensureSortedLines(loaded.lines);
-          setSong(sortedLines === loaded.lines ? loaded : { ...loaded, lines: sortedLines as LyricLine[] });
+          const nextSong = sortedLines === loaded.lines ? loaded : { ...loaded, lines: sortedLines as LyricLine[] };
+          songRef.current = nextSong;
+          setSong(nextSong);
+          const hintMs = (nextSong.info?.durationSec ?? 0) * 1000;
+          const cur = stateRef.current;
+          if (hintMs > 0 && cur.videoId === activeVideoId && cur.durationMs === 0) {
+            const resolved = resolveRestoredDurationMs(cur.durationMs, cur.status, hintMs);
+            if (resolved > 0) {
+              const updated = { ...cur, durationMs: resolved };
+              stateRef.current = updated;
+              setView((current) => {
+                const next = viewOf(updated);
+                return sameView(current, next) ? current : next;
+              });
+              bumpClock();
+            }
+          }
         }
       },
       () => {},
@@ -299,7 +330,7 @@ export function useMiniPlayerState(): MiniPlayerController {
     return () => {
       cancelled = true;
     };
-  }, [activeVideoId]);
+  }, [activeVideoId, bumpClock]);
 
   const activeSong = activeVideoId && song?.videoId === activeVideoId ? song : null;
   const track = useMemo<Track | null>(() => {
