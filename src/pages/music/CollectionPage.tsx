@@ -289,9 +289,9 @@ function Found({ collection, onDelete }: { collection: MusicCollection; onDelete
       {empty ? (
         <p className={page.message}>
           {liked
-            ? "좋아요 표시한 곡이 없습니다. 재생 화면의 하트 버튼이나 곡의 더보기(…) 메뉴에서 표시할 수 있습니다."
+            ? "좋아요 표시한 곡이 없습니다."
             : editable
-              ? "담긴 곡이 없습니다. 곡의 더보기(…) 메뉴의 ‘플레이리스트에 담기’로 추가할 수 있습니다."
+              ? "담긴 곡이 없습니다."
               : "재생할 수 있는 곡이 없습니다."}
         </p>
       ) : (

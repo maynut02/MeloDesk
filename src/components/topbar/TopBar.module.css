@@ -1491,11 +1491,6 @@ svg.itemCheck {
   text-wrap: pretty;
 }
 
-/* 하위 메뉴 상단 안내 문구(예: 크로스페이드 설명) */
-.menuHelper {
-  padding: 0.375rem 0.75rem 0.5rem;
-}
-
 /* AirPlay 출력 장치 선택 · 정보/업데이트 하위 패널 공통 수직 스택 */
 .airplayPanel,
 .aboutPanel,
@@ -1799,8 +1794,7 @@ svg.itemCheck {
   cursor: pointer;
   transition:
     background-color var(--dur-sm) ease,
-    color var(--dur-sm) ease,
-    transform var(--dur-xs) var(--ease-out);
+    color var(--dur-sm) ease;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -1811,7 +1805,7 @@ svg.itemCheck {
 }
 
 .eqPreset:active {
-  transform: scale(0.96);
+  background-color: var(--glass-active);
 }
 
 .airplayLatencyOptionActive,
@@ -1834,164 +1828,226 @@ svg.itemCheck {
   color: var(--control-hole);
 }
 
-.eqBands {
+.eqGraphCard {
   display: flex;
   flex-direction: column;
-  gap: 0.625rem;
-  padding: 0.375rem 0.625rem;
+  gap: 0.25rem;
+  margin-inline: 0.25rem;
+  padding: 0.625rem 0.625rem 0.5rem;
+  border-radius: calc(var(--radius) - var(--pad));
+  background-color: oklch(from var(--surface) calc(l - 0.14) calc(c * 0.85) h / 0.55);
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.07),
+    inset 0 1px 0 rgb(255 255 255 / 0.04);
+  contain: layout paint style;
 }
 
-.eqBand {
+.eqGraphSvg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: hidden;
+  color: var(--control-on);
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.eqGraphSvg[data-dragging] {
+  cursor: grabbing;
+}
+
+.eqGridLine {
+  stroke: rgb(255 255 255 / 0.06);
+  stroke-width: 1;
+}
+
+.eqGridZero {
+  stroke: rgb(255 255 255 / 0.2);
+  stroke-dasharray: 3 3;
+  stroke-width: 1;
+}
+
+.eqAxisTick {
+  fill: var(--fg-placeholder);
+  font-size: 9.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.eqAxisTickZero {
+  fill: var(--fg-muted);
+}
+
+.eqStem {
+  stroke: rgb(255 255 255 / 0.2);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  pointer-events: none;
+  transition: stroke var(--dur-xs) var(--ease-out);
+}
+
+.eqStem[data-active] {
+  stroke: rgb(255 255 255 / 0.42);
+}
+
+.eqArea {
+  pointer-events: none;
+}
+
+.eqCurve {
+  fill: none;
+  stroke: var(--control-on);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.eqCallout {
+  pointer-events: none;
+}
+
+.eqCalloutPill {
+  fill: var(--control-on);
+}
+
+.eqCalloutText {
+  fill: var(--control-hole);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.eqNodeGroup {
+  cursor: ns-resize;
+}
+
+.eqNodeGroup:focus-visible {
+  outline: 2px solid transparent;
+}
+
+.eqNodeHit {
+  fill: transparent;
+}
+
+/* SVG opacity 전환은 Chromium에서 ActiveOpacityAnimation 레이어를 생성해 부모 backdrop-filter·mask-image(ScrollFade)
+ * 렌더패스를 매 드래그마다 분할·재합성하며 패널 깜빡임을 유발하므로, fill 색 전환만으로 레이어 승격 없이 표현한다. */
+.eqNodeHalo {
+  fill: transparent;
+  pointer-events: none;
+  transition: fill var(--dur-xs) var(--ease-out);
+}
+
+.eqNodeGroup[data-active] .eqNodeHalo,
+.eqNodeGroup:focus-visible .eqNodeHalo {
+  fill: rgb(255 255 255 / 0.18);
+}
+
+.eqNodeGroup:focus-visible .eqNodeHalo {
+  stroke: var(--control-on);
+  stroke-width: 1.5;
+}
+
+.eqNode {
+  fill: var(--control-on);
+  stroke: var(--control-hole);
+  stroke-width: 1.5;
+  pointer-events: none;
+}
+
+.eqNodeGroup[data-active] .eqNode {
+  stroke: none;
+}
+
+.eqGraphLabels {
   display: grid;
-  grid-template-columns: 3rem minmax(0, 1fr) 3.25rem;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  padding-left: 6.2%;
+}
+
+.eqBandCaption {
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 0.625rem;
-  min-height: 1.5rem;
+  gap: 0.0625rem;
+  padding: 0.1875rem 0.125rem;
+  border: 0;
+  border-radius: 0.5rem;
+  background: none;
+  font: inherit;
+  text-align: center;
+  cursor: default;
+  transition:
+    background-color var(--dur-xs) var(--ease-out),
+    color var(--dur-xs) var(--ease-out);
+}
+
+.eqBandCaption[data-active] {
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .eqBandCaption[data-active]:hover,
+  .eqBandCaption[data-highlighted] {
+    background-color: var(--glass);
+  }
+}
+
+.eqBandCaption:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .eqFreq,
 .eqValue {
-  font-size: var(--text-caption);
   font-variant-numeric: tabular-nums;
+  line-height: 1.25;
 }
 
 .eqFreq {
   color: var(--fg-muted);
+  font-size: 0.6875rem;
   font-weight: 600;
 }
 
 .eqValue {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--fg-muted);
-  font: inherit;
-  font-size: var(--text-caption);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-  cursor: default;
-  transition: color var(--dur-sm) ease;
-}
-
-.eqValue[data-active] {
-  color: var(--fg);
+  color: var(--fg-placeholder);
+  font-size: 0.6875rem;
   font-weight: 600;
-  cursor: pointer;
+  transition: color var(--dur-xs) var(--ease-out);
 }
 
-/* 앱 재생·음량 슬라이더(Transport.module.css)와 같은 무손잡이 알약 막대: 중앙(0dB)에서 양쪽으로 채워진다. */
-.eqSlider {
-  position: relative;
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
+.eqBandCaption[data-active] .eqValue,
+.eqBandCaption[data-highlighted] .eqValue {
+  color: var(--fg);
 }
 
-.eqTrack {
-  position: absolute;
-  inset-inline: 0;
-  top: 50%;
-  height: 10px;
-  overflow: clip;
-  border-radius: 999px;
-  background-color: var(--control-off);
-  clip-path: inset(2px 0 round 999px);
-  contain: layout style;
-  transform: translateY(-50%);
-  transition: clip-path var(--dur-sm) var(--ease-out);
-}
-
-.eqCenter {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  width: 2px;
-  background-color: var(--fg);
-  opacity: 0.22;
-  transform: translateX(-50%);
-}
-
-.eqFill {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: var(--eq-start, 50%);
-  width: var(--eq-width, 0%);
-  border-radius: 999px;
-  background-color: var(--control-on);
-  opacity: 0.82;
-  transition: opacity var(--dur-sm) var(--ease-out);
-}
-
-.eqFill[data-zero] {
-  left: calc(50% - 3px);
-  width: 6px;
-  opacity: 0.5;
-}
-
-.eqSlider:is(:has(.eqRange:active), :has(.eqRange:focus-visible)) .eqTrack {
-  clip-path: inset(0 round 999px);
-}
-
-.eqSlider:is(:has(.eqRange:active), :has(.eqRange:focus-visible)) .eqFill {
-  opacity: 1;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .eqSlider:hover .eqTrack {
-    clip-path: inset(0 round 999px);
-  }
-
-  .eqSlider:hover .eqFill {
-    opacity: 1;
-  }
-}
-
-.eqSlider:has(.eqRange:focus-visible) {
-  outline: var(--focus-ring);
-  outline-offset: 4px;
-}
-
-.eqRange {
-  position: absolute;
-  top: 50%;
-  left: 0;
-  width: 100%;
-  height: 24px;
-  margin: 0;
-  opacity: 0;
-  cursor: pointer;
-  transform: translateY(-50%);
-  -webkit-appearance: none;
-  appearance: none;
-}
-
-.eqRange::-webkit-slider-thumb {
-  width: 1px;
-  height: 100%;
-  -webkit-appearance: none;
-  appearance: none;
-}
-
-.eqRange::-moz-range-thumb {
-  width: 1px;
-  height: 100%;
-  border: 0;
-}
-
-@media (pointer: coarse) {
-  .eqRange {
-    height: 36px;
-  }
-}
-
-.eqReset {
-  align-self: flex-end;
-  margin-right: 0.5rem;
+/* 패널 높이를 고정해 0dB 교차 시 높이 점프와 ResizeObserver 연쇄를 막고, Button.module.css(.pill)의 opacity·transform 전환을
+ * 더 높은 선택자 구체성으로 덮어써 모듈 로드 순서와 무관하게 레이어 분할을 차단한다. */
+.eqPanel .eqReset {
+  width: calc(100% - 0.5rem);
+  margin-inline: 0.25rem;
+  justify-content: center;
   --button-size: 2rem;
   --button-pad: 0.875rem;
   font-size: var(--text-caption);
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    color var(--dur-sm) var(--ease-out);
+}
+
+.eqPanel .eqReset:not(:disabled):active {
+  transform: none;
+  background-color: var(--glass-active);
+}
+
+.eqPanel .eqReset:disabled {
+  opacity: 1;
+  background-color: rgb(255 255 255 / 0.04);
+  color: var(--fg-placeholder);
+  cursor: default;
 }
 
 /* 버전·시간·수치가 섞인 보조 문구(숫자 폭 고정) */
@@ -2056,8 +2112,9 @@ svg.itemCheck {
   user-select: text;
 }
 
-/* Google 계정 연결 요약 및 프로필 카드 */
-.accountSummary {
+/* 설정 루트 한 줄 요약(재생·계정): EQ/옵션 변경 시 2줄 줄바꿈으로 depth 0 높이와 --first-height가 흔들리지 않게 고정한다. */
+.accountSummary,
+.playbackSummary {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2453,34 +2510,58 @@ svg.itemCheck {
     outline-offset: 2px;
   }
 
-  .eqTrack {
+  .eqGraphCard {
     forced-color-adjust: none;
-    height: 8px;
     border: 1px solid ButtonBorder;
     background-color: Canvas;
-    clip-path: none;
+    box-shadow: none;
   }
 
-  .eqSlider:is(:hover, :has(.eqRange:active), :has(.eqRange:focus-visible)) .eqTrack {
-    border-color: Highlight;
-    clip-path: none;
+  .eqGridLine {
+    stroke: GrayText;
   }
 
-  .eqCenter {
-    background-color: CanvasText;
-    opacity: 1;
+  .eqGridZero,
+  .eqStem {
+    stroke: CanvasText;
   }
 
-  .eqFill,
-  .eqFill[data-zero] {
-    forced-color-adjust: none;
-    background-color: Highlight;
-    opacity: 1;
+  .eqAxisTick,
+  .eqAxisTickZero {
+    fill: CanvasText;
   }
 
-  .eqSlider:has(.eqRange:focus-visible) {
-    outline: 2px solid Highlight;
-    outline-offset: 4px;
+  .eqArea {
+    display: none;
+  }
+
+  .eqCurve {
+    stroke: Highlight;
+  }
+
+  .eqCalloutPill {
+    fill: Highlight;
+  }
+
+  .eqCalloutText {
+    fill: HighlightText;
+  }
+
+  .eqNode {
+    fill: Highlight;
+    stroke: Canvas;
+  }
+
+  .eqNodeGroup:focus-visible .eqNodeHalo {
+    fill: none;
+    stroke: CanvasText;
+    stroke-width: 2;
+  }
+
+  .eqPanel .eqReset:disabled {
+    border: 1px solid GrayText;
+    background-color: Canvas;
+    color: GrayText;
   }
 
   .aboutProgressTrack {
@@ -2575,9 +2656,11 @@ svg.itemCheck {
   .airplayBadge,
   .airplayLatencyOption,
   .eqPreset,
-  .eqTrack,
-  .eqFill,
+  .eqStem,
+  .eqNodeHalo,
+  .eqBandCaption,
   .eqValue,
+  .eqPanel .eqReset,
   .aboutProgressFill,
   .updateAnchor,
   .switch,
@@ -2597,8 +2680,7 @@ svg.itemCheck {
     animation: none;
   }
 
-  .airplayLatencyOption:active,
-  .eqPreset:active {
+  .airplayLatencyOption:active {
     transform: none;
   }
 

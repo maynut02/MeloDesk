@@ -105,7 +105,7 @@ function Contents() {
   }
   const { playlists, albums, artists } = library.value;
   if (playlists.length === 0 && albums.length === 0 && artists.length === 0) {
-    return <p className={page.message}>보관함이 비어 있습니다. + 버튼으로 새 플레이리스트를 만들 수 있습니다.</p>;
+    return <p className={page.message}>보관함이 비어 있습니다.</p>;
   }
 
   const showPlaylists = (tab === "all" || tab === "playlists") && (filtered?.playlists.length ?? 0) > 0;

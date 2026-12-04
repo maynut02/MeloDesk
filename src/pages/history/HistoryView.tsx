@@ -95,7 +95,7 @@ function Sections() {
   }
 
   if (!sections || sections.length === 0) {
-    return <p className={page.message}>재생 기록이 없습니다. 재생한 곡이 여기에 표시됩니다.</p>;
+    return <p className={page.message}>재생 기록이 없습니다.</p>;
   }
   return (
     <div ref={contentFadeRef}>

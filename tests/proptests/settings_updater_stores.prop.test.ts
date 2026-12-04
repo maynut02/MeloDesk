@@ -5,6 +5,16 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { describe, test } from "node:test";
+import {
+  buildEqSplinePaths,
+  clampEqDb,
+  EQ_BAND_XS,
+  EQ_PLOT_BOTTOM,
+  EQ_PLOT_TOP,
+  eqGainToY,
+  eqNearestBand,
+  eqYToGain,
+} from "@/components/topbar/eqGraph";
 import { isAccountSessionChange } from "@/lib/api";
 import type { AccountStatus, AirPlayDeviceKind, AirPlayState, UpdateCheckResult, UpdateProgress } from "@/lib/bridge";
 import {
@@ -930,5 +940,93 @@ describe("Settings, PlayerStores, Library, Updater, AirPlay & Version Manifests 
     } finally {
       fs.rmSync(sandbox, { recursive: true, force: true });
     }
+  });
+
+  test("[EQ-GRAPH] eqGraph Fritsch-Carlson spline is bounded, monotone without overshoot, and round-trips dB <-> Y", () => {
+    for (let step = -24; step <= 24; step += 1) {
+      const db = step * 0.5;
+      const y = eqGainToY(db);
+      assert.ok(y >= EQ_PLOT_TOP && y <= EQ_PLOT_BOTTOM, `y ${y} out of plot bounds for ${db}dB`);
+      assert.equal(eqYToGain(y), db === 0 ? 0 : db, `round-trip mismatch for ${db}dB`);
+    }
+
+    EQ_BAND_XS.forEach((x, idx) => {
+      assert.equal(eqNearestBand(x), idx);
+    });
+    for (const badX of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -999, 9999]) {
+      const idx = eqNearestBand(badX);
+      assert.ok(Number.isInteger(idx) && idx >= 0 && idx < EQ_BAND_XS.length);
+    }
+
+    forall(
+      "clampEqDb & buildEqSplinePaths never overshoot segment bounds or plot [EQ_PLOT_TOP, EQ_PLOT_BOTTOM]",
+      300,
+      (rng) =>
+        rng.weighted<EqBands>([
+          [5, () => [rng.float(-12, 12), rng.float(-12, 12), rng.float(-12, 12), rng.float(-12, 12), rng.float(-12, 12)]],
+          [2, () => [12, -12, 12, -12, 12]],
+          [2, () => [-12, 12, -12, 12, -12]],
+          [1, () => [12, 12, -12, -12, 12]],
+          [1, () => [gens.adversarialNumber(rng), -0.2, 0, 12.9, -12.9]],
+        ]),
+      noShrink,
+      (rawBands) => {
+        const bands = rawBands.map(clampEqDb) as unknown as EqBands;
+        for (const v of bands) {
+          assert.ok(Number.isFinite(v) && v >= -12 && v <= 12 && Math.round(v * 2) === v * 2 && !Object.is(v, -0));
+        }
+
+        const { points, linePath, areaPath } = buildEqSplinePaths(bands);
+        assert.equal(points.length, 5);
+        assert.ok(areaPath.startsWith(linePath) && areaPath.endsWith("Z"));
+
+        // Parse every cubic Bezier segment and verify Fritsch-Carlson zero-overshoot across sampled t in [0, 1]
+        const cubicRe = /C\s+([\d.-]+)\s+([\d.-]+),\s+([\d.-]+)\s+([\d.-]+),\s+([\d.-]+)\s+([\d.-]+)/g;
+        const segments = [...linePath.matchAll(cubicRe)];
+        assert.equal(segments.length, 4, `expected 4 cubic segments, got ${segments.length}`);
+
+        for (let i = 0; i < 4; i += 1) {
+          const y0 = points[i].y;
+          const y3 = points[i + 1].y;
+          const cp1y = Number(segments[i][2]);
+          const cp2y = Number(segments[i][4]);
+          const endY = Number(segments[i][6]);
+          assert.ok(Math.abs(endY - y3) <= 0.02);
+
+          const lo = Math.min(y0, y3) - 0.05;
+          const hi = Math.max(y0, y3) + 0.05;
+          for (let k = 0; k <= 20; k += 1) {
+            const t = k / 20;
+            const mt = 1 - t;
+            const y =
+              mt * mt * mt * y0 +
+              3 * mt * mt * t * cp1y +
+              3 * mt * t * t * cp2y +
+              t * t * t * y3;
+            assert.ok(y >= lo && y <= hi, `spline overshoot on seg ${i} t=${t}: y=${y} outside [${lo}, ${hi}]`);
+            assert.ok(y >= EQ_PLOT_TOP - 0.05 && y <= EQ_PLOT_BOTTOM + 0.05);
+          }
+        }
+      },
+    );
+
+    // Regression guard: EQ controls inside SettingsMenu's backdrop-filter + ScrollFade mask-image
+    // must never animate opacity/transform (which spawns ActiveOpacityAnimation/Overlap mask RenderPasses
+    // and causes full-panel flicker in Windows WebView2 DirectComposition).
+    const repoRoot = process.env.MELODESK_REPO_ROOT ?? process.cwd();
+    const topBarCss = fs.readFileSync(path.join(repoRoot, "src", "components", "topbar", "TopBar.module.css"), "utf8");
+    const eqNodeHaloBlock = topBarCss.match(/\.eqNodeHalo\s*\{[^}]*\}/)?.[0] ?? "";
+    assert.ok(eqNodeHaloBlock.includes("transition: fill"), "eqNodeHalo must animate fill, not opacity");
+    assert.doesNotMatch(eqNodeHaloBlock, /transition:[^;]*opacity/);
+    const eqGraphCardBlock = topBarCss.match(/\.eqGraphCard\s*\{[^}]*\}/)?.[0] ?? "";
+    assert.ok(eqGraphCardBlock.includes("contain: layout paint style;"), "eqGraphCard must isolate paint/layout");
+    const eqResetBlock = topBarCss.match(/\.eqPanel\s+\.eqReset\s*\{[^}]*\}/)?.[0] ?? "";
+    assert.ok(eqResetBlock.length > 0, ".eqPanel .eqReset must override Button.module.css with higher specificity");
+    assert.doesNotMatch(eqResetBlock, /transition:[^;]*(opacity|transform)/);
+    const playbackSummaryBlock = topBarCss.match(/\.accountSummary,\s*\.playbackSummary\s*\{[^}]*\}/)?.[0] ?? "";
+    assert.ok(
+      playbackSummaryBlock.includes("white-space: nowrap;"),
+      "playbackSummary must stay single-line so EQ changes never resize depth 0 / --first-height",
+    );
   });
 });

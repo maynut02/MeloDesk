@@ -40,8 +40,7 @@ function DeleteConfirm({ song, onDone }: { song: Song; onDone: () => void }) {
   return (
     <>
       <p className={dialog.message}>
-        등록된 가사({song.lines.length}줄{translated > 0 ? `, 번역 ${translated}줄` : ""})를 삭제합니다. 삭제한 가사는 버전 기록에 보관되어 가사
-        추가 창의 버전 기록 탭에서 복원할 수 있습니다. YouTube Music에 가사가 있는 곡은 그 가사가 대신 보입니다.
+        등록된 가사({song.lines.length}줄{translated > 0 ? `, 번역 ${translated}줄` : ""})를 삭제합니다.
       </p>
       <DialogFooter
         error={error}

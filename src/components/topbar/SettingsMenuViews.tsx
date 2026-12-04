@@ -1,4 +1,14 @@
-import { useEffect, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+  type RefObject,
+} from "react";
 import button from "@/components/Button.module.css";
 import {
   AirPlayDeviceIcon,
@@ -58,6 +68,20 @@ import {
   useUpdaterState,
 } from "@/lib/updater";
 import { AirPlayDeviceList } from "./AirPlayDeviceList";
+import {
+  buildEqSplinePaths,
+  clampEqDb,
+  EQ_PLOT_BOTTOM,
+  EQ_PLOT_LEFT,
+  EQ_PLOT_MID,
+  EQ_PLOT_RIGHT,
+  EQ_PLOT_TOP,
+  EQ_STEP_DB,
+  EQ_SVG_HEIGHT,
+  EQ_SVG_WIDTH,
+  eqNearestBand,
+  eqYToGain,
+} from "./eqGraph";
 import { revealOrder } from "./reveal";
 import { UpdateNoticeEnd, UpdateProgressBlock, UpdateReleaseOverview } from "./UpdateShared";
 import type { Drilldown } from "./useDrilldown";
@@ -83,8 +107,17 @@ const PLAYBACK_SUB_TITLES: Record<PlaybackSub, string> = {
 };
 
 function formatDb(value: number): string {
-  const sign = value > 0 ? "+" : "";
-  return `${sign}${value.toFixed(1)}dB`;
+  const rounded = clampEqDb(value);
+  if (rounded > 0) return `+${rounded.toFixed(1)}dB`;
+  if (rounded < 0) return `−${Math.abs(rounded).toFixed(1)}dB`;
+  return "0.0dB";
+}
+
+function formatDbShort(value: number): string {
+  const rounded = clampEqDb(value);
+  if (rounded > 0) return `+${rounded.toFixed(1)}`;
+  if (rounded < 0) return `−${Math.abs(rounded).toFixed(1)}`;
+  return "0.0";
 }
 
 const AUDIO_QUALITY_OPTIONS: readonly {
@@ -166,7 +199,11 @@ function PlaybackSummary() {
   if (normalize) {
     parts.push("평준화");
   }
-  return <span className={`${styles.itemDescription} ${styles.metaNumeric}`}>{parts.join(" · ")}</span>;
+  return (
+    <span className={`${styles.itemDescription} ${styles.metaNumeric} ${styles.playbackSummary}`}>
+      {parts.join(" · ")}
+    </span>
+  );
 }
 
 function AboutSummary() {
@@ -315,7 +352,7 @@ function UpNextRow() {
       <MixIcon className={styles.itemIcon} />
       <span className={styles.itemText}>
         <span className={styles.itemLabel}>동적 목록</span>
-        <span className={styles.itemDescription}>듣기 동작을 기준으로 목록 및 뮤직 스테이션 업데이트를 받습니다.</span>
+        <span className={styles.itemDescription}>자동으로 다음 추천 곡을 이어 재생합니다.</span>
       </span>
       <span className={`${styles.switch} ${styles.itemEnd}`} aria-hidden="true" />
     </button>
@@ -429,6 +466,16 @@ function QualitySubView() {
 function EqSubView() {
   const eqBands = useEqBands();
   const activeEqPreset = matchEqPreset(eqBands);
+  const gradId = useId();
+  const svgRef = useRef<SVGSVGElement>(null);
+  const dragBandRef = useRef<number | null>(null);
+  const [dragBand, setDragBand] = useState<number | null>(null);
+  const [hoverBand, setHoverBand] = useState<number | null>(null);
+  const [focusBand, setFocusBand] = useState<number | null>(null);
+
+  const { points, linePath, areaPath } = useMemo(() => buildEqSplinePaths(eqBands), [eqBands]);
+  const highlightedBand = dragBand ?? focusBand ?? hoverBand;
+
   const applyEq = (bands: EqBands, toastLabel?: string) => {
     setEqBands(bands);
     api.setEq(bands).then(
@@ -438,12 +485,120 @@ function EqSubView() {
       (error: unknown) => showToast(apiErrorMessage(error, "이퀄라이저 설정을 변경하지 못했습니다")),
     );
   };
+
   const setBandGain = (index: number, db: number) => {
+    const snapped = clampEqDb(db);
+    if (eqBands[index] === snapped) return;
     const next: [number, number, number, number, number] = [eqBands[0], eqBands[1], eqBands[2], eqBands[3], eqBands[4]];
-    next[index] = db;
+    next[index] = snapped;
     setEqBands(next);
     void api.setEq(next).catch(() => {});
   };
+
+  const svgPointFromEvent = (event: PointerEvent<SVGSVGElement> | MouseEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg) return null;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      x: ((event.clientX - rect.left) / rect.width) * EQ_SVG_WIDTH,
+      y: ((event.clientY - rect.top) / rect.height) * EQ_SVG_HEIGHT,
+    };
+  };
+
+  const handleGraphPointerDown = (event: PointerEvent<SVGSVGElement>) => {
+    if (!event.isPrimary || event.button !== 0) return;
+    const pt = svgPointFromEvent(event);
+    if (!pt) return;
+    event.preventDefault();
+    if (
+      (document.activeElement instanceof HTMLElement || document.activeElement instanceof SVGElement) &&
+      document.activeElement !== document.body
+    ) {
+      document.activeElement.blur();
+    }
+    const band = eqNearestBand(pt.x);
+    dragBandRef.current = band;
+    setDragBand(band);
+    setHoverBand(band);
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setBandGain(band, eqYToGain(pt.y));
+  };
+
+  const handleGraphPointerMove = (event: PointerEvent<SVGSVGElement>) => {
+    const pt = svgPointFromEvent(event);
+    if (!pt) return;
+    if (dragBandRef.current !== null) {
+      setBandGain(dragBandRef.current, eqYToGain(pt.y));
+    } else if (event.pointerType === "mouse") {
+      setHoverBand(eqNearestBand(pt.x));
+    }
+  };
+
+  const endGraphDrag = (event: PointerEvent<SVGSVGElement>) => {
+    if (dragBandRef.current === null) return;
+    dragBandRef.current = null;
+    setDragBand(null);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const handleGraphDoubleClick = (event: MouseEvent<SVGSVGElement>) => {
+    const pt = svgPointFromEvent(event);
+    if (!pt) return;
+    setBandGain(eqNearestBand(pt.x), 0);
+  };
+
+  const handleBandKeyDown = (index: number, event: KeyboardEvent<SVGGElement>) => {
+    const cur = eqBands[index];
+    let next: number | null = null;
+    switch (event.key) {
+      case "ArrowUp":
+      case "ArrowRight":
+        next = cur + EQ_STEP_DB;
+        break;
+      case "ArrowDown":
+      case "ArrowLeft":
+        next = cur - EQ_STEP_DB;
+        break;
+      case "PageUp":
+        next = cur + 2;
+        break;
+      case "PageDown":
+        next = cur - 2;
+        break;
+      case "Home":
+        next = -12;
+        break;
+      case "End":
+        next = 12;
+        break;
+      case "0":
+      case "Backspace":
+      case "Delete":
+        next = 0;
+        break;
+      default:
+        break;
+    }
+    if (next !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      setBandGain(index, next);
+    } else if (event.key !== "Escape" && event.key !== "Tab") {
+      event.stopPropagation();
+    }
+  };
+
+  const isFlat = activeEqPreset?.id === "flat";
+  const calloutBand = highlightedBand;
+  const calloutPoint = calloutBand !== null ? points[calloutBand] : null;
+  const calloutBelow = calloutBand !== null && eqBands[calloutBand] >= 7.5;
+  const calloutX = calloutPoint ? Math.max(24, Math.min(EQ_SVG_WIDTH - 24, calloutPoint.x)) : 0;
+  const calloutY = calloutPoint ? (calloutBelow ? calloutPoint.y + 22 : calloutPoint.y - 22) : 0;
+  const gridY = [EQ_PLOT_TOP, (EQ_PLOT_TOP + EQ_PLOT_MID) / 2, EQ_PLOT_MID, (EQ_PLOT_MID + EQ_PLOT_BOTTOM) / 2, EQ_PLOT_BOTTOM];
+
   return (
     <div className={styles.eqPanel}>
       <div className={styles.eqPresets}>
@@ -462,68 +617,138 @@ function EqSubView() {
           );
         })}
       </div>
-      <div className={styles.eqBands}>
-        {EQ_BAND_LABELS.map((label, index) => {
-          const gain = eqBands[index];
-          const ratio = gain / 12;
-          const startPct = ratio >= 0 ? 50 : 50 + ratio * 50;
-          const widthPct = Math.abs(ratio) * 50;
-          return (
-            <div key={label} className={styles.eqBand}>
-              <span className={styles.eqFreq}>{label}</span>
-              <div className={styles.eqSlider} onDoubleClick={() => setBandGain(index, 0)}>
-                <div className={styles.eqTrack} aria-hidden="true">
-                  <span className={styles.eqCenter} />
-                  <span
-                    className={styles.eqFill}
-                    data-zero={gain === 0 ? "" : undefined}
-                    style={
-                      {
-                        "--eq-start": `${startPct}%`,
-                        "--eq-width": `${widthPct}%`,
-                      } as CSSProperties
-                    }
-                  />
-                </div>
-                <input
-                  type="range"
-                  min={-12}
-                  max={12}
-                  step={0.5}
-                  value={gain}
-                  aria-label={`${label} 대역`}
-                  aria-valuetext={formatDb(gain)}
-                  className={styles.eqRange}
-                  onChange={(event) => setBandGain(index, Number(event.target.value))}
-                  onKeyDown={(event) => {
-                    if (event.key !== "Escape" && event.key !== "Tab") event.stopPropagation();
-                  }}
-                />
-              </div>
+
+      <div className={styles.eqGraphCard}>
+        <svg
+          ref={svgRef}
+          className={styles.eqGraphSvg}
+          viewBox={`0 0 ${EQ_SVG_WIDTH} ${EQ_SVG_HEIGHT}`}
+          role="group"
+          aria-label="5밴드 주파수 응답 그래프"
+          data-dragging={dragBand !== null ? "" : undefined}
+          onPointerDown={handleGraphPointerDown}
+          onPointerMove={handleGraphPointerMove}
+          onPointerUp={endGraphDrag}
+          onPointerCancel={endGraphDrag}
+          onPointerLeave={() => {
+            if (dragBandRef.current === null) setHoverBand(null);
+          }}
+          onDoubleClick={handleGraphDoubleClick}
+        >
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="currentColor" stopOpacity="0.28" />
+              <stop offset="68%" stopColor="currentColor" stopOpacity="0.06" />
+              <stop offset="100%" stopColor="currentColor" stopOpacity="0" />
+            </linearGradient>
+          </defs>
+
+          {gridY.map((y, idx) => (
+            <line
+              key={y}
+              x1={EQ_PLOT_LEFT}
+              y1={y}
+              x2={EQ_PLOT_RIGHT}
+              y2={y}
+              className={idx === 2 ? styles.eqGridZero : styles.eqGridLine}
+            />
+          ))}
+          <text x={EQ_PLOT_LEFT - 5} y={EQ_PLOT_TOP + 3} textAnchor="end" className={styles.eqAxisTick}>
+            +12
+          </text>
+          <text x={EQ_PLOT_LEFT - 5} y={EQ_PLOT_MID + 3} textAnchor="end" className={`${styles.eqAxisTick} ${styles.eqAxisTickZero}`}>
+            0
+          </text>
+          <text x={EQ_PLOT_LEFT - 5} y={EQ_PLOT_BOTTOM + 3} textAnchor="end" className={styles.eqAxisTick}>
+            −12
+          </text>
+
+          {points.map((pt, idx) => (
+            <line
+              key={EQ_BAND_LABELS[idx]}
+              x1={pt.x}
+              y1={pt.y}
+              x2={pt.x}
+              y2={EQ_PLOT_MID}
+              className={styles.eqStem}
+              data-active={highlightedBand === idx ? "" : undefined}
+            />
+          ))}
+
+          <path d={areaPath} fill={`url(#${gradId})`} className={styles.eqArea} />
+          <path d={linePath} className={styles.eqCurve} />
+
+          {calloutBand !== null && calloutPoint ? (
+            <g className={styles.eqCallout} aria-hidden="true">
+              <rect x={calloutX - 22} y={calloutY - 10} width={44} height={20} rx={10} className={styles.eqCalloutPill} />
+              <text x={calloutX} y={calloutY + 3.5} textAnchor="middle" className={styles.eqCalloutText}>
+                {formatDbShort(eqBands[calloutBand])}
+              </text>
+            </g>
+          ) : null}
+
+          {points.map((pt, idx) => {
+            const label = EQ_BAND_LABELS[idx];
+            const gain = eqBands[idx];
+            const isHighlighted = highlightedBand === idx;
+            return (
+              <g
+                key={label}
+                role="slider"
+                tabIndex={0}
+                aria-label={`${label} 대역`}
+                aria-valuemin={-12}
+                aria-valuemax={12}
+                aria-valuenow={gain}
+                aria-valuetext={formatDb(gain)}
+                aria-orientation="vertical"
+                className={styles.eqNodeGroup}
+                data-active={isHighlighted ? "" : undefined}
+                onFocus={() => setFocusBand(idx)}
+                onBlur={() => setFocusBand((cur) => (cur === idx ? null : cur))}
+                onKeyDown={(event) => handleBandKeyDown(idx, event)}
+              >
+                <circle cx={pt.x} cy={pt.y} r={14} className={styles.eqNodeHit} />
+                <circle cx={pt.x} cy={pt.y} r={9.5} className={styles.eqNodeHalo} />
+                <circle cx={pt.x} cy={pt.y} r={isHighlighted ? 5.2 : 4.4} className={styles.eqNode} />
+              </g>
+            );
+          })}
+        </svg>
+
+        <div className={styles.eqGraphLabels}>
+          {EQ_BAND_LABELS.map((label, index) => {
+            const gain = eqBands[index];
+            return (
               <button
+                key={label}
                 type="button"
-                className={styles.eqValue}
+                className={styles.eqBandCaption}
                 data-active={gain !== 0 ? "" : undefined}
-                aria-label={`${label} 대역 ${formatDb(gain)} (누르면 0dB로 초기화)`}
+                data-highlighted={highlightedBand === index ? "" : undefined}
+                aria-label={`${label} 대역 ${formatDb(gain)}${gain !== 0 ? " (누르면 0dB로 초기화)" : ""}`}
+                onPointerEnter={() => setHoverBand(index)}
+                onPointerLeave={() => setHoverBand((cur) => (cur === index ? null : cur))}
                 onClick={() => {
                   if (gain !== 0) setBandGain(index, 0);
                 }}
               >
-                {formatDb(gain)}
+                <span className={styles.eqFreq}>{label}</span>
+                <span className={styles.eqValue}>{formatDbShort(gain)}</span>
               </button>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
       </div>
-      {activeEqPreset?.id !== "flat" ? (
-        <button
-          type="button"
-          className={`${button.pill} ${button.quiet} ${styles.eqReset}`}
-          onClick={() => applyEq(DEFAULT_EQ_BANDS, "이퀄라이저가 초기화되었습니다")}
-        >
-          평탄으로 초기화
-        </button>
-      ) : null}
+
+      <button
+        type="button"
+        disabled={isFlat}
+        className={`${button.pill} ${button.quiet} ${styles.eqReset}`}
+        onClick={() => applyEq(DEFAULT_EQ_BANDS, "이퀄라이저가 초기화되었습니다")}
+      >
+        평탄으로 초기화
+      </button>
     </div>
   );
 }
@@ -547,9 +772,6 @@ function CrossfadeSubView() {
   };
   return (
     <>
-      <p className={`${styles.itemDescription} ${styles.menuHelper}`}>
-        곡이 끝날 때 다음 곡으로 자연스럽게 페이드 전환합니다.
-      </p>
       {CROSSFADE_OPTIONS.map((option) => {
         const selected = crossfadeSeconds === option.value;
         return (
@@ -604,11 +826,6 @@ function AccountSubView({ onClose }: { onClose: () => void }) {
       <button type="button" role="menuitem" tabIndex={-1} className={styles.item} onClick={openLogin}>
         <span className={styles.itemText}>
           <span className={styles.itemLabel}>{account?.connected ? "계정 창 열기" : "Google 계정으로 로그인"}</span>
-          {!account?.connected ? (
-            <span className={styles.itemDescription}>
-              로그인 창이 열립니다. 비밀번호는 Google에만 입력됩니다.
-            </span>
-          ) : null}
         </span>
       </button>
       {account?.connected ? (

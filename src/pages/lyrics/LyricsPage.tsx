@@ -57,7 +57,7 @@ function Songs() {
     );
   }
   if (songs.value.length === 0) {
-    return <p className={styles.message}>가사가 있는 곡이 없습니다. 재생 화면에서 가사를 추가할 수 있습니다.</p>;
+    return <p className={styles.message}>가사가 있는 곡이 없습니다.</p>;
   }
   return (
     <div ref={contentFadeRef}>

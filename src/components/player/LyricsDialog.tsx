@@ -125,14 +125,13 @@ function LyricsDialogBody({ song: playing, durationSec, player, clock, open, ini
 
 function replaceMessage(lineCount: number, translated: number, kept: number | null, own: number): string {
   const head = `현재 가사(${lineCount}줄)가 새 가사로 교체됩니다.`;
-  const archived = "현재 가사는 버전 기록에 보관됩니다.";
-  if (translated === 0) return `${head} ${archived}`;
-  if (own > 0) return `${head} 번역은 새 가사에 적힌 ${own}줄로 바뀝니다. ${archived}`;
-  if (kept === null) return `${head} 번역 ${translated}줄은 새 가사에서 글이 같은 줄에 그대로 적용됩니다. ${archived}`;
+  if (translated === 0) return head;
+  if (own > 0) return `${head} 번역은 새 가사에 적힌 ${own}줄로 바뀝니다.`;
+  if (kept === null) return `${head} 번역 ${translated}줄은 새 가사에서 글이 같은 줄에 그대로 적용됩니다.`;
   if (kept === 0) {
-    return `${head} 새 가사에 글이 같은 줄이 없어 번역 ${translated}줄은 적용되지 않으며, 현재 가사와 함께 버전 기록에 보관됩니다.`;
+    return `${head} 새 가사에 글이 같은 줄이 없어 번역 ${translated}줄은 적용되지 않습니다.`;
   }
-  return `${head} 번역은 새 가사에서 글이 같은 ${kept}줄에 그대로 적용됩니다. ${archived}`;
+  return `${head} 번역은 새 가사에서 글이 같은 ${kept}줄에 그대로 적용됩니다.`;
 }
 
 type EditorProps = Pick<Props, "song" | "durationSec" | "player" | "clock" | "initialTab"> & {
@@ -241,7 +240,7 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
     : restoring
       ? {
           label: "이 버전으로 복원",
-          message: `현재 가사(${song.lines.length}줄${translated > 0 ? `, 번역 ${translated}줄` : ""})가 선택한 버전으로 교체됩니다. 현재 가사는 버전 기록에 보관됩니다.`,
+          message: `현재 가사(${song.lines.length}줄${translated > 0 ? `, 번역 ${translated}줄` : ""})가 선택한 버전으로 교체됩니다.`,
         }
       : { label: "가사 변경", message: replaceMessage(song.lines.length, translated, kept, own) };
 
@@ -305,7 +304,7 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
               aria-label="가사 직접 입력"
               value={text}
               onChange={(event) => setText(event.target.value)}
-              placeholder={"[00:12.00] 첫 번째 줄 가사\n[00:16.40] 두 번째 줄 가사\n\n시간 없는 가사를 붙여 넣은 뒤 '싱크 맞추기'로 시각을 찍을 수 있습니다."}
+              placeholder={"[00:12.00] 첫 번째 줄 가사\n[00:16.40] 두 번째 줄 가사"}
               spellCheck={false}
             />
             <div className={styles.manualBar}>

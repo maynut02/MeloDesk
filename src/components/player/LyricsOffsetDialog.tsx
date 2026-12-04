@@ -112,7 +112,7 @@ function OffsetEditor({ song, live, active, player, clock, onSaved }: EditorProp
   return (
     <>
       <p className={dialog.hint}>
-        가사가 노래보다 늦게 나오면 −, 먼저 나오면 +를 눌러 주세요. 곡을 재생하면 조절한 가사가 아래에 바로 보입니다.
+        가사가 노래보다 늦게 나오면 −, 먼저 나오면 +를 눌러 주세요.
       </p>
 
       {live ? (
@@ -172,7 +172,6 @@ function OffsetEditor({ song, live, active, player, clock, onSaved }: EditorProp
 
       <DialogFooter
         error={saveError}
-        status={offsetMs === 0 ? undefined : "조절하기 전 가사는 버전 기록에 보관됩니다."}
         saving={saving}
         disabled={offsetMs === 0}
         onSave={save}
