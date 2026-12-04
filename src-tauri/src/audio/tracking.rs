@@ -159,6 +159,41 @@ fn merge_query_params(base_url: &str, overrides: &[(&str, &str)]) -> Option<Stri
     Some(url.into())
 }
 
+fn build_stats_ping_url(
+    base_url: &str,
+    cpn: &str,
+    cmt_ms: u64,
+    duration_ms: u64,
+    rt_secs: f64,
+    state: &str,
+    extra: &[(&str, &str)],
+) -> Option<String> {
+    let mut cmt_buf = [0u8; 28];
+    let mut len_buf = [0u8; 28];
+    let rt_str = format!("{rt_secs:.3}");
+
+    let mut params: [(&str, &str); 12] = [("", ""); 12];
+    let base = [
+        ("ver", "2"),
+        ("c", "WEB_REMIX"),
+        ("cver", WEB_REMIX_CLIENT_VERSION),
+        ("cpn", cpn),
+        ("cmt", format_seconds_ms_into(cmt_ms, &mut cmt_buf)),
+        ("rt", rt_str.as_str()),
+        ("state", state),
+    ];
+    let mut count = base.len();
+    params[..count].copy_from_slice(&base);
+    let extra_n = extra.len().min(params.len() - count - 1);
+    params[count..count + extra_n].copy_from_slice(&extra[..extra_n]);
+    count += extra_n;
+    if duration_ms > 0 {
+        params[count] = ("len", format_seconds_ms_into(duration_ms, &mut len_buf));
+        count += 1;
+    }
+    merge_query_params(base_url, &params[..count])
+}
+
 fn build_playback_ping_url(
     base_url: &str,
     cpn: &str,
@@ -168,30 +203,12 @@ fn build_playback_ping_url(
     volume: u8,
     muted: bool,
 ) -> Option<String> {
-    let mut cmt_buf = [0u8; 28];
-    let mut len_buf = [0u8; 28];
     let mut vol_buf = [0u8; 24];
-    let rt_str = format!("{rt_secs:.3}");
-
-    let mut params: [(&str, &str); 10] = [
-        ("ver", "2"),
-        ("c", "WEB_REMIX"),
-        ("cver", WEB_REMIX_CLIENT_VERSION),
-        ("cpn", cpn),
-        ("cmt", format_seconds_ms_into(cmt_ms, &mut cmt_buf)),
-        ("rt", rt_str.as_str()),
-        ("state", "playing"),
+    let extra = [
         ("volume", format_u64_into(u64::from(volume.min(100)), &mut vol_buf)),
         ("muted", if muted { "1" } else { "0" }),
-        ("len", ""),
     ];
-    let count = if duration_ms > 0 {
-        params[9].1 = format_seconds_ms_into(duration_ms, &mut len_buf);
-        10
-    } else {
-        9
-    };
-    merge_query_params(base_url, &params[..count])
+    build_stats_ping_url(base_url, cpn, cmt_ms, duration_ms, rt_secs, "playing", &extra)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -209,30 +226,12 @@ fn build_watchtime_ping_url(
     let end_ms = end_ms.max(start_ms);
     let mut st_buf = [0u8; 28];
     let mut et_buf = [0u8; 28];
-    let mut cmt_buf = [0u8; 28];
-    let mut len_buf = [0u8; 28];
-    let rt_str = format!("{rt_secs:.3}");
-
-    let mut params: [(&str, &str); 11] = [
-        ("ver", "2"),
-        ("c", "WEB_REMIX"),
-        ("cver", WEB_REMIX_CLIENT_VERSION),
-        ("cpn", cpn),
+    let extra = [
         ("st", format_seconds_ms_into(start_ms, &mut st_buf)),
         ("et", format_seconds_ms_into(end_ms, &mut et_buf)),
-        ("cmt", format_seconds_ms_into(cmt_ms, &mut cmt_buf)),
-        ("rt", rt_str.as_str()),
-        ("state", state),
         ("final", if is_final { "1" } else { "0" }),
-        ("len", ""),
     ];
-    let count = if duration_ms > 0 {
-        params[10].1 = format_seconds_ms_into(duration_ms, &mut len_buf);
-        11
-    } else {
-        10
-    };
-    merge_query_params(base_url, &params[..count])
+    build_stats_ping_url(base_url, cpn, cmt_ms, duration_ms, rt_secs, state, &extra)
 }
 
 pub struct PlaybackTracker {
@@ -430,6 +429,19 @@ impl PlaybackTracker {
                 log::debug!("Playback tracking ping failed: {err}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    pub(crate) fn format_u64_to_string(value: u64) -> String {
+        let mut buf = [0u8; 24];
+        super::format_u64_into(value, &mut buf).to_string()
+    }
+
+    pub(crate) fn format_seconds_ms_to_string(ms: u64) -> String {
+        let mut buf = [0u8; 28];
+        super::format_seconds_ms_into(ms, &mut buf).to_string()
     }
 }
 

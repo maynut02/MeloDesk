@@ -1,7 +1,7 @@
 use crate::cache::{LookupCache, LOOKUP_TTL_MS};
 use crate::error::AppResult;
 use crate::innertube::{browse_page_type, find_first, runs_text, runs_text_cow, ClientKind, InnerTube};
-use crate::lyrics::unsynced_lines;
+use crate::lyrics::{unsynced_lines, MAX_LYRIC_MS};
 use crate::models::{LyricLine, MusicLyrics};
 use serde_json::{json, Value};
 
@@ -124,7 +124,9 @@ pub(crate) fn read_timed_lyrics_page(data: &Value) -> Option<MusicLyrics> {
         if start_ms < 0 {
             continue;
         }
+        let start_ms = start_ms.min(MAX_LYRIC_MS);
         let end_ms = json_i64(cue.and_then(|c| c.get("endTimeMilliseconds")))
+            .map(|end| end.min(MAX_LYRIC_MS))
             .filter(|&end| end > start_ms);
         let raw_text = item
             .get("lyricLine")
@@ -254,5 +256,19 @@ mod tests {
         assert_eq!(parsed.lines[1].start_ms, 22_000);
         assert_eq!(parsed.lines[1].end_ms, Some(26_500));
         assert_eq!(parsed.lines[1].text, "Second synced line");
+
+        // BE-05: huge timestamps are capped to MAX_LYRIC_MS so shifting never overflows.
+        let huge_payload = json!({
+            "timedLyricsData": [{
+                "lyricLine": "Far future",
+                "cueRange": {
+                    "startTimeMilliseconds": i64::MAX - 10,
+                    "endTimeMilliseconds": i64::MAX
+                }
+            }]
+        });
+        let capped = read_timed_lyrics_page(&huge_payload).expect("capped lyrics");
+        assert_eq!(capped.lines[0].start_ms, MAX_LYRIC_MS);
+        assert_eq!(capped.lines[0].end_ms, None);
     }
 }

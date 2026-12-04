@@ -25,6 +25,9 @@ pub mod tray;
 pub mod updater;
 pub mod window_mode;
 
+#[cfg(test)]
+pub(crate) mod proptests;
+
 use account::{AccountManager, ACCOUNT_CHANGED_EVENT};
 use audio::{AudioEngineCallbacks, NativeAudioEngine};
 use cache::LookupCache;
@@ -128,6 +131,8 @@ fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || octets[0] == 0
         // 100.64.0.0/10 (Carrier-Grade NAT shared address space)
         || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        // 192.0.0.0/24 (RFC 6890 IETF Protocol Assignments)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
         // 198.18.0.0/15 (benchmarking)
         || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
         // 240.0.0.0/4 (reserved for future use)
@@ -143,6 +148,36 @@ fn is_blocked_ipv6(ip: std::net::Ipv6Addr) -> bool {
     if segs[0..6] == [0, 0, 0, 0, 0, 0] {
         return true;
     }
+    // RFC 2765 IPv4-translated (`::ffff:0:0/96`)
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
+    // RFC 6052 well-known NAT64 (`64:ff9b::/96`) & RFC 8215 local-use NAT64 (`64:ff9b:1::/48`)
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && (segs[2..6] == [0, 0, 0, 0] || segs[2] == 0x0001)
+    {
+        return true;
+    }
+    // RFC 3056 6to4 (`2002::/16`)
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    // RFC 6666 Discard-Only (`100::/64`)
+    if segs[0..4] == [0x0100, 0, 0, 0] {
+        return true;
+    }
+    // RFC 4380 Teredo (`2001:0::/32`), RFC 5180 Benchmarking (`2001:2::/48`),
+    // ORCHID/ORCHIDv2 (`2001:10::/28`, `2001:20::/28`), Documentation (`2001:db8::/32`)
+    if segs[0] == 0x2001
+        && (segs[1] == 0x0000
+            || (segs[1] == 0x0002 && segs[2] == 0x0000)
+            || (segs[1] & 0xfff0) == 0x0010
+            || (segs[1] & 0xfff0) == 0x0020
+            || segs[1] == 0x0db8)
+    {
+        return true;
+    }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -152,12 +187,14 @@ fn is_blocked_ipv6(ip: std::net::Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfe80
         // Site-local deprecated (`fec0::/10`)
         || (segs[0] & 0xffc0) == 0xfec0
-        // Documentation (`2001:db8::/32`)
-        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
 }
 
 pub(crate) fn is_allowed_redirect_target(url: &url::Url) -> bool {
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port_or_known_default() != Some(443)
+    {
         return false;
     }
     match url.host() {
@@ -167,10 +204,14 @@ pub(crate) fn is_allowed_redirect_target(url: &url::Url) -> bool {
         Some(url::Host::Domain(domain)) => {
             let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
             if normalized.is_empty()
+                || !normalized.contains('.')
+                || normalized.starts_with('.')
+                || normalized.contains("..")
                 || normalized == "localhost"
                 || normalized.ends_with(".localhost")
                 || normalized.ends_with(".local")
                 || normalized.ends_with(".internal")
+                || normalized == "home.arpa"
                 || normalized.ends_with(".home.arpa")
             {
                 return false;
@@ -193,6 +234,15 @@ pub(crate) fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
         }
         if !is_allowed_redirect_target(attempt.url()) {
             return attempt.error("blocked redirect target");
+        }
+        // Prevent custom InnerTube `X-Goog-*` headers from leaking off YouTube/Google domains (BE-08).
+        if attempt
+            .previous()
+            .first()
+            .is_some_and(|orig| orig.path().starts_with("/youtubei/"))
+            && !innertube::is_trusted_cookie_origin(attempt.url())
+        {
+            return attempt.error("blocked cross-domain innertube redirect");
         }
         attempt.follow()
     });
@@ -242,6 +292,41 @@ pub(crate) async fn invalidate_session_caches(yt: &InnerTube, music: &MusicServi
     music.clear_cache();
     crate::audio::cipher::invalidate_web_remix_session().await;
     crate::audio::cipher::invalidate_session_po_token();
+}
+
+pub(crate) fn teardown_aux_windows(
+    app: &tauri::AppHandle,
+    window_mode: &WindowModeController,
+    tray: &TrayController,
+) {
+    window_mode.destroy_mini_only(app);
+    tray.destroy(app);
+    if let Some(login) = app.get_webview_window("google-login") {
+        let _ = login.destroy();
+    }
+}
+
+fn emit_window_state<T: serde::Serialize + Clone + Send + 'static>(
+    app: &tauri::AppHandle,
+    suspend: &SuspendController,
+    wm: &WindowModeController,
+    event: &'static str,
+    payload: T,
+    wake_main: bool,
+) {
+    if wm.is_mini() {
+        let _ = app.emit_to(MINI_WINDOW_LABEL, event, &payload);
+        if wm.is_queue_open() {
+            let _ = app.emit_to(MINI_QUEUE_WINDOW_LABEL, event, &payload);
+        }
+    }
+    if wake_main {
+        suspend.deliver_to_main(app, move |h| {
+            let _ = h.emit_to("main", event, payload);
+        });
+    } else if !suspend.is_suspended() {
+        let _ = app.emit_to("main", event, payload);
+    }
 }
 
 pub(crate) fn spawn_account_profile_refresh(
@@ -315,6 +400,7 @@ pub fn run() {
             let http = build_http_client()?;
 
             let account = AccountManager::new(data_dir.clone());
+            account.attach_cache(cache.clone());
             let yt = Arc::new(InnerTube::with_cache(
                 http.clone(),
                 account.clone(),
@@ -366,30 +452,16 @@ pub fn run() {
                         taskbar_for_player.on_playback_state(&app_handle, has_track, playing);
                         tray_for_player.notify_playing(&app_handle, playing);
 
-                        if wm_for_player.is_mini() {
-                            let _ = app_handle.emit_to(
-                                MINI_WINDOW_LABEL,
-                                "player:changed",
-                                &state,
-                            );
-                            if wm_for_player.is_queue_open() {
-                                let _ = app_handle.emit_to(
-                                    MINI_QUEUE_WINDOW_LABEL,
-                                    "player:changed",
-                                    &state,
-                                );
-                            }
-                        }
-
-                        if matches!(state.status, PlayerStatus::Ended | PlayerStatus::Error) {
-                            // Track ended or errored while minimized/hidden/suspended MUST wake WebView2
-                            // so React advances the queue or updates error UI.
-                            suspend_for_player.deliver_to_main(&app_handle, move |h| {
-                                let _ = h.emit_to("main", "player:changed", state);
-                            });
-                        } else if !suspend_for_player.is_suspended() {
-                            let _ = app_handle.emit_to("main", "player:changed", state);
-                        }
+                        let wake_main =
+                            matches!(state.status, PlayerStatus::Ended | PlayerStatus::Error);
+                        emit_window_state(
+                            &app_handle,
+                            &suspend_for_player,
+                            &wm_for_player,
+                            "player:changed",
+                            state,
+                            wake_main,
+                        );
                     }),
                     on_key: Arc::new(move |key: PlayerKey| {
                         suspend_for_key.deliver_to_main(&app_for_key, move |h| {
@@ -410,32 +482,20 @@ pub fn run() {
             player.attach_airplay(
                 Some(&data_dir),
                 Arc::new(move |airplay_state| {
-                    if wm_for_airplay.is_mini() {
-                        let _ = app_for_airplay.emit_to(
-                            MINI_WINDOW_LABEL,
-                            "airplay:changed",
-                            &airplay_state,
-                        );
-                        if wm_for_airplay.is_queue_open() {
-                            let _ = app_for_airplay.emit_to(
-                                MINI_QUEUE_WINDOW_LABEL,
-                                "airplay:changed",
-                                &airplay_state,
-                            );
-                        }
-                    }
-                    if matches!(
+                    let wake_main = matches!(
                         airplay_state.status,
                         audio::airplay::AirPlayStatus::Error
                             | audio::airplay::AirPlayStatus::Connected
                             | audio::airplay::AirPlayStatus::Disconnected
-                    ) {
-                        suspend_for_airplay.deliver_to_main(&app_for_airplay, move |h| {
-                            let _ = h.emit_to("main", "airplay:changed", airplay_state);
-                        });
-                    } else if !suspend_for_airplay.is_suspended() {
-                        let _ = app_for_airplay.emit_to("main", "airplay:changed", airplay_state);
-                    }
+                    );
+                    emit_window_state(
+                        &app_for_airplay,
+                        &suspend_for_airplay,
+                        &wm_for_airplay,
+                        "airplay:changed",
+                        airplay_state,
+                        wake_main,
+                    );
                 }),
             );
 
@@ -609,9 +669,9 @@ pub fn run() {
                 let path = state_path_ev.clone();
                 move || {
                     seq_ctr.fetch_add(1, Ordering::SeqCst);
-                    if running.swap(true, Ordering::SeqCst) {
+                    let Some(mut run_guard) = account::AtomicFlagGuard::try_acquire(&running) else {
                         return;
-                    }
+                    };
                     let wm_c = wm.clone();
                     let seq_c = seq_ctr.clone();
                     let running_c = running.clone();
@@ -626,12 +686,14 @@ pub fn run() {
                             if let Some(snapshot) = wm_c.snapshot() {
                                 save_window_state(&path_c, snapshot);
                             }
-                            running_c.store(false, Ordering::SeqCst);
-                            if seq_c.load(Ordering::SeqCst) == seen
-                                || running_c.swap(true, Ordering::SeqCst)
-                            {
+                            drop(run_guard);
+                            if seq_c.load(Ordering::SeqCst) == seen {
                                 break;
                             }
+                            let Some(next_guard) = account::AtomicFlagGuard::try_acquire(&running_c) else {
+                                break;
+                            };
+                            run_guard = next_guard;
                         }
                     });
                 }
@@ -699,18 +761,13 @@ pub fn run() {
                         suspend_ev.hide_and_schedule_suspend(&app_ev);
                     } else {
                         suspend_ev.mark_quitting();
-                        wm_ev.destroy_mini_only(&app_ev);
-                        tray_ev.destroy(&app_ev);
+                        teardown_aux_windows(&app_ev, &wm_ev, &tray_ev);
                         player_ev.shutdown_airplay();
                         player_ev.dispose();
-                        if let Some(login) = app_ev.get_webview_window("google-login") {
-                            let _ = login.destroy();
-                        }
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
-                    wm_ev.destroy_mini_only(&app_ev);
-                    tray_ev.destroy(&app_ev);
+                    teardown_aux_windows(&app_ev, &wm_ev, &tray_ev);
                     player_ev.shutdown_airplay();
                     player_ev.dispose();
                 }
@@ -753,6 +810,22 @@ pub fn run() {
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    pub(crate) fn is_allowed_app_navigation_for(url: &url::Url, debug_mode: bool) -> bool {
+        super::is_allowed_app_navigation_for(url, debug_mode)
+    }
+    pub(crate) fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
+        super::is_blocked_ipv4(ip)
+    }
+    pub(crate) fn is_blocked_ipv6(ip: std::net::Ipv6Addr) -> bool {
+        super::is_blocked_ipv6(ip)
+    }
+    pub(crate) fn merge_webview_browser_args(existing: Option<&str>) -> String {
+        super::merge_webview_browser_args(existing)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -761,147 +834,86 @@ mod tests {
     #[test]
     fn app_navigation_blocks_localhost_and_non_http_in_release_and_allows_dev_server_in_debug() {
         let parse = |s: &str| url::Url::parse(s).unwrap();
-
-        // Production origin allowed in both release and debug.
-        assert!(is_allowed_app_navigation_for(&parse("http://tauri.localhost/"), false));
-        assert!(is_allowed_app_navigation_for(
-            &parse("http://tauri.localhost/index.html"),
-            false
-        ));
-        assert!(is_allowed_app_navigation_for(
-            &parse("http://tauri.localhost/play/dQw4w9WgXcQ"),
-            true
-        ));
-
-        // Release blocks localhost/127.0.0.1 dev ports and non-HTTP schemes.
-        assert!(!is_allowed_app_navigation_for(
-            &parse("http://127.0.0.1:5173/index.html"),
-            false
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("http://localhost:5173/mini.html"),
-            false
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("https://tauri.localhost/index.html"),
-            false
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("http://tauri.localhost:8080/index.html"),
-            false
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("ftp://localhost/index.html"),
-            false
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("file://localhost/C:/Windows/win.ini"),
-            false
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("http://user@tauri.localhost/index.html"),
-            false
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("https://music.youtube.com/"),
-            false
-        ));
-
-        // Debug allows Vite dev server only on port 5173 over http.
-        assert!(is_allowed_app_navigation_for(
-            &parse("http://127.0.0.1:5173/index.html"),
-            true
-        ));
-        assert!(is_allowed_app_navigation_for(
-            &parse("http://localhost:5173/tray.html"),
-            true
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("http://127.0.0.1:8080/index.html"),
-            true
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("https://localhost:5173/index.html"),
-            true
-        ));
-        assert!(!is_allowed_app_navigation_for(
-            &parse("ftp://localhost:5173/index.html"),
-            true
-        ));
-
-        // Page-pinned navigation matches origin AND exact path only.
-        assert!(is_allowed_app_page_url_for(
-            &parse("http://tauri.localhost/tray.html?seq=1#open"),
-            "/tray.html",
-            false
-        ));
-        assert!(is_allowed_app_page_url_for(
-            &parse("http://tauri.localhost/mini.html"),
-            "/mini.html",
-            false
-        ));
-        assert!(is_allowed_app_page_url_for(
-            &parse("http://tauri.localhost/mini-queue.html"),
-            "/mini-queue.html",
-            false
-        ));
-        assert!(!is_allowed_app_page_url_for(
-            &parse("http://tauri.localhost/index.html"),
-            "/tray.html",
-            false
-        ));
-        assert!(!is_allowed_app_page_url_for(
-            &parse("http://tauri.localhost/evil/tray.html"),
-            "/tray.html",
-            false
-        ));
-        assert!(!is_allowed_app_page_url_for(
-            &parse("https://evil.example/tray.html"),
-            "/tray.html",
-            false
-        ));
+        for (url, debug, expected) in [
+            ("http://tauri.localhost/", false, true),
+            ("http://tauri.localhost/index.html", false, true),
+            ("http://tauri.localhost/play/dQw4w9WgXcQ", true, true),
+            ("http://127.0.0.1:5173/index.html", false, false),
+            ("http://localhost:5173/mini.html", false, false),
+            ("https://tauri.localhost/index.html", false, false),
+            ("http://tauri.localhost:8080/index.html", false, false),
+            ("ftp://localhost/index.html", false, false),
+            ("file://localhost/C:/Windows/win.ini", false, false),
+            ("http://user@tauri.localhost/index.html", false, false),
+            ("https://music.youtube.com/", false, false),
+            ("http://127.0.0.1:5173/index.html", true, true),
+            ("http://localhost:5173/tray.html", true, true),
+            ("http://127.0.0.1:8080/index.html", true, false),
+            ("https://localhost:5173/index.html", true, false),
+            ("ftp://localhost:5173/index.html", true, false),
+        ] {
+            assert_eq!(is_allowed_app_navigation_for(&parse(url), debug), expected, "{url} (debug={debug})");
+        }
+        for (url, path, expected) in [
+            ("http://tauri.localhost/tray.html?seq=1#open", "/tray.html", true),
+            ("http://tauri.localhost/mini.html", "/mini.html", true),
+            ("http://tauri.localhost/mini-queue.html", "/mini-queue.html", true),
+            ("http://tauri.localhost/index.html", "/tray.html", false),
+            ("http://tauri.localhost/evil/tray.html", "/tray.html", false),
+            ("https://evil.example/tray.html", "/tray.html", false),
+        ] {
+            assert_eq!(is_allowed_app_page_url_for(&parse(url), path, false), expected, "{url} vs {path}");
+        }
         assert!(!is_allowed_app_page_navigation("about:blank", "/tray.html"));
     }
 
     #[test]
     fn redirect_policy_blocks_http_loopback_private_and_local_hosts() {
         let parse = |s: &str| url::Url::parse(s).unwrap();
-
-        assert!(is_allowed_redirect_target(&parse(
-            "https://music.youtube.com/browse"
-        )));
-        assert!(is_allowed_redirect_target(&parse(
-            "https://rr1---sn-abc.googlevideo.com/videoplayback"
-        )));
-
-        assert!(!is_allowed_redirect_target(&parse(
-            "http://music.youtube.com/browse"
-        )));
-        assert!(!is_allowed_redirect_target(&parse("https://127.0.0.1/")));
-        assert!(!is_allowed_redirect_target(&parse("https://192.168.1.1/")));
-        assert!(!is_allowed_redirect_target(&parse("https://10.0.0.1/")));
-        assert!(!is_allowed_redirect_target(&parse("https://172.16.0.1/")));
-        assert!(!is_allowed_redirect_target(&parse(
-            "https://169.254.169.254/latest/meta-data"
-        )));
-        assert!(!is_allowed_redirect_target(&parse("https://0.0.0.0/")));
-        assert!(!is_allowed_redirect_target(&parse("https://224.0.0.1/")));
-        assert!(!is_allowed_redirect_target(&parse("https://255.255.255.255/")));
-        assert!(!is_allowed_redirect_target(&parse("https://[::1]/")));
-        assert!(!is_allowed_redirect_target(&parse(
-            "https://[::ffff:127.0.0.1]/"
-        )));
-        assert!(!is_allowed_redirect_target(&parse(
-            "https://[::ffff:192.168.1.1]/"
-        )));
-        assert!(!is_allowed_redirect_target(&parse("https://[fc00::1]/")));
-        assert!(!is_allowed_redirect_target(&parse("https://[fe80::1]/")));
-        assert!(!is_allowed_redirect_target(&parse("https://localhost/")));
-        assert!(!is_allowed_redirect_target(&parse("https://sub.localhost./")));
-        assert!(!is_allowed_redirect_target(&parse("https://printer.local/")));
-        assert!(!is_allowed_redirect_target(&parse(
-            "https://user@music.youtube.com/"
-        )));
+        for allowed in [
+            "https://music.youtube.com/browse",
+            "https://rr1---sn-abc.googlevideo.com/videoplayback",
+        ] {
+            assert!(is_allowed_redirect_target(&parse(allowed)), "must allow {allowed}");
+        }
+        for blocked in [
+            "http://music.youtube.com/browse",
+            "https://127.0.0.1/",
+            "https://192.168.1.1/",
+            "https://10.0.0.1/",
+            "https://172.16.0.1/",
+            "https://169.254.169.254/latest/meta-data",
+            "https://0.0.0.0/",
+            "https://224.0.0.1/",
+            "https://255.255.255.255/",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:192.168.1.1]/",
+            "https://[fc00::1]/",
+            "https://[fe80::1]/",
+            "https://localhost/",
+            "https://sub.localhost./",
+            "https://printer.local/",
+            "https://user@music.youtube.com/",
+            "https://[::ffff:0:127.0.0.1]/",
+            "https://[::ffff:0:169.254.169.254]/",
+            "https://[64:ff9b::127.0.0.1]/",
+            "https://[64:ff9b::169.254.169.254]/",
+            "https://[64:ff9b:1::10.0.0.1]/",
+            "https://[2002:7f00:0001::]/",
+            "https://[2002:a9fe:a9fe::]/",
+            "https://[100::1]/",
+            "https://[2001:0::1]/",
+            "https://[2001:2::1]/",
+            "https://192.0.0.1/",
+            "https://home.arpa/",
+            "https://local/",
+            "https://internal:8443/",
+            "https://1.1.1.1:8443/",
+            "https://music.youtube.com:8443/",
+        ] {
+            assert!(!is_allowed_redirect_target(&parse(blocked)), "must block {blocked}");
+        }
     }
 
     #[tokio::test]

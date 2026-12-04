@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::lyrics::{read_lyrics_text, PREVIEW_LINES};
-use crate::models::{LrclibCandidate, LrclibSearch, Lyrics};
+use crate::models::{LrclibSearch, Lyrics, LyricsCandidate, LyricsSource};
 use serde::Deserialize;
 
 const LRCLIB_API: &str = "https://lrclib.net/api";
@@ -29,7 +29,7 @@ fn lyrics_of(record: &LrclibRecord) -> Lyrics {
 pub async fn search_lrclib(
     http: &reqwest::Client,
     search: &LrclibSearch,
-) -> AppResult<Vec<LrclibCandidate>> {
+) -> AppResult<Vec<LyricsCandidate>> {
     let mut url = url::Url::parse(&format!("{LRCLIB_API}/search"))
         .map_err(|e| AppError::internal(e.to_string()))?;
     {
@@ -54,8 +54,9 @@ pub async fn search_lrclib(
         }
         let line_count = lyrics.lines.len();
         let preview = lyrics.lines.into_iter().take(PREVIEW_LINES).collect();
-        candidates.push(LrclibCandidate {
-            id: record.id,
+        candidates.push(LyricsCandidate {
+            provider: LyricsSource::Lrclib,
+            id: record.id.to_string(),
             track_name: record.track_name,
             artist_name: record.artist_name,
             album_name: record.album_name,
@@ -102,6 +103,11 @@ async fn request<T: serde::de::DeserializeOwned>(
         .await
         .map_err(AppError::internal)?;
     Ok(Some(serde_json::from_slice::<T>(&bytes)?))
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    pub(crate) const LRCLIB_UA: &str = super::LRCLIB_UA;
 }
 
 #[cfg(test)]

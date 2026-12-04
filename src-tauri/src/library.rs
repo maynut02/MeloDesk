@@ -7,7 +7,7 @@ use crate::models::{
     MusicLink, MusicLinkKind, PlaylistPrivacy, Track, LIKED_PLAYLIST_ID,
     MAX_PLAYLIST_DESCRIPTION_LENGTH, MAX_PLAYLIST_NAME_LENGTH,
 };
-use crate::music::MusicService;
+use crate::music::{normalize_artist_browse_id, normalize_playlist_id, MusicService};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -64,6 +64,7 @@ pub async fn set_liked(music: &MusicService, video_id: &str, liked: bool) -> App
     if liked {
         music.forget_playlist(LIKED_PLAYLIST_ID);
     } else {
+        music.yt().clear_next_cache();
         music.patch_playlist(LIKED_PLAYLIST_ID, |pl| without_track(pl, video_id));
     }
     Ok(())
@@ -103,6 +104,10 @@ pub async fn set_saved(
     saved: bool,
 ) -> AppResult<()> {
     music.yt().require_account()?;
+    let id = match kind {
+        CollectionKind::Playlist => normalize_playlist_id(id),
+        CollectionKind::Album => id,
+    };
     let stored = music.fetch_save_target(kind, id).await?;
     let Some(ref save_id) = stored.save_id else {
         return Err(AppError::user("보관함에 저장할 수 없는 항목입니다."));
@@ -222,6 +227,9 @@ pub async fn set_subscribed(
     subscribed: bool,
 ) -> AppResult<()> {
     music.yt().require_account()?;
+    let Some(channel_id) = normalize_artist_browse_id(channel_id) else {
+        return Err(AppError::user(crate::error::BAD_REQUEST));
+    };
     let endpoint = if subscribed {
         "/subscription/subscribe"
     } else {
@@ -314,6 +322,7 @@ async fn edit_playlist(
     playlist_id: &str,
     actions: Value,
 ) -> bool {
+    let playlist_id = normalize_playlist_id(playlist_id);
     let (ok, data) = music
         .yt()
         .execute_status(
@@ -368,11 +377,7 @@ async fn find_rows(
 ) -> AppResult<HashMap<String, String>> {
     let targets: HashSet<&str> = video_ids.iter().copied().collect();
     let mut rows: HashMap<String, String> = HashMap::with_capacity(targets.len());
-    let browse_id = if playlist_id.starts_with("VL") {
-        playlist_id.to_string()
-    } else {
-        format!("VL{playlist_id}")
-    };
+    let browse_id = format!("VL{}", normalize_playlist_id(playlist_id));
     let mut data = yt
         .execute(ClientKind::Web, "/browse", json!({ "browseId": browse_id }))
         .await?;
@@ -445,14 +450,6 @@ pub async fn create_playlist<S: serde::Serialize>(
     Ok(EditablePlaylist { id, title })
 }
 
-pub async fn rename_playlist(
-    music: &MusicService,
-    playlist_id: &str,
-    name: &str,
-) -> AppResult<()> {
-    update_playlist(music, playlist_id, Some(name), None, None).await
-}
-
 pub async fn update_playlist(
     music: &MusicService,
     playlist_id: &str,
@@ -461,6 +458,7 @@ pub async fn update_playlist(
     privacy: Option<PlaylistPrivacy>,
 ) -> AppResult<()> {
     music.yt().require_account()?;
+    let playlist_id = normalize_playlist_id(playlist_id);
     let mut actions: Vec<Value> = Vec::new();
     let cleaned_title = name.map(clean_name);
     let cleaned_desc = description.map(clean_description);
@@ -519,6 +517,7 @@ pub async fn update_playlist(
 
 pub async fn delete_playlist(music: &MusicService, playlist_id: &str) -> AppResult<()> {
     music.yt().require_account()?;
+    let playlist_id = normalize_playlist_id(playlist_id);
     let (ok, _) = music
         .yt()
         .execute_status(
@@ -670,6 +669,18 @@ pub async fn move_playlist_track(
     });
     music.refresh_library();
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn moved_to(tracks: &[Track], video_id: &str, target: &MoveTarget) -> Vec<Track> {
+        super::moved_to(tracks, video_id, target)
+    }
+    pub(crate) fn find_playlist_video_continuation(data: &Value) -> Option<String> {
+        super::find_playlist_video_continuation(data)
+    }
 }
 
 #[cfg(test)]

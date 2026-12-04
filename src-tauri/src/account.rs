@@ -1,5 +1,8 @@
+use crate::cache::{LookupCache, LOOKUP_TTL_MS};
 use crate::error::{AppError, AppResult};
 use crate::models::AccountStatus;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,6 +13,7 @@ use url::Url;
 pub(crate) const ACCOUNT_CHANGED_EVENT: &str = "account:changed";
 const COOKIE_BLOB_MAGIC: &[u8; 4] = b"MDK1";
 const PENDING_WIPE_MARKER: &str = ".wipe_account_partition";
+const PROFILE_CACHE_KEY_PREFIX: &str = "account_profile:v1:";
 const MUSIC_URL: &str = "https://music.youtube.com/";
 const LOGIN_URL: &str =
     "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
@@ -138,13 +142,37 @@ struct CachedAccountProfile {
     name: Option<String>,
 }
 
-pub(crate) struct ProfileFetchGuard {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedAccountProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+fn account_profile_cache_key(sapisid: &str) -> String {
+    let digest = Sha256::digest(sapisid.as_bytes());
+    format!("{PROFILE_CACHE_KEY_PREFIX}{}", hex::encode(&digest[..16]))
+}
+
+/// Cancellation-safe RAII lock guard for single-flight `AtomicBool` flags (BE-11).
+pub(crate) struct AtomicFlagGuard {
     flag: Arc<AtomicBool>,
 }
 
-impl Drop for ProfileFetchGuard {
+impl AtomicFlagGuard {
+    pub(crate) fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
+    }
+}
+
+impl Drop for AtomicFlagGuard {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
+        self.flag.store(false, Ordering::SeqCst);
     }
 }
 
@@ -157,6 +185,7 @@ pub struct AccountManager {
     persist_lock: Arc<Mutex<()>>,
     session_gen: Arc<AtomicU64>,
     profile: Arc<RwLock<Option<CachedAccountProfile>>>,
+    profile_cache: Arc<RwLock<Option<Arc<LookupCache>>>>,
     profile_fetching: Arc<AtomicBool>,
     last_connected: Arc<Mutex<Option<bool>>>,
     on_status_change: Arc<RwLock<Option<StatusChangeCallback>>>,
@@ -177,10 +206,63 @@ impl AccountManager {
             persist_lock: Arc::new(Mutex::new(())),
             session_gen: Arc::new(AtomicU64::new(1)),
             profile: Arc::new(RwLock::new(None)),
+            profile_cache: Arc::new(RwLock::new(None)),
             profile_fetching: Arc::new(AtomicBool::new(false)),
             last_connected: Arc::new(Mutex::new(None)),
             on_status_change: Arc::new(RwLock::new(None)),
             on_login_closed: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Attaches the persistent `LookupCache` and synchronously seeds the cached profile
+    /// for the current SAPISID so cold boot has `(email, name)` immediately without
+    /// triggering a redundant `account:changed` remount cascade (A7).
+    pub(crate) fn attach_cache(&self, cache: Arc<LookupCache>) {
+        *self
+            .profile_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&cache));
+        if !self.is_connected() {
+            return;
+        }
+        let gen = self.session_generation();
+        let cookie = self.read_cookie_arc();
+        let Some(sapisid) = extract_sapisid_str(&cookie) else {
+            return;
+        };
+        let key = account_profile_cache_key(sapisid);
+        if let Some(persisted) = cache.get_json::<PersistedAccountProfile>(&key) {
+            if persisted.email.is_some() || persisted.name.is_some() {
+                let mut guard = self.profile.write().unwrap_or_else(|e| e.into_inner());
+                if self.is_connected() && self.session_generation() == gen {
+                    *guard = Some(CachedAccountProfile {
+                        session_gen: gen,
+                        email: persisted.email,
+                        name: persisted.name,
+                    });
+                }
+            }
+        }
+    }
+
+    fn current_profile_cache_key(&self) -> Option<String> {
+        let guard = self.cookies.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .map
+            .get("SAPISID")
+            .filter(|v| !v.is_empty())
+            .map(|s| account_profile_cache_key(s))
+    }
+
+    fn remove_persisted_profile(&self, key: Option<String>) {
+        let Some(key) = key else { return };
+        let cache = self
+            .profile_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cache) = cache {
+            cache.remove(&key);
         }
     }
 
@@ -269,14 +351,7 @@ impl AccountManager {
     }
 
     pub(crate) fn read_cookie(&self) -> String {
-        if self.disconnecting.load(Ordering::SeqCst) || !self.has_sapisid.load(Ordering::Acquire) {
-            return String::new();
-        }
-        self.cookies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .header
-            .to_string()
+        self.read_cookie_arc().to_string()
     }
 
     pub(crate) fn session_generation(&self) -> u64 {
@@ -295,6 +370,9 @@ impl AccountManager {
             .map(|p| (p.email.clone(), p.name.clone()))
     }
 
+    /// Stores the fetched profile for `expected_gen` and persists it to `LookupCache`.
+    /// Returns `true` ONLY when the profile actually changed from what was already cached,
+    /// avoiding redundant `account:changed` emissions (A7).
     pub(crate) fn set_cached_profile(
         &self,
         expected_gen: u64,
@@ -304,16 +382,40 @@ impl AccountManager {
         if !self.is_connected() || self.session_generation() != expected_gen {
             return false;
         }
-        let mut guard = self.profile.write().unwrap_or_else(|e| e.into_inner());
-        if !self.is_connected() || self.session_generation() != expected_gen {
-            return false;
+        let changed = {
+            let mut guard = self.profile.write().unwrap_or_else(|e| e.into_inner());
+            if !self.is_connected() || self.session_generation() != expected_gen {
+                return false;
+            }
+            let same = guard.as_ref().is_some_and(|prev| {
+                prev.session_gen == expected_gen && prev.email == email && prev.name == name
+            });
+            if !same {
+                *guard = Some(CachedAccountProfile {
+                    session_gen: expected_gen,
+                    email: email.clone(),
+                    name: name.clone(),
+                });
+            }
+            !same
+        };
+        if email.is_some() || name.is_some() {
+            if let Some(key) = self.current_profile_cache_key() {
+                let cache = self
+                    .profile_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cache) = cache {
+                    cache.set_json(
+                        &key,
+                        &PersistedAccountProfile { email, name },
+                        LOOKUP_TTL_MS,
+                    );
+                }
+            }
         }
-        *guard = Some(CachedAccountProfile {
-            session_gen: expected_gen,
-            email,
-            name,
-        });
-        true
+        changed
     }
 
     pub(crate) fn clear_cached_profile(&self) {
@@ -321,13 +423,8 @@ impl AccountManager {
         *guard = None;
     }
 
-    pub(crate) fn try_begin_profile_fetch(&self) -> Option<ProfileFetchGuard> {
-        self.profile_fetching
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| ProfileFetchGuard {
-                flag: Arc::clone(&self.profile_fetching),
-            })
+    pub(crate) fn try_begin_profile_fetch(&self) -> Option<AtomicFlagGuard> {
+        AtomicFlagGuard::try_acquire(&self.profile_fetching)
     }
 
     pub(crate) fn status(&self) -> AccountStatus {
@@ -530,12 +627,15 @@ impl AccountManager {
     }
 
     pub(crate) async fn disconnect(&self, app: &AppHandle) -> AppResult<()> {
-        if self.disconnecting.swap(true, Ordering::SeqCst) {
+        // RAII guard ensures `disconnecting` always resets even if this future is cancelled/dropped (BE-11).
+        let Some(disconnect_guard) = AtomicFlagGuard::try_acquire(&self.disconnecting) else {
             return Err(AppError::user("계정 연결 해제가 진행 중입니다."));
-        }
+        };
+        let prev_profile_key = self.current_profile_cache_key();
         // Invalidate any in-flight cookie persistence snapshot captured before disconnect.
         self.session_gen.fetch_add(1, Ordering::SeqCst);
         self.clear_cached_profile();
+        self.remove_persisted_profile(prev_profile_key);
 
         // Clear cookies in login window if open and wait for DeleteAllCookies before destroying it.
         if let Some(win) = app.get_webview_window("google-login") {
@@ -573,7 +673,7 @@ impl AccountManager {
             let _ = std::fs::remove_file(&marker);
         }
 
-        self.disconnecting.store(false, Ordering::SeqCst);
+        drop(disconnect_guard);
         self.publish(true);
         Ok(())
     }
@@ -901,6 +1001,59 @@ pub(crate) fn load_persisted_cookie_header_readonly(data_dir: &Path) -> Option<S
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) const COOKIE_BLOB_MAGIC: &[u8; 4] = super::COOKIE_BLOB_MAGIC;
+
+    pub(crate) fn allowed_navigation(value: &str) -> bool {
+        super::allowed_navigation(value)
+    }
+    pub(crate) fn extract_cookie_str<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+        super::extract_cookie_str(cookie_header, name)
+    }
+    pub(crate) fn replace_cookies(acct: &AccountManager, next: BTreeMap<String, String>) {
+        acct.replace_cookies(next);
+    }
+    pub(crate) fn persist_if_generation(
+        acct: &AccountManager,
+        expected_gen: u64,
+        map: &BTreeMap<String, String>,
+    ) -> bool {
+        acct.persist_if_generation(expected_gen, map)
+    }
+    pub(crate) fn simulate_disconnect(acct: &AccountManager) {
+        let prev_profile_key = acct.current_profile_cache_key();
+        acct.session_gen.fetch_add(1, Ordering::SeqCst);
+        acct.clear_cached_profile();
+        acct.remove_persisted_profile(prev_profile_key);
+        acct.clear_memory_and_persisted_files();
+    }
+    #[cfg(windows)]
+    pub(crate) fn encode_persisted_cookies_with<F>(
+        cookies: &BTreeMap<String, String>,
+        protect: F,
+    ) -> AppResult<Vec<u8>>
+    where
+        F: FnOnce(&[u8]) -> Option<Vec<u8>>,
+    {
+        super::encode_persisted_cookies_with(cookies, protect)
+    }
+    pub(crate) fn save_persisted_cookies_locked(
+        data_dir: &Path,
+        cookies: &BTreeMap<String, String>,
+    ) -> AppResult<()> {
+        super::save_persisted_cookies_locked(data_dir, cookies)
+    }
+    pub(crate) fn load_persisted_cookies(
+        data_dir: &Path,
+        reencrypt_legacy: bool,
+    ) -> Option<BTreeMap<String, String>> {
+        super::load_persisted_cookies(data_dir, reencrypt_legacy)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1069,6 +1222,58 @@ mod tests {
         let _restarted = AccountManager::new(dir.clone());
         assert!(!partition.exists());
         assert!(!dir.join(PENDING_WIPE_MARKER).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_profile_seeds_cold_start_and_suppresses_duplicate_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "melodesk-profile-cache-test-{}-{}",
+            std::process::id(),
+            crate::models::now_unix_ms()
+        ));
+        let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
+        let cache = Arc::new(LookupCache::new(Arc::clone(&db)));
+
+        let mgr = AccountManager::new(dir.clone());
+        mgr.attach_cache(Arc::clone(&cache));
+        let mut cookies = BTreeMap::new();
+        cookies.insert("SAPISID".into(), "tok_profile_a7".into());
+        mgr.replace_cookies(cookies);
+
+        let gen = mgr.session_generation();
+        // First profile write returns true (changed) and persists to LookupCache.
+        assert!(mgr.set_cached_profile(
+            gen,
+            Some("user@example.com".into()),
+            Some("User".into())
+        ));
+        // Identical profile write returns false (no spurious account:changed event).
+        assert!(!mgr.set_cached_profile(
+            gen,
+            Some("user@example.com".into()),
+            Some("User".into())
+        ));
+
+        // Cold restart with fresh AccountManager + fresh LookupCache over same DB seeds synchronously.
+        let cold_cache = Arc::new(LookupCache::new(Arc::clone(&db)));
+        let cold_mgr = AccountManager::new(dir.clone());
+        cold_mgr.attach_cache(cold_cache);
+        let st = cold_mgr.status();
+        assert!(st.connected);
+        assert_eq!(st.email.as_deref(), Some("user@example.com"));
+        assert_eq!(st.name.as_deref(), Some("User"));
+        assert!(cold_mgr.cached_profile().is_some());
+
+        // BE-11: AtomicFlagGuard releases on drop (cancellation-safe).
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let _g = AtomicFlagGuard::try_acquire(&flag).expect("acquired");
+            assert!(AtomicFlagGuard::try_acquire(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(AtomicFlagGuard::try_acquire(&flag).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

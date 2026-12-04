@@ -178,15 +178,20 @@ impl AirPlayDiscovery {
                     Err(err) => log::warn!("AirPlay DNS-SD browse failed for {service}: {err}"),
                 }
             }
-            let cb = {
+            let (cb, displaced) = {
                 let mut guard = lock_unpoison(&self.inner);
                 if guard.disposed {
-                    return;
+                    (None, next)
+                } else {
+                    let displaced = std::mem::replace(&mut guard.browsing, next);
+                    (Some(Arc::clone(&guard.on_changed)), displaced)
                 }
-                guard.browsing = next;
-                Arc::clone(&guard.on_changed)
             };
-            cb();
+            // Drop any displaced (or disposed-race) Win32 browse handles AFTER releasing DiscoveryInner.
+            drop(displaced);
+            if let Some(cb) = cb {
+                cb();
+            }
         }
     }
 
@@ -215,22 +220,7 @@ impl AirPlayDiscovery {
 
     pub fn shutdown(&self) {
         #[cfg(windows)]
-        let handles = {
-            let mut guard = lock_unpoison(&self.inner);
-            guard.disposed = true;
-            guard.services.clear();
-            guard.addresses.clear();
-            guard.models.clear();
-            guard.resolving.clear();
-            guard.last_resolved_at.clear();
-            guard.cached_speakers.clear();
-            guard.cached_next_expiry = None;
-            guard.cache_dirty = false;
-            std::mem::take(&mut guard.browsing)
-        };
-        #[cfg(windows)]
-        drop(handles);
-        #[cfg(not(windows))]
+        let handles;
         {
             let mut guard = lock_unpoison(&self.inner);
             guard.disposed = true;
@@ -242,7 +232,13 @@ impl AirPlayDiscovery {
             guard.cached_speakers.clear();
             guard.cached_next_expiry = None;
             guard.cache_dirty = false;
+            #[cfg(windows)]
+            {
+                handles = std::mem::take(&mut guard.browsing);
+            }
         }
+        #[cfg(windows)]
+        drop(handles);
     }
 }
 
@@ -612,6 +608,18 @@ fn is_airplay_service_key(normalized_key: &str) -> bool {
 }
 
 #[cfg(windows)]
+impl DiscoveryInner {
+    fn recompute_cache(&mut self, now: Instant) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let (next_speakers, next_exp) = compute_speakers(self, now);
+        let changed = next_speakers != self.cached_speakers;
+        self.cached_speakers = next_speakers;
+        self.cached_next_expiry = next_exp;
+        self.cache_dirty = false;
+        changed.then(|| Arc::clone(&self.on_changed))
+    }
+}
+
+#[cfg(windows)]
 fn handle_browse_records(inner: &Arc<Mutex<DiscoveryInner>>, records: Vec<BrowseRecord>) {
     const RESOLVE_FRESH_MARGIN: Duration = Duration::from_secs(30);
     let mut to_resolve: Vec<(String, String, u32, ResolverSlotGuard)> = Vec::new();
@@ -706,12 +714,7 @@ fn handle_browse_records(inner: &Arc<Mutex<DiscoveryInner>>, records: Vec<Browse
                 _ => {}
             }
         }
-        let (next_speakers, next_exp) = compute_speakers(&guard, now);
-        let changed = next_speakers != guard.cached_speakers;
-        guard.cached_speakers = next_speakers;
-        guard.cached_next_expiry = next_exp;
-        guard.cache_dirty = false;
-        changed.then(|| Arc::clone(&guard.on_changed))
+        guard.recompute_cache(now)
     };
 
     for (instance_key, instance, ttl, slot_guard) in to_resolve {
@@ -764,12 +767,7 @@ fn handle_browse_records(inner: &Arc<Mutex<DiscoveryInner>>, records: Vec<Browse
                                 MAX_DISCOVERY_ENTRIES,
                             );
                         }
-                        let (next_speakers, next_exp) = compute_speakers(&guard, now);
-                        let changed = next_speakers != guard.cached_speakers;
-                        guard.cached_speakers = next_speakers;
-                        guard.cached_next_expiry = next_exp;
-                        guard.cache_dirty = false;
-                        changed.then(|| Arc::clone(&guard.on_changed))
+                        guard.recompute_cache(now)
                     } else {
                         None
                     }
@@ -790,7 +788,7 @@ fn handle_browse_records(inner: &Arc<Mutex<DiscoveryInner>>, records: Vec<Browse
 }
 
 #[cfg(windows)]
-mod win_dnssd {
+pub(super) mod win_dnssd {
     use super::*;
     use std::cell::UnsafeCell;
     use std::ffi::c_void;
@@ -798,11 +796,66 @@ mod win_dnssd {
     use std::sync::atomic::AtomicBool;
     use std::sync::Condvar;
 
-    const DNS_REQUEST_PENDING: u32 = 9506;
+    pub(in super::super) const DNS_REQUEST_PENDING: u32 = 9506;
+    pub(in super::super) const DNS_QUERY_REQUEST_VERSION1: u32 = 1;
     const DNS_FREE_RECORD_LIST: i32 = 1;
     const MAX_TXT_PROPERTIES: usize = 256;
     const MAX_DNS_RECORD_NODES: usize = 256;
     const MAX_WIDE_LEN: usize = 4096;
+
+    /// Heap-owned Win32 `dnsapi` async callback synchronization primitive shared by
+    /// `discovery.rs` (`DnsServiceResolve`) and `dacp.rs` (`DnsServiceRegister`/`DeRegister`).
+    pub(in super::super) struct CallbackWait<T> {
+        _owned_name: Vec<u16>,
+        cancel: UnsafeCell<usize>,
+        result: Mutex<Option<T>>,
+        cv: Condvar,
+    }
+
+    // SAFETY: `cancel` is accessed only on the initiating/cancelling thread via Win32 `dnsapi`
+    // calls while `Arc<CallbackWait<T>>` keeps both `cancel` and `_owned_name` alive on the heap
+    // until both caller and Win32 callback finish.
+    unsafe impl<T: Send> Sync for CallbackWait<T> {}
+
+    impl<T> CallbackWait<T> {
+        pub(in super::super) fn new() -> Arc<Self> {
+            Self::with_name(Vec::new())
+        }
+
+        pub(in super::super) fn with_name(name: Vec<u16>) -> Arc<Self> {
+            Arc::new(Self {
+                _owned_name: name,
+                cancel: UnsafeCell::new(0),
+                result: Mutex::new(None),
+                cv: Condvar::new(),
+            })
+        }
+
+        pub(in super::super) fn name_ptr(&self) -> *const u16 {
+            self._owned_name.as_ptr()
+        }
+
+        pub(in super::super) fn cancel_ptr(&self) -> *mut usize {
+            self.cancel.get()
+        }
+
+        pub(in super::super) fn complete(&self, value: T) {
+            let mut guard = lock_unpoison(&self.result);
+            *guard = Some(value);
+            self.cv.notify_all();
+        }
+
+        pub(in super::super) fn wait_timeout(&self, timeout: Duration) -> Option<T> {
+            let mut guard = lock_unpoison(&self.result);
+            let deadline = Instant::now() + timeout;
+            while guard.is_none() {
+                let rem = deadline.checked_duration_since(Instant::now())?;
+                let (next, _) = wait_timeout_unpoison(&self.cv, guard, rem);
+                guard = next;
+            }
+            guard.take()
+        }
+    }
 
     #[repr(C)]
     struct DnsServiceBrowseRequest {
@@ -840,18 +893,18 @@ mod win_dnssd {
     }
 
     #[repr(C)]
-    pub(super) struct DnsServiceInstance {
-        pub(super) instance_name: *mut u16,
-        pub(super) host_name: *mut u16,
-        pub(super) ip4_address: *mut u32,
-        pub(super) ip6_address: *mut c_void,
-        pub(super) port: u16,
-        pub(super) priority: u16,
-        pub(super) weight: u16,
-        pub(super) property_count: u32,
-        pub(super) keys: *mut *mut u16,
-        pub(super) values: *mut *mut u16,
-        pub(super) interface_index: u32,
+    pub(in super::super) struct DnsServiceInstance {
+        pub(in super::super) instance_name: *mut u16,
+        pub(in super::super) host_name: *mut u16,
+        pub(in super::super) ip4_address: *mut u32,
+        pub(in super::super) ip6_address: *mut c_void,
+        pub(in super::super) port: u16,
+        pub(in super::super) priority: u16,
+        pub(in super::super) weight: u16,
+        pub(in super::super) property_count: u32,
+        pub(in super::super) keys: *mut *mut u16,
+        pub(in super::super) values: *mut *mut u16,
+        pub(in super::super) interface_index: u32,
     }
 
     #[link(name = "dnsapi")]
@@ -861,7 +914,7 @@ mod win_dnssd {
         fn DnsRecordListFree(records: *mut DnsRecordHeader, free_type: i32);
         fn DnsServiceResolve(request: *const DnsServiceResolveRequest, cancel: *mut usize) -> u32;
         fn DnsServiceResolveCancel(cancel: *mut usize) -> u32;
-        fn DnsServiceFreeInstance(instance: *mut DnsServiceInstance);
+        pub(in super::super) fn DnsServiceFreeInstance(instance: *mut DnsServiceInstance);
     }
 
     pub(super) use super::super::to_wide;
@@ -915,6 +968,30 @@ mod win_dnssd {
             .all(|(&w, &a)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&a))
     }
 
+    #[inline]
+    fn split_wide_kv(slice: &[u16]) -> Option<(&[u16], &[u16])> {
+        let eq = slice.iter().position(|&c| c == b'=' as u16)?;
+        Some((wide_trim(&slice[..eq]), wide_trim(&slice[eq + 1..])))
+    }
+
+    #[inline]
+    fn match_model_kv<'a>(
+        key: &[u16],
+        val: &'a [u16],
+        am_fallback: &mut Option<&'a [u16]>,
+    ) -> Option<String> {
+        if val.is_empty() {
+            return None;
+        }
+        if wide_eq_ascii_ignore_case(key, b"model") {
+            return Some(String::from_utf16_lossy(val));
+        }
+        if am_fallback.is_none() && wide_eq_ascii_ignore_case(key, b"am") {
+            *am_fallback = Some(val);
+        }
+        None
+    }
+
     /// Scans UTF-16 DNS-SD TXT entries in-place without allocating intermediate Strings,
     /// allocating at most ONE `String` for the matched `model` (preferred) or `am` value.
     /// Validates `data_len` (`DNS_RECORDW.wDataLength`) before reading `string_count` or
@@ -942,21 +1019,11 @@ mod win_dnssd {
         let strings_base = data.add(arr_offset).cast::<*const u16>();
         let mut am_fallback: Option<&[u16]> = None;
         for i in 0..count {
-            let s_ptr = strings_base.add(i).read_unaligned();
-            let slice = wide_slice(s_ptr);
-            let Some(eq) = slice.iter().position(|&c| c == b'=' as u16) else {
-                continue;
-            };
-            let key = wide_trim(&slice[..eq]);
-            let val = wide_trim(&slice[eq + 1..]);
-            if val.is_empty() {
-                continue;
-            }
-            if wide_eq_ascii_ignore_case(key, b"model") {
-                return Some(String::from_utf16_lossy(val));
-            }
-            if am_fallback.is_none() && wide_eq_ascii_ignore_case(key, b"am") {
-                am_fallback = Some(val);
+            let slice = wide_slice(strings_base.add(i).read_unaligned());
+            if let Some((key, val)) = split_wide_kv(slice) {
+                if let Some(m) = match_model_kv(key, val, &mut am_fallback) {
+                    return Some(m);
+                }
             }
         }
         am_fallback.map(String::from_utf16_lossy)
@@ -983,33 +1050,33 @@ mod win_dnssd {
             } else {
                 wide_slice(*inst.values.add(i))
             };
-            let (key, val) = if raw_val.is_empty() {
-                if let Some(eq) = raw_key.iter().position(|&c| c == b'=' as u16) {
-                    (wide_trim(&raw_key[..eq]), wide_trim(&raw_key[eq + 1..]))
-                } else {
-                    continue;
-                }
+            let pair = if raw_val.is_empty() {
+                split_wide_kv(raw_key)
             } else {
-                (wide_trim(raw_key), wide_trim(raw_val))
+                Some((wide_trim(raw_key), wide_trim(raw_val)))
             };
-            if val.is_empty() {
-                continue;
-            }
-            if wide_eq_ascii_ignore_case(key, b"model") {
-                return Some(String::from_utf16_lossy(val));
-            }
-            if am_fallback.is_none() && wide_eq_ascii_ignore_case(key, b"am") {
-                am_fallback = Some(val);
+            if let Some((key, val)) = pair {
+                if let Some(m) = match_model_kv(key, val, &mut am_fallback) {
+                    return Some(m);
+                }
             }
         }
         am_fallback.map(String::from_utf16_lossy)
     }
 
-    struct BrowseCtx {
+    pub(super) struct BrowseLifecycle {
+        active_callbacks: usize,
+        terminal_seen: bool,
+        handle_dropped: bool,
+        win32_ref_released: bool,
+    }
+
+    pub(super) struct BrowseCtx {
         _name: Vec<u16>,
         cancel: UnsafeCell<usize>,
-        win32_ref_released: AtomicBool,
         cancelled: AtomicBool,
+        lifecycle: Mutex<BrowseLifecycle>,
+        lifecycle_cv: Condvar,
         on_records: Box<dyn Fn(Vec<BrowseRecord>) + Send + Sync>,
     }
 
@@ -1018,20 +1085,135 @@ mod win_dnssd {
     // All remaining fields are `Send + Sync`.
     unsafe impl Sync for BrowseCtx {}
 
+    #[cfg(test)]
+    impl BrowseCtx {
+        pub(super) fn new_for_test() -> Self {
+            Self {
+                _name: Vec::new(),
+                cancel: UnsafeCell::new(0),
+                cancelled: AtomicBool::new(false),
+                lifecycle: Mutex::new(BrowseLifecycle {
+                    active_callbacks: 0,
+                    terminal_seen: false,
+                    handle_dropped: false,
+                    win32_ref_released: false,
+                }),
+                lifecycle_cv: Condvar::new(),
+                on_records: Box::new(|_| {}),
+            }
+        }
+    }
+
+    pub(super) struct ActiveBrowseCallbackGuard {
+        pub(super) ctx: Arc<BrowseCtx>,
+    }
+
+    impl Drop for ActiveBrowseCallbackGuard {
+        fn drop(&mut self) {
+            let release_win32 = {
+                let mut lc = lock_unpoison(&self.ctx.lifecycle);
+                lc.active_callbacks = lc.active_callbacks.saturating_sub(1);
+                if lc.active_callbacks == 0 {
+                    self.ctx.lifecycle_cv.notify_all();
+                    if lc.handle_dropped && lc.terminal_seen && !lc.win32_ref_released {
+                        lc.win32_ref_released = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if release_win32 {
+                unsafe { drop(Arc::from_raw(Arc::as_ptr(&self.ctx))) };
+            }
+        }
+    }
+
+    /// Acquires an active-callback lease on `BrowseCtx` while Win32's ref is still alive,
+    /// ensuring `BrowseCtx` cannot be freed until this guard drops and `terminal_seen` is observed.
+    pub(super) unsafe fn try_enter_browse_callback(
+        ctx_ptr: *const BrowseCtx,
+    ) -> Option<ActiveBrowseCallbackGuard> {
+        let ctx_ref = &*ctx_ptr;
+        let mut lc = lock_unpoison(&ctx_ref.lifecycle);
+        if lc.terminal_seen || ctx_ref.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        lc.active_callbacks += 1;
+        Arc::increment_strong_count(ctx_ptr);
+        let ctx = Arc::from_raw(ctx_ptr);
+        drop(lc);
+        Some(ActiveBrowseCallbackGuard { ctx })
+    }
+
+    /// Marks terminal Win32 browse status; releases Win32's Arc only when handle has already
+    /// dropped and all active `status == 0` callbacks have drained (preventing UAF).
+    pub(super) unsafe fn on_browse_terminal(ctx_ptr: *const BrowseCtx) {
+        let release_win32 = {
+            let ctx_ref = &*ctx_ptr;
+            let mut lc = lock_unpoison(&ctx_ref.lifecycle);
+            lc.terminal_seen = true;
+            ctx_ref.lifecycle_cv.notify_all();
+            if lc.handle_dropped && lc.active_callbacks == 0 && !lc.win32_ref_released {
+                lc.win32_ref_released = true;
+                true
+            } else {
+                false
+            }
+        };
+        if release_win32 {
+            drop(Arc::from_raw(ctx_ptr));
+        }
+    }
+
+    pub(super) fn drop_browse_ctx(
+        ctx: &Arc<BrowseCtx>,
+        cancel_fn: impl FnOnce(*mut usize),
+        wait_timeout: Duration,
+    ) {
+        let should_cancel =
+            !ctx.cancelled.swap(true, Ordering::AcqRel) && !lock_unpoison(&ctx.lifecycle).terminal_seen;
+        if should_cancel {
+            cancel_fn(ctx.cancel.get());
+        }
+        let release_win32 = {
+            let mut lc = lock_unpoison(&ctx.lifecycle);
+            let deadline = Instant::now() + wait_timeout;
+            while !lc.terminal_seen || lc.active_callbacks > 0 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (next, _) = wait_timeout_unpoison(&ctx.lifecycle_cv, lc, rem);
+                lc = next;
+            }
+            lc.handle_dropped = true;
+            if lc.terminal_seen && lc.active_callbacks == 0 && !lc.win32_ref_released {
+                lc.win32_ref_released = true;
+                true
+            } else {
+                false
+            }
+        };
+        if release_win32 {
+            unsafe { drop(Arc::from_raw(Arc::as_ptr(ctx))) };
+        }
+    }
+
     pub(super) struct NativeBrowseHandle {
         ctx: Arc<BrowseCtx>,
     }
 
     impl Drop for NativeBrowseHandle {
         fn drop(&mut self) {
-            if !self.ctx.cancelled.swap(true, Ordering::AcqRel)
-                && !self.ctx.win32_ref_released.load(Ordering::Acquire)
-            {
-                // SAFETY: `self.ctx` keeps `BrowseCtx` (and its `UnsafeCell<usize>` cancel slot)
-                // alive across `DnsServiceBrowseCancel`; Win32 still owns its own `Arc` ref until
-                // a terminal callback status fires.
-                let _ = unsafe { DnsServiceBrowseCancel(self.ctx.cancel.get()) };
-            }
+            drop_browse_ctx(
+                &self.ctx,
+                |cancel| unsafe {
+                    let _ = DnsServiceBrowseCancel(cancel);
+                },
+                Duration::from_secs(2),
+            );
         }
     }
 
@@ -1124,19 +1306,11 @@ mod win_dnssd {
         }
         let ctx_ptr = context.cast::<BrowseCtx>() as *const BrowseCtx;
 
-        // Any non-zero status (ERROR_CANCELLED or another terminal Win32 DNS error) terminates
-        // the browse subscription; release Win32's owned Arc reference exactly once.
         if status != 0 {
             if !records.is_null() {
                 unsafe { DnsRecordListFree(records, DNS_FREE_RECORD_LIST) };
             }
-            // SAFETY: Win32 holds one `Arc` reference until `win32_ref_released` swaps false->true.
-            let should_release = unsafe { !(*ctx_ptr).win32_ref_released.swap(true, Ordering::AcqRel) };
-            if should_release {
-                unsafe {
-                    drop(Arc::from_raw(ctx_ptr));
-                }
-            }
+            unsafe { on_browse_terminal(ctx_ptr) };
             return;
         }
 
@@ -1144,35 +1318,45 @@ mod win_dnssd {
             return;
         }
 
-        // Clone an owned `Arc<BrowseCtx>` before invoking `on_records` so a concurrent
-        // `NativeBrowseHandle::drop` + `ERROR_CANCELLED` can never free `BrowseCtx` mid-callback.
-        // SAFETY: `status == 0` runs while Win32 still owns its `Arc` reference.
-        let ctx = unsafe {
-            Arc::increment_strong_count(ctx_ptr);
-            Arc::from_raw(ctx_ptr)
+        let Some(guard) = (unsafe { try_enter_browse_callback(ctx_ptr) }) else {
+            unsafe { DnsRecordListFree(records, DNS_FREE_RECORD_LIST) };
+            return;
         };
         let parsed = unsafe { parse_dns_record_list(records) };
         unsafe { DnsRecordListFree(records, DNS_FREE_RECORD_LIST) };
 
-        if !parsed.is_empty() && !ctx.cancelled.load(Ordering::Acquire) {
-            (ctx.on_records)(parsed);
+        if !parsed.is_empty() && !guard.ctx.cancelled.load(Ordering::Acquire) {
+            (guard.ctx.on_records)(parsed);
         }
+    }
+
+    pub(super) fn new_browse_ctx<F>(service: &str, on_records: F) -> Arc<BrowseCtx>
+    where
+        F: Fn(Vec<BrowseRecord>) + Send + Sync + 'static,
+    {
+        Arc::new(BrowseCtx {
+            _name: to_wide(service),
+            cancel: UnsafeCell::new(0),
+            cancelled: AtomicBool::new(false),
+            lifecycle: Mutex::new(BrowseLifecycle {
+                active_callbacks: 0,
+                terminal_seen: false,
+                handle_dropped: false,
+                win32_ref_released: false,
+            }),
+            lifecycle_cv: Condvar::new(),
+            on_records: Box::new(on_records),
+        })
     }
 
     pub(super) fn start_native_browse<F>(service: &str, on_records: F) -> Result<NativeBrowseHandle, u32>
     where
         F: Fn(Vec<BrowseRecord>) + Send + Sync + 'static,
     {
-        let ctx = Arc::new(BrowseCtx {
-            _name: to_wide(service),
-            cancel: UnsafeCell::new(0),
-            win32_ref_released: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            on_records: Box::new(on_records),
-        });
+        let ctx = new_browse_ctx(service, on_records);
         let raw_ctx = Arc::into_raw(Arc::clone(&ctx));
         let req = DnsServiceBrowseRequest {
-            version: 1,
+            version: DNS_QUERY_REQUEST_VERSION1,
             interface_index: 0,
             query_name: ctx._name.as_ptr(),
             callback: browse_callback,
@@ -1180,27 +1364,26 @@ mod win_dnssd {
         };
         let res = unsafe { DnsServiceBrowse(&req, ctx.cancel.get()) };
         if res != DNS_REQUEST_PENDING {
-            if !ctx.win32_ref_released.swap(true, Ordering::AcqRel) {
-                unsafe {
-                    drop(Arc::from_raw(raw_ctx));
+            let release = {
+                let mut lc = lock_unpoison(&ctx.lifecycle);
+                lc.terminal_seen = true;
+                lc.handle_dropped = true;
+                if !lc.win32_ref_released {
+                    lc.win32_ref_released = true;
+                    true
+                } else {
+                    false
                 }
+            };
+            if release {
+                unsafe { drop(Arc::from_raw(raw_ctx)) };
             }
             return Err(res);
         }
         Ok(NativeBrowseHandle { ctx })
     }
 
-    struct ResolveCtx {
-        _name: Vec<u16>,
-        cancel: UnsafeCell<usize>,
-        done: Mutex<(bool, Option<BrowseRecord>)>,
-        cv: Condvar,
-    }
-
-    // SAFETY: `cancel` is only accessed on the calling thread of `resolve_native_instance`
-    // (written by `DnsServiceResolve`, then read/written by `DnsServiceResolveCancel` on timeout),
-    // while `Arc<ResolveCtx>` keeps the allocation alive until both caller and Win32 callback finish.
-    unsafe impl Sync for ResolveCtx {}
+    type ResolveWait = CallbackWait<Option<BrowseRecord>>;
 
     extern "system" fn resolve_callback(
         status: u32,
@@ -1213,7 +1396,7 @@ mod win_dnssd {
             }
             return;
         }
-        let arc = unsafe { Arc::from_raw(context.cast::<ResolveCtx>()) };
+        let wait = unsafe { Arc::from_raw(context.cast::<ResolveWait>()) };
         let record = if status == 0 && !instance.is_null() {
             unsafe {
                 let inst = &*instance;
@@ -1245,59 +1428,31 @@ mod win_dnssd {
         if !instance.is_null() {
             unsafe { DnsServiceFreeInstance(instance) };
         }
-        let mut guard = lock_unpoison(&arc.done);
-        guard.0 = true;
-        guard.1 = record;
-        arc.cv.notify_all();
+        wait.complete(record);
     }
 
     pub(super) fn resolve_native_instance(instance: &str, ttl: u32) -> Option<BrowseRecord> {
-        let ctx = Arc::new(ResolveCtx {
-            _name: to_wide(instance),
-            cancel: UnsafeCell::new(0),
-            done: Mutex::new((false, None)),
-            cv: Condvar::new(),
-        });
-        let raw_ctx = Arc::into_raw(Arc::clone(&ctx));
+        let wait = ResolveWait::with_name(to_wide(instance));
+        let raw_ctx = Arc::into_raw(Arc::clone(&wait));
         let req = DnsServiceResolveRequest {
-            version: 1,
+            version: DNS_QUERY_REQUEST_VERSION1,
             interface_index: 0,
-            query_name: ctx._name.as_ptr(),
+            query_name: wait.name_ptr(),
             callback: resolve_callback,
             query_context: raw_ctx as *mut c_void,
         };
-        let cancel_ptr = ctx.cancel.get();
+        let cancel_ptr = wait.cancel_ptr();
         let res = unsafe { DnsServiceResolve(&req, cancel_ptr) };
         if res != DNS_REQUEST_PENDING {
-            unsafe {
-                drop(Arc::from_raw(raw_ctx));
-            }
+            unsafe { drop(Arc::from_raw(raw_ctx)) };
             return None;
         }
 
-        let mut guard = lock_unpoison(&ctx.done);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !guard.0 {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (next, _) = wait_timeout_unpoison(&ctx.cv, guard, rem);
-            guard = next;
-        }
-        if !guard.0 {
-            drop(guard);
+        let resolved = wait.wait_timeout(Duration::from_secs(3)).or_else(|| {
             let _ = unsafe { DnsServiceResolveCancel(cancel_ptr) };
-            guard = lock_unpoison(&ctx.done);
-            let cancel_deadline = Instant::now() + Duration::from_secs(3);
-            while !guard.0 {
-                let Some(rem) = cancel_deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let (next, _) = wait_timeout_unpoison(&ctx.cv, guard, rem);
-                guard = next;
-            }
-        }
-        guard.1.take().map(|mut rec| {
+            wait.wait_timeout(Duration::from_secs(3))
+        });
+        resolved.flatten().map(|mut rec| {
             rec.ttl = clamp_mdns_ttl(ttl);
             rec
         })
@@ -1306,6 +1461,131 @@ mod win_dnssd {
 
 #[cfg(windows)]
 use win_dnssd::{resolve_native_instance, start_native_browse, NativeBrowseHandle};
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) const MAX_DISCOVERY_ENTRIES: usize = super::MAX_DISCOVERY_ENTRIES;
+    pub(crate) const MAX_CONCURRENT_RESOLVERS: usize = super::MAX_CONCURRENT_RESOLVERS;
+
+    pub(crate) fn clamp_mdns_ttl(ttl: u32) -> u32 {
+        super::clamp_mdns_ttl(ttl)
+    }
+
+    pub(crate) fn is_allowed_mdns_ip(addr: IpAddr) -> bool {
+        super::is_allowed_mdns_ip(addr)
+    }
+
+    pub(crate) fn extract_model_from_txt_entries<S: AsRef<str>>(entries: &[S]) -> Option<String> {
+        super::extract_model_from_txt_entries(entries)
+    }
+
+    pub(crate) fn insert_bounded_check(keys: &[u32]) -> usize {
+        let mut map = HashMap::new();
+        for &k in keys {
+            super::insert_bounded(&mut map, k, k, MAX_DISCOVERY_ENTRIES);
+        }
+        map.len()
+    }
+
+    pub(crate) fn test_ap20_concurrent_refresh_no_deadlock() -> Result<(), String> {
+        let disc = Arc::new(AirPlayDiscovery::new(Arc::new(|| {})));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d1 = Arc::clone(&disc);
+        let d2 = Arc::clone(&disc);
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..3 {
+                d1.refresh();
+                let _ = d1.speakers();
+            }
+            let _ = tx.send(());
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..3 {
+                d2.refresh();
+                let _ = d2.speakers();
+            }
+        });
+        if rx.recv_timeout(Duration::from_secs(3)).is_err() {
+            return Err("AP-20: concurrent AirPlayDiscovery::refresh() deadlocked!".into());
+        }
+        let _ = t1.join();
+        let _ = t2.join();
+        disc.shutdown();
+        Ok(())
+    }
+
+    pub(crate) fn resolver_slot_cap_check(attempts: usize) -> Result<(), String> {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..attempts {
+            if let Some(g) = ResolverSlotGuard::try_acquire(&active) {
+                if active.load(Ordering::SeqCst) > MAX_CONCURRENT_RESOLVERS {
+                    return Err("B25: ResolverSlotGuard exceeded MAX_CONCURRENT_RESOLVERS".into());
+                }
+                guards.push(g);
+            }
+        }
+        if guards.len() != attempts.min(MAX_CONCURRENT_RESOLVERS) {
+            return Err(format!(
+                "B25: expected {} guards, got {}",
+                attempts.min(MAX_CONCURRENT_RESOLVERS),
+                guards.len()
+            ));
+        }
+        drop(guards);
+        if active.load(Ordering::SeqCst) != 0 {
+            return Err("B25: active resolver count leaked after drop".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn test_ap21_txt_ffi_truncated(buf: &[u8]) -> Option<String> {
+        // SAFETY: `extract_model_from_txt_data` strictly bounds-checks `data_len` before reading pointers.
+        unsafe { win_dnssd::extract_model_from_txt_data(buf.as_ptr(), buf.len()) }
+    }
+
+    /// AP-22: Exercises real `try_enter_browse_callback`, `on_browse_terminal`, `drop_browse_ctx`,
+    /// and `ActiveBrowseCallbackGuard` across randomized callback / cancel / terminal orderings.
+    #[cfg(windows)]
+    pub(crate) fn test_ap22_browse_lifecycle_no_uaf(
+        n_callbacks: usize,
+        drop_before_terminal: bool,
+    ) -> Result<(), String> {
+        use win_dnssd::{drop_browse_ctx, on_browse_terminal, try_enter_browse_callback, BrowseCtx};
+
+        let ctx = Arc::new(BrowseCtx::new_for_test());
+        let raw_ptr = Arc::into_raw(Arc::clone(&ctx)); // simulates Win32's held Arc ref
+        let mut guards = Vec::new();
+        for _ in 0..n_callbacks {
+            if let Some(g) = unsafe { try_enter_browse_callback(raw_ptr) } {
+                guards.push(g);
+            }
+        }
+        if drop_before_terminal {
+            // Drop handle with 0ms wait while callbacks & terminal are still pending
+            drop_browse_ctx(&ctx, |_| {}, Duration::from_millis(0));
+            // Terminal arrives while active callbacks may still be held: MUST NOT UAF!
+            unsafe { on_browse_terminal(raw_ptr) };
+            // New callback after terminal MUST be rejected
+            if unsafe { try_enter_browse_callback(raw_ptr) }.is_some() {
+                return Err("AP-22: callback entered after terminal status".into());
+            }
+            drop(guards);
+        } else {
+            unsafe { on_browse_terminal(raw_ptr) };
+            drop(guards);
+            drop_browse_ctx(&ctx, |_| {}, Duration::from_millis(0));
+        }
+        let sc = Arc::strong_count(&ctx);
+        if sc != 1 {
+            return Err(format!("AP-22: expected strong_count == 1 after drain, got {sc}"));
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1699,6 +1979,45 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn rec_a(name: &str, ip: [u8; 4]) -> BrowseRecord {
+        BrowseRecord {
+            name: name.to_string(),
+            record_type: 1,
+            ttl: 120,
+            target: None,
+            port: 0,
+            address: Some(IpAddr::V4(Ipv4Addr::from(ip))),
+            model: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn rec_srv(name: &str, target: &str, port: u16) -> BrowseRecord {
+        BrowseRecord {
+            name: name.to_string(),
+            record_type: 33,
+            ttl: 120,
+            target: Some(target.to_string()),
+            port,
+            address: None,
+            model: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn rec_txt(name: &str, model: &str) -> BrowseRecord {
+        BrowseRecord {
+            name: name.to_string(),
+            record_type: 16,
+            ttl: 120,
+            target: None,
+            port: 0,
+            address: None,
+            model: Some(model.to_string()),
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn browse_only_txt_and_raop_model_fallback_merging() {
         let disc = AirPlayDiscovery::new(Arc::new(|| {}));
@@ -1706,42 +2025,14 @@ mod tests {
         handle_browse_records(
             &disc.inner,
             vec![
-                BrowseRecord {
-                    name: "Living-HomePod.local.".to_string(),
-                    record_type: 1,
-                    ttl: 120,
-                    target: None,
-                    port: 0,
-                    address: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))),
-                    model: None,
-                },
-                BrowseRecord {
-                    name: "거실._airplay._tcp.local.".to_string(),
-                    record_type: 33,
-                    ttl: 120,
-                    target: Some("Living-HomePod.local".to_string()),
-                    port: 7000,
-                    address: None,
-                    model: None,
-                },
-                BrowseRecord {
-                    name: "AABBCCDDEEFF@거실._raop._tcp.local.".to_string(),
-                    record_type: 33,
-                    ttl: 120,
-                    target: Some("Living-HomePod.local.".to_string()),
-                    port: 7000,
-                    address: None,
-                    model: None,
-                },
-                BrowseRecord {
-                    name: "AABBCCDDEEFF@거실._raop._tcp.local".to_string(),
-                    record_type: 16,
-                    ttl: 120,
-                    target: None,
-                    port: 0,
-                    address: None,
-                    model: Some("AudioAccessory5,1".to_string()),
-                },
+                rec_a("Living-HomePod.local.", [192, 168, 1, 10]),
+                rec_srv("거실._airplay._tcp.local.", "Living-HomePod.local", 7000),
+                rec_srv(
+                    "AABBCCDDEEFF@거실._raop._tcp.local.",
+                    "Living-HomePod.local.",
+                    7000,
+                ),
+                rec_txt("AABBCCDDEEFF@거실._raop._tcp.local", "AudioAccessory5,1"),
             ],
         );
 
@@ -1755,15 +2046,7 @@ mod tests {
         // Once `_airplay._tcp` TXT arrives, it takes precedence over `_raop._tcp`.
         handle_browse_records(
             &disc.inner,
-            vec![BrowseRecord {
-                name: "거실._airplay._tcp.local.".to_string(),
-                record_type: 16,
-                ttl: 120,
-                target: None,
-                port: 0,
-                address: None,
-                model: Some("AudioAccessory6,1".to_string()),
-            }],
+            vec![rec_txt("거실._airplay._tcp.local.", "AudioAccessory6,1")],
         );
         let updated = disc.speakers();
         assert_eq!(updated.len(), 1);
@@ -1784,33 +2067,9 @@ mod tests {
 
         let initial_batch = || {
             vec![
-                BrowseRecord {
-                    name: "Desk-Mini.local.".to_string(),
-                    record_type: 1,
-                    ttl: 120,
-                    target: None,
-                    port: 0,
-                    address: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55))),
-                    model: None,
-                },
-                BrowseRecord {
-                    name: "서재._airplay._tcp.local.".to_string(),
-                    record_type: 33,
-                    ttl: 120,
-                    target: Some("Desk-Mini.local".to_string()),
-                    port: 7000,
-                    address: None,
-                    model: None,
-                },
-                BrowseRecord {
-                    name: "서재._airplay._tcp.local.".to_string(),
-                    record_type: 16,
-                    ttl: 120,
-                    target: None,
-                    port: 0,
-                    address: None,
-                    model: Some("AudioAccessory5,1".to_string()),
-                },
+                rec_a("Desk-Mini.local.", [192, 168, 1, 55]),
+                rec_srv("서재._airplay._tcp.local.", "Desk-Mini.local", 7000),
+                rec_txt("서재._airplay._tcp.local.", "AudioAccessory5,1"),
             ]
         };
 
@@ -1831,15 +2090,7 @@ mod tests {
         // Actual IP change emits again.
         handle_browse_records(
             &disc.inner,
-            vec![BrowseRecord {
-                name: "Desk-Mini.local.".to_string(),
-                record_type: 1,
-                ttl: 120,
-                target: None,
-                port: 0,
-                address: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 56))),
-                model: None,
-            }],
+            vec![rec_a("Desk-Mini.local.", [192, 168, 1, 56])],
         );
         assert_eq!(notifications.load(Ordering::SeqCst), 2);
         assert_eq!(
@@ -1936,28 +2187,101 @@ mod tests {
         let disc = AirPlayDiscovery::new(Arc::new(|| {}));
         let mut flood = Vec::new();
         for i in 0..300u16 {
-            flood.push(BrowseRecord {
-                name: format!("host-{i}.local."),
-                record_type: 1,
-                ttl: 120,
-                target: None,
-                port: 0,
-                address: Some(IpAddr::V4(Ipv4Addr::new(10, 0, (i / 250) as u8, (i % 250) as u8 + 1))),
-                model: None,
-            });
-            flood.push(BrowseRecord {
-                name: format!("spk-{i}._airplay._tcp.local."),
-                record_type: 33,
-                ttl: 120,
-                target: Some(format!("host-{i}.local.")),
-                port: 7000,
-                address: None,
-                model: None,
-            });
+            flood.push(rec_a(
+                &format!("host-{i}.local."),
+                [10, 0, (i / 250) as u8, (i % 250) as u8 + 1],
+            ));
+            flood.push(rec_srv(
+                &format!("spk-{i}._airplay._tcp.local."),
+                &format!("host-{i}.local."),
+                7000,
+            ));
         }
         handle_browse_records(&disc.inner, flood);
         let guard = lock_unpoison(&disc.inner);
         assert_eq!(guard.addresses.len(), MAX_DISCOVERY_ENTRIES);
         assert_eq!(guard.services.len(), MAX_DISCOVERY_ENTRIES);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ap20_and_ap22_browse_ctx_drains_callbacks_and_drops_outside_discovery_lock() {
+        use std::sync::Barrier;
+        use win_dnssd::{
+            drop_browse_ctx, new_browse_ctx, on_browse_terminal, try_enter_browse_callback,
+        };
+
+        // AP-20: Concurrent `refresh()` drops displaced handles outside `DiscoveryInner` without deadlock.
+        let disc = Arc::new(AirPlayDiscovery::new(Arc::new(|| {})));
+        let d1 = Arc::clone(&disc);
+        let d2 = Arc::clone(&disc);
+        let t1 = std::thread::spawn(move || d1.refresh());
+        let t2 = std::thread::spawn(move || d2.refresh());
+        t1.join().unwrap();
+        t2.join().unwrap();
+        disc.shutdown();
+
+        // AP-22 Case 1: Concurrent status==0 callback + NativeBrowseHandle::drop + status!=0 terminal.
+        let ctx = new_browse_ctx("_airplay._tcp.local", |_| {});
+        let weak = Arc::downgrade(&ctx);
+        let raw_ctx = Arc::into_raw(Arc::clone(&ctx)) as usize;
+
+        let active_entered = Arc::new(Barrier::new(2));
+        let release_active = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&active_entered);
+        let b2 = Arc::clone(&release_active);
+
+        let cb_thread = std::thread::spawn(move || {
+            let guard = unsafe { try_enter_browse_callback(raw_ctx as *const win_dnssd::BrowseCtx) }
+                .expect("callback must enter before cancel");
+            b1.wait();
+            b2.wait();
+            drop(guard);
+        });
+
+        active_entered.wait();
+
+        let drop_thread = std::thread::spawn(move || {
+            drop_browse_ctx(
+                &ctx,
+                |_| {
+                    // Simulate Win32 firing ERROR_CANCELLED concurrently while status==0 is active.
+                    unsafe { on_browse_terminal(raw_ctx as *const win_dnssd::BrowseCtx) };
+                },
+                Duration::from_secs(2),
+            );
+            drop(ctx);
+        });
+
+        // Give drop_thread time to observe terminal_seen; BrowseCtx MUST stay alive while cb_thread holds guard.
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            weak.upgrade().is_some(),
+            "BrowseCtx must NOT be freed while an active status==0 callback is running"
+        );
+
+        release_active.wait();
+        cb_thread.join().unwrap();
+        drop_thread.join().unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "BrowseCtx must be freed cleanly once both callback and handle finish"
+        );
+
+        // AP-22 Case 2: Timeout on drop + late terminal callback frees cleanly without UAF or permanent leak.
+        let ctx2 = new_browse_ctx("_raop._tcp.local", |_| {});
+        let weak2 = Arc::downgrade(&ctx2);
+        let raw2 = Arc::into_raw(Arc::clone(&ctx2)) as usize;
+        drop_browse_ctx(&ctx2, |_| {}, Duration::from_millis(10));
+        drop(ctx2);
+        assert!(
+            weak2.upgrade().is_some(),
+            "timed-out cancel must keep Win32 Arc alive until terminal callback arrives"
+        );
+        unsafe { on_browse_terminal(raw2 as *const win_dnssd::BrowseCtx) };
+        assert!(
+            weak2.upgrade().is_none(),
+            "late terminal callback must release Win32 Arc cleanly"
+        );
     }
 }

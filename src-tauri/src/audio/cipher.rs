@@ -1,16 +1,19 @@
-use crate::audio::{app_local_data_dir, constant_time_eq, lock_unpoison, normalize_https_domain_host};
+use crate::audio::{
+    app_local_data_dir, constant_time_eq, normalize_https_domain_host, race_with_cancel,
+    read_response_into_bounded, wait_atomic_cancel,
+};
 use rand::RngCore;
 use regex::Regex;
 use reqwest::header::{ACCEPT_LANGUAGE, COOKIE, USER_AGENT};
 use rquickjs::context::EvalOptions;
-use rquickjs::{CatchResultExt, Context, Function, Runtime};
+use rquickjs::{CatchResultExt, Context, Function, Module, Runtime, WriteOptions};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -20,17 +23,22 @@ const DESKTOP_USER_AGENT: &str =
 
 const DEFAULT_CLIENT_VERSION: &str = "1.20261124.13.00";
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(30 * 60);
-/// Drop the QuickJS runtime after 6 seconds of idle time so steady-state audio playback,
-/// minimized, and tray modes keep 0 MB of JS VM heap in memory while rapid track skipping
-/// hits the warm VM in ~1-2 ms.
-const VM_IDLE_EVICT: Duration = Duration::from_secs(6);
+/// Keep the QuickJS runtime warm across active track playback (10 min idle cap) so song changes
+/// and crossfade preloads hit the warm VM in ~13 µs instead of paying a ~309 ms reload every song.
+/// Long pause/dispose explicitly calls `evict_idle_vm()` to reclaim RAM in tray/idle mode, and
+/// cold wakes load precompiled QuickJS bytecode in ~35 ms.
+const VM_IDLE_EVICT: Duration = Duration::from_secs(10 * 60);
 const VM_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const VM_DECIPHER_TIMEOUT: Duration = Duration::from_secs(2);
 const VM_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 const VM_JS_MAX_STACK_BYTES: usize = 4 * 1024 * 1024;
 const VM_JS_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_BASE_JS_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard cap
+const MAX_BYTECODE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard cap
 const MAX_MUSIC_HTML_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard cap
+const BYTECODE_MAGIC: &[u8; 8] = b"MDQJSBC1";
+const BYTECODE_VERSION_TAG: &[u8] = b"rquickjs-0.14.0-mod-v1";
+const BYTECODE_HEADER_LEN: usize = 8 + 32 + 32 + 32; // magic + tag_hash + base_js_hash + payload_hash
 
 /// Cached `music.youtube.com` web session bootstrap + player JS metadata.
 #[derive(Debug, Clone)]
@@ -48,90 +56,8 @@ pub(crate) struct WebRemixSession {
     pub fetched_at: Instant,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct CachedPoToken {
-    pub sapisid_hash: String,
-    pub visitor_data: Option<String>,
-    pub po_token: String,
-    pub expires_at: Instant,
-}
-
-/// Thread-safe session PO Token cache (used whenever YouTube requires `serviceIntegrityDimensions.poToken`
-/// / `&pot=` attestation on `WEB_REMIX` streams, invalidated automatically on account switch or 403).
-#[derive(Default)]
-struct PoTokenCache {
-    entry: Mutex<Option<CachedPoToken>>,
-}
-
-impl PoTokenCache {
-    fn new() -> Self {
-        Self {
-            entry: Mutex::new(None),
-        }
-    }
-
-    fn get(&self, sapisid_hash: &str) -> Option<CachedPoToken> {
-        let now = Instant::now();
-        let guard = lock_unpoison(&self.entry);
-        guard
-            .as_ref()
-            .filter(|e| e.sapisid_hash == sapisid_hash && e.expires_at > now)
-            .cloned()
-    }
-
-    #[cfg(test)]
-    fn put(
-        &self,
-        sapisid_hash: String,
-        visitor_data: Option<String>,
-        po_token: String,
-        ttl: Duration,
-    ) {
-        if po_token.trim().is_empty() {
-            return;
-        }
-        let mut guard = lock_unpoison(&self.entry);
-        *guard = Some(CachedPoToken {
-            sapisid_hash,
-            visitor_data,
-            po_token,
-            expires_at: Instant::now() + ttl,
-        });
-    }
-
-    fn invalidate(&self) {
-        *lock_unpoison(&self.entry) = None;
-    }
-}
-
-fn global_po_token_cache() -> &'static PoTokenCache {
-    static CACHE: OnceLock<PoTokenCache> = OnceLock::new();
-    CACHE.get_or_init(PoTokenCache::new)
-}
-
-pub(crate) fn cached_session_po_token(sapisid: &str) -> Option<CachedPoToken> {
-    global_po_token_cache().get(&hash_short(sapisid))
-}
-
-pub fn invalidate_session_po_token() {
-    global_po_token_cache().invalidate();
-}
-
-/// Appends `&pot=...` to a `googlevideo.com` URL unless `pot` is already present.
-pub(crate) fn attach_po_token_to_url(raw_url: &str, po_token: &str) -> String {
-    if po_token.trim().is_empty() {
-        return raw_url.to_string();
-    }
-    let Ok(mut parsed) = Url::parse(raw_url) else {
-        return raw_url.to_string();
-    };
-    let already_has_pot = parsed.query_pairs().any(|(k, _)| k == "pot");
-    if already_has_pot {
-        return raw_url.to_string();
-    }
-    parsed.query_pairs_mut().append_pair("pot", po_token);
-    parsed.into()
-}
+/// Preserved public hook called on account switches in `lib.rs`.
+pub fn invalidate_session_po_token() {}
 
 /// Strips `alr=yes` (YouTube's MSE redirector parameter) so HTTP Range fetches receive direct media bytes.
 fn strip_alr_param(raw_url: &str) -> String {
@@ -197,32 +123,23 @@ pub(crate) fn resolve_and_validate_base_js_url(js_path: &str) -> Option<String> 
     Some(parsed.into())
 }
 
-async fn race_with_cancel<F, T>(fut: F, cancel: &AtomicBool) -> Option<T>
-where
-    F: std::future::Future<Output = T>,
-{
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    tokio::pin!(fut);
-    let period = Duration::from_millis(40);
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            biased;
-            res = &mut fut => return Some(res),
-            _ = interval.tick() => {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-            }
-        }
-    }
-}
-
 static SESSION_CACHE: OnceLock<tokio::sync::Mutex<Option<WebRemixSession>>> = OnceLock::new();
 static SESSION_FETCH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+async fn lookup_fresh_session(
+    cache: &tokio::sync::Mutex<Option<WebRemixSession>>,
+    sapisid_hash: &str,
+) -> Option<WebRemixSession> {
+    let guard = cache.lock().await;
+    guard
+        .as_ref()
+        .filter(|sess| {
+            sess.sapisid_hash == sapisid_hash
+                && sess.fetched_at.elapsed() < BOOTSTRAP_TTL
+                && sess.base_js_path.is_file()
+        })
+        .cloned()
+}
 
 pub(crate) async fn get_web_remix_session(
     http: &reqwest::Client,
@@ -236,16 +153,8 @@ pub(crate) async fn get_web_remix_session(
     }
     let sapisid_hash = hash_short(sapisid);
     let cache = SESSION_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
-    {
-        let guard = cache.lock().await;
-        if let Some(sess) = guard.as_ref() {
-            if sess.sapisid_hash == sapisid_hash
-                && sess.fetched_at.elapsed() < BOOTSTRAP_TTL
-                && sess.base_js_path.is_file()
-            {
-                return Some(sess.clone());
-            }
-        }
+    if let Some(sess) = lookup_fresh_session(cache, &sapisid_hash).await {
+        return Some(sess);
     }
 
     // Single-flight guard prevents concurrent track loads/preloads from downloading
@@ -254,16 +163,8 @@ pub(crate) async fn get_web_remix_session(
     let _fetch_guard = race_with_cancel(fetch_lock.lock(), cancel).await?;
 
     // Re-check cache in case the previous holder just populated it.
-    {
-        let guard = cache.lock().await;
-        if let Some(sess) = guard.as_ref() {
-            if sess.sapisid_hash == sapisid_hash
-                && sess.fetched_at.elapsed() < BOOTSTRAP_TTL
-                && sess.base_js_path.is_file()
-            {
-                return Some(sess.clone());
-            }
-        }
+    if let Some(sess) = lookup_fresh_session(cache, &sapisid_hash).await {
+        return Some(sess);
     }
 
     let fresh = fetch_web_remix_session(http, cookie, &sapisid_hash, video_id, cancel).await?;
@@ -348,7 +249,7 @@ async fn fetch_web_remix_session(
 }
 
 async fn read_response_bytes_bounded(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     max_bytes: usize,
     cancel: &AtomicBool,
 ) -> Option<Vec<u8>> {
@@ -361,21 +262,10 @@ async fn read_response_bytes_bounded(
         .unwrap_or(0)
         .min(512 * 1024);
     let mut buf = Vec::with_capacity(init_cap);
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        match race_with_cancel(resp.chunk(), cancel).await? {
-            Ok(Some(piece)) => {
-                if buf.len().saturating_add(piece.len()) > max_bytes {
-                    return None;
-                }
-                buf.extend_from_slice(&piece);
-            }
-            Ok(None) => return Some(buf),
-            Err(_) => return None,
-        }
-    }
+    read_response_into_bounded(resp, &mut buf, max_bytes, wait_atomic_cancel(cancel))
+        .await
+        .ok()
+        .map(|()| buf)
 }
 
 async fn fetch_music_html(
@@ -400,12 +290,16 @@ async fn fetch_music_html(
     String::from_utf8(raw).ok()
 }
 
-fn extract_json_bool(html: &str, key: &str) -> Option<bool> {
+fn extract_json_after_colon<'a>(html: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{key}\"");
     let start = html.find(&needle)?;
     let rest = &html[start + needle.len()..];
     let colon = rest.find(':')?;
-    let after_colon = rest[colon + 1..].trim_start();
+    Some(rest[colon + 1..].trim_start())
+}
+
+fn extract_json_bool(html: &str, key: &str) -> Option<bool> {
+    let after_colon = extract_json_after_colon(html, key)?;
     if after_colon.starts_with("true") {
         Some(true)
     } else if after_colon.starts_with("false") {
@@ -416,19 +310,10 @@ fn extract_json_bool(html: &str, key: &str) -> Option<bool> {
 }
 
 fn extract_json_str(html: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = html.find(&needle)?;
-    let rest = &html[start + needle.len()..];
-    let colon = rest.find(':')?;
-    let after_colon = rest[colon + 1..].trim_start();
-    let quoted = after_colon.strip_prefix('"')?;
+    let quoted = extract_json_after_colon(html, key)?.strip_prefix('"')?;
     let end = quoted.find('"')?;
     let val = &quoted[..end];
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
-    }
+    (!val.is_empty()).then(|| val.to_string())
 }
 
 fn extract_js_url(html: &str) -> Option<String> {
@@ -875,6 +760,11 @@ const QUICKJS_BROWSER_SHIM: &str = r#"
 })(globalThis);
 "#;
 
+enum CipherMsg {
+    Decipher(DecipherJob),
+    Evict,
+}
+
 struct DecipherJob {
     js_url: String,
     base_js_path: PathBuf,
@@ -891,6 +781,69 @@ struct LoadedQuickJs {
     base_js_sha256: [u8; 32],
     runtime: Runtime,
     context: Context,
+}
+
+fn bytecode_cache_path(base_js_path: &Path) -> PathBuf {
+    base_js_path.with_extension("qbc")
+}
+
+fn bytecode_tag_sha256() -> [u8; 32] {
+    sha256_bytes(BYTECODE_VERSION_TAG)
+}
+
+fn encode_bytecode_cache(base_js_sha256: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+    let tag_hash = bytecode_tag_sha256();
+    let payload_hash = sha256_bytes(payload);
+    let mut out = Vec::with_capacity(BYTECODE_HEADER_LEN + payload.len());
+    out.extend_from_slice(BYTECODE_MAGIC);
+    out.extend_from_slice(&tag_hash);
+    out.extend_from_slice(base_js_sha256);
+    out.extend_from_slice(&payload_hash);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn read_verified_bytecode_cache(path: &Path, expected_base_sha256: &[u8; 32]) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let max_total = (BYTECODE_HEADER_LEN + MAX_BYTECODE_BYTES) as u64;
+    if meta.len() < BYTECODE_HEADER_LEN as u64 || meta.len() > max_total {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    if raw.len() < BYTECODE_HEADER_LEN || raw.len() > BYTECODE_HEADER_LEN + MAX_BYTECODE_BYTES {
+        return None;
+    }
+    if &raw[..8] != BYTECODE_MAGIC {
+        return None;
+    }
+    let expected_tag = bytecode_tag_sha256();
+    if !constant_time_eq(&raw[8..40], &expected_tag)
+        || !constant_time_eq(&raw[40..72], expected_base_sha256)
+    {
+        return None;
+    }
+    let payload = &raw[BYTECODE_HEADER_LEN..];
+    if payload.is_empty() || !constant_time_eq(&raw[72..104], &sha256_bytes(payload)) {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+/// Adapts hooked `base.js` for ES module compilation by binding `this` of the `_yt_player` IIFE
+/// to `globalThis` (since strict-mode modules otherwise pass `this === undefined` to `var window=this`).
+fn adapt_hooked_js_for_module(hooked_js: &str) -> Option<String> {
+    let trimmed = hooked_js.trim_end();
+    let (prefix, suffix) = if let Some(p) = trimmed.strip_suffix("})(_yt_player);") {
+        (p, "}).call(globalThis,_yt_player);")
+    } else if let Some(p) = trimmed.strip_suffix("})(_yt_player)") {
+        (p, "}).call(globalThis,_yt_player)")
+    } else {
+        return None;
+    };
+    let mut out = String::with_capacity(prefix.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(suffix);
+    Some(out)
 }
 
 fn install_interrupt_deadline(
@@ -914,12 +867,41 @@ fn install_interrupt_deadline(
 }
 
 impl LoadedQuickJs {
+    fn new_sandboxed_runtime() -> Result<(Runtime, Context), String> {
+        let runtime = Runtime::new().map_err(|e| format!("QuickJS runtime init failed: {e}"))?;
+        runtime.set_max_stack_size(VM_JS_MAX_STACK_BYTES);
+        runtime.set_memory_limit(VM_JS_MEMORY_LIMIT_BYTES);
+        let context = Context::full(&runtime)
+            .map_err(|e| format!("QuickJS context init failed: {e}"))?;
+        Ok((runtime, context))
+    }
+
     fn load(
         js_url: String,
         base_js_path: &Path,
         expected_sha256: [u8; 32],
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, String> {
+        // Fast cold-wake path (~35 ms vs ~309 ms): load cryptographically verified precompiled
+        // QuickJS bytecode keyed by `base.js` SHA-256 + rquickjs version tag. Fail-safe falls back
+        // to source compilation on any mismatch or error.
+        let qbc_path = bytecode_cache_path(base_js_path);
+        if let Some(bytecode) = read_verified_bytecode_cache(&qbc_path, &expected_sha256) {
+            match Self::load_from_bytecode_with_timeout(
+                js_url.clone(),
+                expected_sha256,
+                &bytecode,
+                VM_LOAD_TIMEOUT,
+                cancel.clone(),
+            ) {
+                Ok(vm) => return Ok(vm),
+                Err(err) => {
+                    log::debug!("QuickJS bytecode cache miss/fallback ({err}); recompiling from source");
+                    let _ = std::fs::remove_file(&qbc_path);
+                }
+            }
+        }
+
         let meta = std::fs::metadata(base_js_path)
             .map_err(|e| format!("failed to stat cached base.js: {e}"))?;
         if meta.len() > MAX_BASE_JS_BYTES as u64 {
@@ -937,6 +919,36 @@ impl LoadedQuickJs {
         let base_js = String::from_utf8(raw)
             .map_err(|e| format!("cached base.js is not valid UTF-8: {e}"))?;
         let hooked = inject_decipher_hook_in_place(base_js)?;
+
+        // Try compiling as a QuickJS Module so we can persist verified bytecode for future cold wakes;
+        // if strict-mode module compilation/eval fails on any script quirk, fall back to classic eval.
+        if let Some(module_src) = adapt_hooked_js_for_module(&hooked) {
+            match Self::compile_and_load_module_with_timeout(
+                js_url.clone(),
+                expected_sha256,
+                &module_src,
+                VM_LOAD_TIMEOUT,
+                cancel.clone(),
+            ) {
+                Ok((vm, bytecode)) => {
+                    if let Some(dir) = qbc_path.parent() {
+                        let encoded = encode_bytecode_cache(&expected_sha256, &bytecode);
+                        let key = hash_short(&js_url);
+                        let _ = write_file_atomic_create_new(
+                            dir,
+                            &qbc_path,
+                            &format!("{key}-qbc"),
+                            &encoded,
+                        );
+                    }
+                    return Ok(vm);
+                }
+                Err(err) => {
+                    log::debug!("QuickJS module bytecode compile fallback: {err}");
+                }
+            }
+        }
+
         Self::load_from_hooked_js_with_timeout(
             js_url,
             expected_sha256,
@@ -944,6 +956,113 @@ impl LoadedQuickJs {
             VM_LOAD_TIMEOUT,
             cancel,
         )
+    }
+
+    fn load_from_bytecode_with_timeout(
+        js_url: String,
+        base_js_sha256: [u8; 32],
+        bytecode: &[u8],
+        budget: Duration,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, String> {
+        let (runtime, context) = Self::new_sandboxed_runtime()?;
+        let tripped = install_interrupt_deadline(&runtime, budget, cancel);
+        let eval_res = context.with(|ctx| -> Result<(), String> {
+            let mut opts = EvalOptions::default();
+            opts.strict = false;
+            ctx.eval_with_options::<(), _>(QUICKJS_BROWSER_SHIM, opts)
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS shim error: {e:?}"))?;
+
+            // SAFETY: `bytecode` was authenticated via `BYTECODE_MAGIC`, `BYTECODE_VERSION_TAG`,
+            // `base_js_sha256`, and payload SHA-256 before reaching this call.
+            let module = unsafe { Module::load(ctx.clone(), bytecode) }
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS bytecode load error: {e:?}"))?;
+            let (_, promise) = module
+                .eval()
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS bytecode eval error: {e:?}"))?;
+            promise
+                .finish::<()>()
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS bytecode module finish error: {e:?}"))?;
+            let _: Function = ctx
+                .globals()
+                .get("__ytm_decipher")
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS bytecode missing __ytm_decipher: {e:?}"))?;
+            Ok(())
+        });
+        runtime.set_interrupt_handler(None);
+        if tripped.load(Ordering::Acquire) {
+            return Err("QuickJS bytecode load interrupted (timeout or cancelled)".to_string());
+        }
+        eval_res?;
+        Ok(Self {
+            js_url,
+            base_js_sha256,
+            runtime,
+            context,
+        })
+    }
+
+    fn compile_and_load_module_with_timeout(
+        js_url: String,
+        base_js_sha256: [u8; 32],
+        module_src: &str,
+        budget: Duration,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(Self, Vec<u8>), String> {
+        let (runtime, context) = Self::new_sandboxed_runtime()?;
+        let tripped = install_interrupt_deadline(&runtime, budget, cancel);
+        let eval_res = context.with(|ctx| -> Result<Vec<u8>, String> {
+            let mut opts = EvalOptions::default();
+            opts.strict = false;
+            ctx.eval_with_options::<(), _>(QUICKJS_BROWSER_SHIM, opts)
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS shim error: {e:?}"))?;
+
+            let declared = Module::declare(ctx.clone(), "base.js", module_src)
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS module compile error: {e:?}"))?;
+            // QuickJS frees a module's bytecode function upon `eval()`, so serialize BEFORE `eval()`.
+            let bytecode = declared
+                .write(WriteOptions {
+                    strip_debug: true,
+                    ..Default::default()
+                })
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS module write error: {e:?}"))?;
+            let (_, promise) = declared
+                .eval()
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS module eval error: {e:?}"))?;
+            promise
+                .finish::<()>()
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS module finish error: {e:?}"))?;
+            let _: Function = ctx
+                .globals()
+                .get("__ytm_decipher")
+                .catch(&ctx)
+                .map_err(|e| format!("QuickJS module missing __ytm_decipher: {e:?}"))?;
+            Ok(bytecode)
+        });
+        runtime.set_interrupt_handler(None);
+        if tripped.load(Ordering::Acquire) {
+            return Err("QuickJS module load interrupted (timeout or cancelled)".to_string());
+        }
+        let bytecode = eval_res?;
+        Ok((
+            Self {
+                js_url,
+                base_js_sha256,
+                runtime,
+                context,
+            },
+            bytecode,
+        ))
     }
 
     #[cfg(test)]
@@ -964,12 +1083,7 @@ impl LoadedQuickJs {
         budget: Duration,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, String> {
-        let runtime = Runtime::new().map_err(|e| format!("QuickJS runtime init failed: {e}"))?;
-        runtime.set_max_stack_size(VM_JS_MAX_STACK_BYTES);
-        runtime.set_memory_limit(VM_JS_MEMORY_LIMIT_BYTES);
-
-        let context = Context::full(&runtime)
-            .map_err(|e| format!("QuickJS context init failed: {e}"))?;
+        let (runtime, context) = Self::new_sandboxed_runtime()?;
 
         let tripped = install_interrupt_deadline(&runtime, budget, cancel);
         let eval_res = context.with(|ctx| -> Result<(), String> {
@@ -1041,21 +1155,22 @@ impl LoadedQuickJs {
     }
 }
 
-fn cipher_worker_sender() -> Result<&'static SyncSender<DecipherJob>, String> {
-    static SENDER: OnceLock<Result<SyncSender<DecipherJob>, String>> = OnceLock::new();
-    let res = SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<DecipherJob>(16);
+static CIPHER_SENDER: OnceLock<Result<SyncSender<CipherMsg>, String>> = OnceLock::new();
+
+fn cipher_worker_sender() -> Result<&'static SyncSender<CipherMsg>, String> {
+    let res = CIPHER_SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<CipherMsg>(16);
         std::thread::Builder::new()
             .name("ytm-cipher-js".to_string())
             .stack_size(VM_THREAD_STACK_BYTES)
             .spawn(move || {
                 let mut loaded: Option<LoadedQuickJs> = None;
                 loop {
-                    let job = if loaded.is_some() {
+                    let msg = if loaded.is_some() {
                         match rx.recv_timeout(VM_IDLE_EVICT) {
-                            Ok(j) => j,
+                            Ok(m) => m,
                             Err(RecvTimeoutError::Timeout) => {
-                                // Free QuickJS VM completely while idle so steady-state RAM stays minimal.
+                                // Free QuickJS VM after extended inactivity so idle RAM stays minimal.
                                 loaded = None;
                                 continue;
                             }
@@ -1063,9 +1178,17 @@ fn cipher_worker_sender() -> Result<&'static SyncSender<DecipherJob>, String> {
                         }
                     } else {
                         match rx.recv() {
-                            Ok(j) => j,
+                            Ok(m) => m,
                             Err(_) => break,
                         }
+                    };
+
+                    let job = match msg {
+                        CipherMsg::Evict => {
+                            loaded = None;
+                            continue;
+                        }
+                        CipherMsg::Decipher(j) => j,
                     };
 
                     if job.reply.is_closed() || job.job_cancel.load(Ordering::Relaxed) {
@@ -1118,6 +1241,14 @@ fn cipher_worker_sender() -> Result<&'static SyncSender<DecipherJob>, String> {
     res.as_ref().map_err(Clone::clone)
 }
 
+/// Requests immediate eviction of the warm QuickJS VM when playback pauses into long idle or
+/// disposes (non-blocking; no-op if the worker thread was never spawned).
+pub(crate) fn evict_idle_vm() {
+    if let Some(Ok(sender)) = CIPHER_SENDER.get() {
+        let _ = sender.try_send(CipherMsg::Evict);
+    }
+}
+
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -1127,7 +1258,7 @@ impl Drop for CancelOnDrop {
 }
 
 /// Deciphers a `WEB_REMIX` stream URL (both `s` signatureCipher and `n` throttle challenge)
-/// using the cached `base.js` in our idle-evicting embedded QuickJS VM.
+/// using the cached `base.js` in our warm / bytecode-cached embedded QuickJS VM.
 pub(crate) async fn decipher_stream_url(
     session: &WebRemixSession,
     raw_url: &str,
@@ -1142,7 +1273,7 @@ pub(crate) async fn decipher_stream_url(
     let job_cancel = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&job_cancel));
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    let job = DecipherJob {
+    let msg = CipherMsg::Decipher(DecipherJob {
         js_url: session.js_url.clone(),
         base_js_path: session.base_js_path.clone(),
         base_js_sha256: session.base_js_sha256,
@@ -1151,12 +1282,12 @@ pub(crate) async fn decipher_stream_url(
         sig: sig.to_string(),
         job_cancel,
         reply: reply_tx,
-    };
+    });
 
-    match sender.try_send(job) {
+    match sender.try_send(msg) {
         Ok(()) => {}
-        Err(mpsc::TrySendError::Full(job)) => {
-            tokio::task::spawn_blocking(move || sender.send(job).map_err(|_| ()))
+        Err(mpsc::TrySendError::Full(msg)) => {
+            tokio::task::spawn_blocking(move || sender.send(msg).map_err(|_| ()))
                 .await
                 .map_err(|e| format!("cipher task join error: {e}"))?
                 .map_err(|()| "cipher worker channel closed".to_string())?;
@@ -1175,56 +1306,116 @@ pub(crate) async fn decipher_stream_url(
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn strip_alr_param(raw_url: &str) -> String {
+        super::strip_alr_param(raw_url)
+    }
+
+    pub(crate) fn encode_bytecode_cache(base_js_sha256: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+        super::encode_bytecode_cache(base_js_sha256, payload)
+    }
+
+    pub(crate) fn read_verified_bytecode_cache(
+        path: &Path,
+        expected_base_sha256: &[u8; 32],
+    ) -> Option<Vec<u8>> {
+        super::read_verified_bytecode_cache(path, expected_base_sha256)
+    }
+
+    pub(crate) fn find_decipher_hook_insertion(base_js: &str) -> Result<(usize, String), String> {
+        super::find_decipher_hook_insertion(base_js)
+    }
+
+    pub(crate) fn run_quickjs_eval_with_timeout(
+        js: &str,
+        budget: Duration,
+    ) -> Result<(), String> {
+        LoadedQuickJs::load_from_hooked_js_with_timeout(
+            "https://music.youtube.com/s/player/prop/base.js".to_string(),
+            sha256_bytes(js.as_bytes()),
+            js,
+            budget,
+            None,
+        )
+        .map(|_| ())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn po_token_cache_respects_ttl_account_isolation_and_invalidation() {
-        let cache = PoTokenCache::new();
-        assert!(cache.get("acct_a").is_none());
-
-        cache.put(
-            "acct_a".to_string(),
-            Some("vd_1".to_string()),
-            "pot_token_alpha".to_string(),
-            Duration::from_secs(60),
-        );
-
-        let hit = cache.get("acct_a").expect("fresh PO token must hit");
-        assert_eq!(hit.po_token, "pot_token_alpha");
-        assert_eq!(hit.visitor_data.as_deref(), Some("vd_1"));
-
-        // Different account hash must NOT receive acct_a's PO token.
-        assert!(cache.get("acct_b").is_none());
-
-        // Explicit invalidation (e.g. on HTTP 403 or account disconnect) clears cache immediately.
-        cache.invalidate();
-        assert!(cache.get("acct_a").is_none());
-
-        // Zero TTL entry expires immediately.
-        cache.put(
-            "acct_a".to_string(),
-            None,
-            "expired_tok".to_string(),
-            Duration::ZERO,
-        );
-        assert!(cache.get("acct_a").is_none());
-    }
-
-    #[test]
-    fn url_helpers_strip_alr_and_attach_po_token_idempotently() {
+    fn strip_alr_param_removes_alr_only() {
         let raw = "https://rr1.googlevideo.com/videoplayback?itag=774&alr=yes&n=abc123&sig=xyz";
         let clean = strip_alr_param(raw);
         assert!(!clean.contains("alr=yes"));
         assert!(clean.contains("itag=774"));
         assert!(clean.contains("sig=xyz"));
+        invalidate_session_po_token();
+    }
 
-        let with_pot = attach_po_token_to_url(&clean, "PO_TOKEN_VALUE");
-        assert!(with_pot.contains("pot=PO_TOKEN_VALUE"));
+    #[test]
+    fn bytecode_cache_roundtrip_and_tamper_fallback() {
+        let synthetic_base_js = r#"var _yt_player={};(function(g){
+          var window=this;
+          g.LF=class{
+            constructor(u){this.u=u;this.p={};}
+            set(k,v){this.p[k]=v;}
+            lf(){
+              var out=this.u;
+              for(var k in this.p){out+=(out.indexOf("?")>=0?"&":"?")+k+"="+this.p[k];}
+              return out.replace("n=orig_n","n=solved_n");
+            }
+          };
+          var ZH=function(a,b="",c=""){a=new g.LF(a,!0);a.set("alr","yes");c&&a.set(b,c.split("").reverse().join(""));return a};
+          var signatureTimestamp=20779;
+        })(_yt_player);"#;
 
-        // Idempotent: calling again must not duplicate `pot`.
-        let again = attach_po_token_to_url(&with_pot, "OTHER_VALUE");
-        assert_eq!(again, with_pot);
+        let base_path = std::env::temp_dir().join(format!(
+            "melodesk-test-qbc-{}.js",
+            std::process::id()
+        ));
+        let qbc_path = bytecode_cache_path(&base_path);
+        let _ = std::fs::remove_file(&qbc_path);
+        std::fs::write(&base_path, synthetic_base_js.as_bytes()).unwrap();
+        let sha = sha256_bytes(synthetic_base_js.as_bytes());
+
+        // 1. Cold load compiles module & writes verified .qbc cache file.
+        let vm1 = LoadedQuickJs::load("https://music.youtube.com/s/player/test/base.js".to_string(), &base_path, sha, None)
+            .expect("first load must compile and cache bytecode");
+        assert!(qbc_path.is_file(), ".qbc bytecode cache must be written");
+        let out1 = vm1
+            .decipher("https://rr1.googlevideo.com/videoplayback?itag=774&n=orig_n", "sig", "dcba")
+            .unwrap();
+        drop(vm1);
+
+        // 2. Second cold load hits the verified .qbc bytecode cache and produces identical output.
+        let vm2 = LoadedQuickJs::load("https://music.youtube.com/s/player/test/base.js".to_string(), &base_path, sha, None)
+            .expect("second load must succeed from .qbc cache");
+        let out2 = vm2
+            .decipher("https://rr1.googlevideo.com/videoplayback?itag=774&n=orig_n", "sig", "dcba")
+            .unwrap();
+        assert_eq!(out1, out2);
+        drop(vm2);
+
+        // 3. Corrupted .qbc file fails verification and cleanly falls back to source compilation.
+        let mut corrupt = std::fs::read(&qbc_path).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        std::fs::write(&qbc_path, &corrupt).unwrap();
+        assert!(read_verified_bytecode_cache(&qbc_path, &sha).is_none());
+        let vm3 = LoadedQuickJs::load("https://music.youtube.com/s/player/test/base.js".to_string(), &base_path, sha, None)
+            .expect("corrupt .qbc must fall back to source cleanly");
+        assert_eq!(
+            vm3.decipher("https://rr1.googlevideo.com/videoplayback?itag=774&n=orig_n", "sig", "dcba").unwrap(),
+            out1
+        );
+
+        let _ = std::fs::remove_file(&base_path);
+        let _ = std::fs::remove_file(&qbc_path);
     }
 
     #[test]

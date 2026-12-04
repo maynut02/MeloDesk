@@ -1,4 +1,4 @@
-use crate::audio::NativeAudioEngine;
+use crate::audio::{lock_unpoison, NativeAudioEngine};
 use crate::suspend::SuspendController;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ pub const MIN_WINDOW_WIDTH: u32 = 480;
 pub const MIN_WINDOW_HEIGHT: u32 = 600;
 const MAX_WINDOW_WIDTH: u32 = 7680;
 const MAX_WINDOW_HEIGHT: u32 = 4320;
+const MAX_ABS_WINDOW_COORD: i32 = 1_000_000;
 
 pub const MINI_WINDOW_LABEL: &str = "mini-player";
 pub const MINI_QUEUE_WINDOW_LABEL: &str = "mini-queue";
@@ -111,12 +112,8 @@ struct BackdropDims {
 #[cfg(any(windows, test))]
 impl BackdropDims {
     fn new(pill_width: f64, scale: f64) -> Self {
-        let s = if scale > 0.0 && scale.is_finite() {
-            scale as f32
-        } else {
-            1.0
-        };
-        let w = pill_width as f32;
+        let s = crate::suspend::sanitize_scale(scale) as f32;
+        let w = clamp_mini_pill_width(pill_width) as f32;
         Self {
             pill_width_bits: w.to_bits(),
             scale_bits: s.to_bits(),
@@ -162,10 +159,30 @@ pub fn is_valid_window_bounds(width: u32, height: u32) -> bool {
         && (MIN_WINDOW_HEIGHT..=MAX_WINDOW_HEIGHT).contains(&height)
 }
 
+fn is_valid_window_coord(coord: i32) -> bool {
+    (-MAX_ABS_WINDOW_COORD..=MAX_ABS_WINDOW_COORD).contains(&coord)
+}
+
 pub fn load_window_state(path: &Path) -> Option<SavedWindowState> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let parsed: SavedWindowState = serde_json::from_str(&raw).ok()?;
-    is_valid_window_bounds(parsed.width, parsed.height).then_some(parsed)
+    let mut parsed: SavedWindowState = serde_json::from_str(&raw).ok()?;
+    if !is_valid_window_bounds(parsed.width, parsed.height)
+        || !is_valid_window_coord(parsed.x)
+        || !is_valid_window_coord(parsed.y)
+    {
+        return None;
+    }
+    if parsed
+        .mini_x
+        .is_some_and(|x| !is_valid_window_coord(x))
+        || parsed
+            .mini_y
+            .is_some_and(|y| !is_valid_window_coord(y))
+    {
+        parsed.mini_x = None;
+        parsed.mini_y = None;
+    }
+    Some(parsed)
 }
 
 pub fn save_window_state(path: &Path, state: SavedWindowState) {
@@ -185,18 +202,17 @@ pub fn is_window_visible_on_monitors(state: SavedWindowState, monitors: &[Monito
     if !is_valid_window_bounds(state.width, state.height) {
         return false;
     }
-    let w = state.width as i32;
+    let x = i64::from(state.x);
+    let y = i64::from(state.y);
+    let w = i64::from(state.width);
     monitors.iter().any(|m| {
         let pos = m.position();
         let size = m.size();
-        let mx = pos.x;
-        let my = pos.y;
-        let mw = size.width as i32;
-        let mh = size.height as i32;
-        state.x + w > mx + 120
-            && state.x < mx + mw - 120
-            && state.y >= my - 24
-            && state.y < my + mh - 80
+        let mx = i64::from(pos.x);
+        let my = i64::from(pos.y);
+        let mw = i64::from(size.width);
+        let mh = i64::from(size.height);
+        x + w > mx + 120 && x < mx + mw - 120 && y >= my - 24 && y < my + mh - 80
     })
 }
 
@@ -207,24 +223,30 @@ fn is_mini_pill_visible_on_monitors(
     scale: f64,
     monitors: &[Monitor],
 ) -> bool {
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    let pill_x = win_x + (MINI_PAD_X * scale).round() as i32;
-    let pill_y = win_y + (MINI_PAD_TOP * scale).round() as i32;
-    let pill_w = (pill_width * scale).round() as i32;
-    let pill_h = (MINI_PILL_HEIGHT * scale).round() as i32;
+    let scale = crate::suspend::sanitize_scale(scale);
+    let pill_width = clamp_mini_pill_width(pill_width);
+    let pill_x = i64::from(win_x) + (MINI_PAD_X * scale).round() as i64;
+    let pill_y = i64::from(win_y) + (MINI_PAD_TOP * scale).round() as i64;
+    let pill_w = (pill_width * scale).round() as i64;
+    let pill_h = (MINI_PILL_HEIGHT * scale).round() as i64;
     let min_x_vis = (pill_w / 3).clamp(64, 140);
     let min_y_vis = (pill_h / 2).clamp(24, 48);
     monitors.iter().any(|m| {
         let wa = m.work_area();
-        let mx = wa.position.x;
-        let my = wa.position.y;
-        let mw = wa.size.width as i32;
-        let mh = wa.size.height as i32;
+        let mx = i64::from(wa.position.x);
+        let my = i64::from(wa.position.y);
+        let mw = i64::from(wa.size.width);
+        let mh = i64::from(wa.size.height);
         pill_x + pill_w >= mx + min_x_vis
             && pill_x <= mx + mw - min_x_vis
             && pill_y >= my - 12
             && pill_y <= my + mh - min_y_vis
     })
+}
+
+#[inline]
+fn clamp_i64_to_i32(v: i64) -> i32 {
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// Anchors the visible floating pill near the top-right corner of the monitor's work area:
@@ -238,15 +260,16 @@ pub(crate) fn compute_default_mini_position(
     pill_width: f64,
     scale: f64,
 ) -> (i32, i32) {
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    let pad_x = (MINI_PAD_X * scale).round() as i32;
-    let pill_w = (pill_width * scale).round() as i32;
-    let margin = (MINI_DEFAULT_MARGIN * scale).round() as i32;
+    let scale = crate::suspend::sanitize_scale(scale);
+    let pill_width = clamp_mini_pill_width(pill_width);
+    let pad_x = (MINI_PAD_X * scale).round() as i64;
+    let pill_w = (pill_width * scale).round() as i64;
+    let margin = (MINI_DEFAULT_MARGIN * scale).round() as i64;
 
-    let min_win_x = work_x - pad_x;
-    let x = (work_x + work_w - margin - pad_x - pill_w).max(min_win_x);
-    let y = work_y;
-    (x, y)
+    let wx = i64::from(work_x);
+    let min_win_x = wx - pad_x;
+    let x = (wx + i64::from(work_w) - margin - pad_x - pill_w).max(min_win_x);
+    (clamp_i64_to_i32(x), work_y)
 }
 
 /// Computes adaptive Up/Down placement and physical `queue_win_y` for the separate owned
@@ -265,16 +288,14 @@ pub(crate) fn compute_queue_placement(
     wa_bottom: i32,
     preferred_side: Option<QueueSide>,
 ) -> (QueueSide, i32) {
-    let scale = if scale > 0.0 && scale.is_finite() {
-        scale
-    } else {
-        1.0
-    };
-    let pill_top = mini_y + (MINI_PAD_TOP * scale).round() as i32;
-    let pill_bottom = pill_top + (MINI_PILL_HEIGHT * scale).round() as i32;
-    let card_h = (MINI_QUEUE_PANEL_HEIGHT * scale).round() as i32;
-    let gap = (MINI_QUEUE_GAP * scale).round() as i32;
-    let q_pad_top = (MINI_QUEUE_PAD_TOP * scale).round() as i32;
+    let scale = crate::suspend::sanitize_scale(scale);
+    let wa_top = i64::from(wa_top);
+    let wa_bottom = i64::from(wa_bottom);
+    let pill_top = i64::from(mini_y) + (MINI_PAD_TOP * scale).round() as i64;
+    let pill_bottom = pill_top + (MINI_PILL_HEIGHT * scale).round() as i64;
+    let card_h = (MINI_QUEUE_PANEL_HEIGHT * scale).round() as i64;
+    let gap = (MINI_QUEUE_GAP * scale).round() as i64;
+    let q_pad_top = (MINI_QUEUE_PAD_TOP * scale).round() as i64;
 
     let down_card_top = pill_bottom + gap;
     let up_card_top = pill_top - gap - card_h;
@@ -285,7 +306,7 @@ pub(crate) fn compute_queue_placement(
     let fits_up = up_card_top >= wa_top && up_card_top + card_h <= wa_bottom;
 
     let max_card_top = (wa_bottom - card_h).max(wa_top);
-    let clamp_card_top = |raw: i32| raw.clamp(wa_top, max_card_top);
+    let clamp_card_top = |raw: i64| raw.clamp(wa_top, max_card_top);
 
     let (side, card_top) = match preferred_side {
         None | Some(QueueSide::Down) => {
@@ -312,7 +333,7 @@ pub(crate) fn compute_queue_placement(
         }
     };
 
-    (side, card_top - q_pad_top)
+    (side, clamp_i64_to_i32(card_top - q_pad_top))
 }
 
 /// Exact rounded-rectangle hit-test used for both the 32px-radius pill and 28px-radius queue card.
@@ -325,14 +346,30 @@ fn point_in_rounded_rect(
     bottom: f64,
     radius: f64,
 ) -> bool {
-    if x < left || x > right || y < top || y > bottom {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !left.is_finite()
+        || !top.is_finite()
+        || !right.is_finite()
+        || !bottom.is_finite()
+        || right < left
+        || bottom < top
+        || x < left
+        || x > right
+        || y < top
+        || y > bottom
+    {
         return false;
     }
-    let r = radius.min((right - left) * 0.5).min((bottom - top) * 0.5);
+    let r = if radius.is_finite() && radius > 0.0 {
+        radius.min((right - left) * 0.5).min((bottom - top) * 0.5)
+    } else {
+        0.0
+    };
     let inner_left = left + r;
-    let inner_right = right - r;
+    let inner_right = (right - r).max(inner_left);
     let inner_top = top + r;
-    let inner_bottom = bottom - r;
+    let inner_bottom = (bottom - r).max(inner_top);
     let cx = x.clamp(inner_left, inner_right);
     let cy = y.clamp(inner_top, inner_bottom);
     let dx = x - cx;
@@ -406,16 +443,24 @@ pub(crate) fn point_in_queue_card(local_x: f64, local_y: f64, win_width: f64) ->
     )
 }
 
+struct AtomicFlagGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 struct WindowModeInner {
     mini: AtomicBool,
     mini_ready: AtomicBool,
-    building: AtomicBool,
-    resizing: AtomicBool,
+    building: Arc<AtomicBool>,
+    resizing: Arc<AtomicBool>,
     queue_open: AtomicBool,
     queue_closing: AtomicBool,
     queue_side_up: AtomicBool,
     queue_ready: AtomicBool,
-    queue_suspended: AtomicBool,
+    queue_suspended: Arc<AtomicBool>,
     queue_animate_acked: AtomicBool,
     queue_hwnd: AtomicIsize,
     queue_op_gen: AtomicU64,
@@ -450,13 +495,13 @@ impl WindowModeController {
             inner: Arc::new(WindowModeInner {
                 mini: AtomicBool::new(false),
                 mini_ready: AtomicBool::new(false),
-                building: AtomicBool::new(false),
-                resizing: AtomicBool::new(false),
+                building: Arc::new(AtomicBool::new(false)),
+                resizing: Arc::new(AtomicBool::new(false)),
                 queue_open: AtomicBool::new(false),
                 queue_closing: AtomicBool::new(false),
                 queue_side_up: AtomicBool::new(false),
                 queue_ready: AtomicBool::new(false),
-                queue_suspended: AtomicBool::new(false),
+                queue_suspended: Arc::new(AtomicBool::new(false)),
                 queue_animate_acked: AtomicBool::new(false),
                 queue_hwnd: AtomicIsize::new(0),
                 queue_op_gen: AtomicU64::new(0),
@@ -510,20 +555,13 @@ impl WindowModeController {
     }
 
     fn mini_scale(&self) -> f64 {
-        let s = f64::from_bits(self.inner.mini_scale_bits.load(Ordering::Relaxed));
-        if s > 0.0 && s.is_finite() {
-            s
-        } else {
-            1.0
-        }
+        crate::suspend::sanitize_scale(f64::from_bits(
+            self.inner.mini_scale_bits.load(Ordering::Relaxed),
+        ))
     }
 
     fn set_mini_scale(&self, scale: f64) -> f64 {
-        let s = if scale > 0.0 && scale.is_finite() {
-            scale
-        } else {
-            1.0
-        };
+        let s = crate::suspend::sanitize_scale(scale);
         self.inner
             .mini_scale_bits
             .store(s.to_bits(), Ordering::Relaxed);
@@ -531,7 +569,7 @@ impl WindowModeController {
     }
 
     pub fn snapshot(&self) -> Option<SavedWindowState> {
-        *self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+        *lock_unpoison(&self.inner.state)
     }
 
     fn saved_mini_pill_width(&self) -> f64 {
@@ -546,7 +584,7 @@ impl WindowModeController {
             return;
         }
         let max = win.is_maximized().unwrap_or(false);
-        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_unpoison(&self.inner.state);
         let (prev_mini_x, prev_mini_y, prev_mini_w) = guard
             .map(|s| (s.mini_x, s.mini_y, s.mini_width))
             .unwrap_or((None, None, None));
@@ -574,8 +612,7 @@ impl WindowModeController {
     /// event's coordinates directly without invoking cross-layer `outer_position`/`scale_factor`/
     /// `inner_size` queries on every drag pixel.
     fn capture_mini_moved_position(&self, x: i32, y: i32) {
-        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut s) = *guard {
+        if let Some(ref mut s) = *lock_unpoison(&self.inner.state) {
             s.mini_x = Some(x);
             s.mini_y = Some(y);
         }
@@ -592,8 +629,7 @@ impl WindowModeController {
             clamp_mini_pill_width(logical_w - MINI_PAD_X * 2.0) as u32
         });
 
-        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut s) = *guard {
+        if let Some(ref mut s) = *lock_unpoison(&self.inner.state) {
             s.mini_x = Some(pos.x);
             s.mini_y = Some(pos.y);
             if let Some(w) = pill_w {
@@ -695,6 +731,29 @@ impl WindowModeController {
         }
     }
 
+    #[cfg(windows)]
+    fn apply_live_queue_side_flip(&self, app: &AppHandle, cur_side: QueueSide, next_side: QueueSide) {
+        if self.inner.queue_open.load(Ordering::SeqCst) && next_side != cur_side {
+            self.set_queue_side(next_side);
+            crate::mini_backdrop::set_queue_side_on_ui_thread(next_side == QueueSide::Up);
+            self.emit_queue_state(app, true, next_side, false);
+        }
+    }
+
+    fn emit_queue_open_refresh(&self, app: &AppHandle, reduced_motion: bool) {
+        let side = self.queue_side();
+        self.push_player_snapshot_to_queue(app);
+        let _ = app.emit_to(
+            MINI_QUEUE_WINDOW_LABEL,
+            MINI_QUEUE_STATE_EVENT,
+            MiniQueueEvent {
+                open: true,
+                side,
+                reduced_motion,
+            },
+        );
+    }
+
     /// Synchronizes `mini-queue` position in lockstep with `mini-player` during live drag,
     /// flipping `QueueSide` cleanly if dragged into the opposite screen edge.
     #[cfg(windows)]
@@ -736,22 +795,11 @@ impl WindowModeController {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        if self.inner.queue_open.load(Ordering::SeqCst) && next_side != cur_side {
-            self.set_queue_side(next_side);
-            crate::mini_backdrop::set_queue_side_on_ui_thread(next_side == QueueSide::Up);
-            self.emit_queue_state(app, true, next_side, false);
-        }
+        self.apply_live_queue_side_flip(app, cur_side, next_side);
     }
 
     #[cfg(not(windows))]
-    fn sync_queue_position_on_move(
-        &self,
-        _app: &AppHandle,
-        _mini_win: &WebviewWindow,
-        _x: i32,
-        _y: i32,
-    ) {
-    }
+    fn sync_queue_position_on_move(&self, _: &AppHandle, _: &WebviewWindow, _: i32, _: i32) {}
 
     /// Resizes & repositions `mini-queue` when `mini-player` moves onto a monitor with a different DPI.
     /// Uses `new_width_phys` from `WindowEvent::ScaleFactorChanged` (`WM_DPICHANGED`) because
@@ -792,25 +840,14 @@ impl WindowModeController {
                     compute_queue_placement(my, scale, wa_top, wa_bottom, preferred);
                 let q_h_phys = (MINI_QUEUE_WINDOW_HEIGHT * scale).round() as i32;
                 set_hwnd_bounds(q_hwnd, mx, next_q_y, mw, q_h_phys);
-                if self.inner.queue_open.load(Ordering::SeqCst) && next_side != cur_side {
-                    self.set_queue_side(next_side);
-                    crate::mini_backdrop::set_queue_side_on_ui_thread(next_side == QueueSide::Up);
-                    self.emit_queue_state(app, true, next_side, false);
-                }
+                self.apply_live_queue_side_flip(app, cur_side, next_side);
             }
         }
         self.sync_both_backdrops(app, pill_w_logical, scale);
     }
 
     #[cfg(not(windows))]
-    fn sync_queue_on_scale_change(
-        &self,
-        _app: &AppHandle,
-        _mini_win: &WebviewWindow,
-        _scale: f64,
-        _new_width_phys: i32,
-    ) {
-    }
+    fn sync_queue_on_scale_change(&self, _: &AppHandle, _: &WebviewWindow, _: f64, _: i32) {}
 
     /// Unified open/animate/close controller for the separate owned `mini-queue` window.
     ///
@@ -911,19 +948,7 @@ impl WindowModeController {
         }
 
         // Abort if mini mode exited or a newer close superseded this open while awaiting.
-        if self.inner.mini_gen.load(Ordering::SeqCst) != gen
-            || !self.is_mini()
-            || self.inner.queue_op_gen.load(Ordering::SeqCst) != op
-        {
-            if self.inner.mini_gen.load(Ordering::SeqCst) == gen
-                && self.is_mini()
-                && !self.is_queue_open()
-                && !self.inner.queue_closing.load(Ordering::SeqCst)
-                && self.inner.queue_ready.load(Ordering::SeqCst)
-            {
-                self.mark_queue_inactive(&q_win);
-                self.schedule_queue_suspend(app, gen, QUEUE_CLOSE_SUSPEND_DELAY);
-            }
+        if self.abort_if_stale_queue_open(app, &q_win, gen, op) {
             return self.queue_state();
         }
 
@@ -942,47 +967,12 @@ impl WindowModeController {
         }
         let _ = was_suspended;
 
-        if self.inner.mini_gen.load(Ordering::SeqCst) != gen
-            || !self.is_mini()
-            || self.inner.queue_op_gen.load(Ordering::SeqCst) != op
-        {
-            if self.inner.mini_gen.load(Ordering::SeqCst) == gen
-                && self.is_mini()
-                && !self.is_queue_open()
-                && !self.inner.queue_closing.load(Ordering::SeqCst)
-                && self.inner.queue_ready.load(Ordering::SeqCst)
-            {
-                self.mark_queue_inactive(&q_win);
-                self.schedule_queue_suspend(app, gen, QUEUE_CLOSE_SUSPEND_DELAY);
-            }
+        if self.abort_if_stale_queue_open(app, &q_win, gen, op) {
             return self.queue_state();
         }
 
         let scale = self.set_mini_scale(mini_win.scale_factor().unwrap_or(1.0));
-        let (mx, my, mw) = {
-            #[cfg(windows)]
-            {
-                mini_win
-                    .hwnd()
-                    .ok()
-                    .and_then(get_hwnd_rect)
-                    .map(|(x, y, w, _)| (x, y, w))
-                    .unwrap_or_else(|| {
-                        let w = ((self.saved_mini_pill_width() + MINI_PAD_X * 2.0) * scale).round()
-                            as i32;
-                        (0, 0, w)
-                    })
-            }
-            #[cfg(not(windows))]
-            {
-                let pos = mini_win.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
-                let w = mini_win
-                    .outer_size()
-                    .map(|s| s.width as i32)
-                    .unwrap_or(((self.saved_mini_pill_width() + MINI_PAD_X * 2.0) * scale).round() as i32);
-                (pos.x, pos.y, w)
-            }
-        };
+        let (mx, my, mw) = self.mini_window_physical_rect(&mini_win, scale);
 
         let (wa_top, wa_bottom) = self.resolve_work_area_y(&mini_win, mx, my, mw, scale);
         let (side, q_win_y) = compute_queue_placement(my, scale, wa_top, wa_bottom, None);
@@ -1025,17 +1015,7 @@ impl WindowModeController {
                     && ctrl_retry.is_queue_open()
                     && !ctrl_retry.inner.queue_animate_acked.load(Ordering::SeqCst)
                 {
-                    let cur_side = ctrl_retry.queue_side();
-                    ctrl_retry.push_player_snapshot_to_queue(&app_retry);
-                    let _ = app_retry.emit_to(
-                        MINI_QUEUE_WINDOW_LABEL,
-                        MINI_QUEUE_STATE_EVENT,
-                        MiniQueueEvent {
-                            open: true,
-                            side: cur_side,
-                            reduced_motion,
-                        },
-                    );
+                    ctrl_retry.emit_queue_open_refresh(&app_retry, reduced_motion);
                 }
             });
         }
@@ -1169,6 +1149,81 @@ impl WindowModeController {
         }
     }
 
+    fn abort_if_stale_queue_open(
+        &self,
+        app: &AppHandle,
+        q_win: &WebviewWindow,
+        gen: u64,
+        op: u64,
+    ) -> bool {
+        if self.inner.mini_gen.load(Ordering::SeqCst) == gen
+            && self.is_mini()
+            && self.inner.queue_op_gen.load(Ordering::SeqCst) == op
+        {
+            return false;
+        }
+        if self.inner.mini_gen.load(Ordering::SeqCst) == gen
+            && self.is_mini()
+            && !self.is_queue_open()
+            && !self.inner.queue_closing.load(Ordering::SeqCst)
+            && self.inner.queue_ready.load(Ordering::SeqCst)
+        {
+            self.mark_queue_inactive(q_win);
+            self.schedule_queue_suspend(app, gen, QUEUE_CLOSE_SUSPEND_DELAY);
+        }
+        true
+    }
+
+    fn mini_window_physical_rect(&self, mini_win: &WebviewWindow, scale: f64) -> (i32, i32, i32) {
+        let fallback_w = || ((self.saved_mini_pill_width() + MINI_PAD_X * 2.0) * scale).round() as i32;
+        #[cfg(windows)]
+        {
+            mini_win
+                .hwnd()
+                .ok()
+                .and_then(get_hwnd_rect)
+                .map(|(x, y, w, _)| (x, y, w))
+                .unwrap_or_else(|| (0, 0, fallback_w()))
+        }
+        #[cfg(not(windows))]
+        {
+            let pos = mini_win
+                .outer_position()
+                .unwrap_or(PhysicalPosition::new(0, 0));
+            let w = mini_win
+                .outer_size()
+                .map(|s| s.width as i32)
+                .unwrap_or_else(fallback_w);
+            (pos.x, pos.y, w)
+        }
+    }
+
+    fn clear_queue_runtime_state(&self, app: &AppHandle, bump_op_gen: bool) -> bool {
+        let was_open = self.inner.queue_open.swap(false, Ordering::SeqCst);
+        self.inner.queue_closing.store(false, Ordering::SeqCst);
+        self.inner.queue_ready.store(false, Ordering::SeqCst);
+        self.inner.queue_suspended.store(false, Ordering::SeqCst);
+        self.inner.queue_hwnd.store(0, Ordering::SeqCst);
+        if bump_op_gen {
+            self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst);
+        self.detach_queue_backdrop(app);
+        was_open
+    }
+
+    fn emit_queue_closed_to_pill(&self, app: &AppHandle, side: QueueSide) {
+        let _ = app.emit_to(
+            MINI_WINDOW_LABEL,
+            MINI_QUEUE_STATE_EVENT,
+            MiniQueueEvent {
+                open: false,
+                side,
+                reduced_motion: true,
+            },
+        );
+    }
+
     fn build_queue_window(&self, app: &AppHandle, gen: u64) -> tauri::Result<WebviewWindow> {
         let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) else {
             return Err(tauri::Error::AssetNotFound(MINI_WINDOW_LABEL.into()));
@@ -1178,63 +1233,24 @@ impl WindowModeController {
         }
 
         let scale = self.set_mini_scale(mini_win.scale_factor().unwrap_or(1.0));
-        let (mx, my, mw) = {
-            #[cfg(windows)]
-            {
-                mini_win
-                    .hwnd()
-                    .ok()
-                    .and_then(get_hwnd_rect)
-                    .map(|(x, y, w, _)| (x, y, w))
-                    .unwrap_or_else(|| {
-                        let w = ((self.saved_mini_pill_width() + MINI_PAD_X * 2.0) * scale).round()
-                            as i32;
-                        (0, 0, w)
-                    })
-            }
-            #[cfg(not(windows))]
-            {
-                let pos = mini_win.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
-                let w = mini_win
-                    .outer_size()
-                    .map(|s| s.width as i32)
-                    .unwrap_or(((self.saved_mini_pill_width() + MINI_PAD_X * 2.0) * scale).round() as i32);
-                (pos.x, pos.y, w)
-            }
-        };
+        let (mx, my, mw) = self.mini_window_physical_rect(&mini_win, scale);
         let pill_w = clamp_mini_pill_width((mw as f64) / scale - MINI_PAD_X * 2.0);
         let (wa_top, wa_bottom) = self.resolve_work_area_y(&mini_win, mx, my, mw, scale);
         let (init_side, init_q_y) = compute_queue_placement(my, scale, wa_top, wa_bottom, None);
 
-        let mut builder = WebviewWindowBuilder::new(
+        let builder = transparent_mini_window_builder(
             app,
             MINI_QUEUE_WINDOW_LABEL,
-            WebviewUrl::App("mini-queue.html".into()),
+            "mini-queue.html",
+            "/mini-queue.html",
+            pill_w + MINI_QUEUE_PAD_X * 2.0,
+            MINI_QUEUE_WINDOW_HEIGHT,
+            true,
         )
-        .title("MeloDesk")
-        .inner_size(pill_w + MINI_QUEUE_PAD_X * 2.0, MINI_QUEUE_WINDOW_HEIGHT)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .resizable(false)
-        .minimizable(false)
-        .maximizable(false)
-        .skip_taskbar(true)
-        .always_on_top(true)
-        .focused(false)
-        .visible(false)
-        .disable_drag_drop_handler()
-        .devtools(cfg!(debug_assertions))
-        .on_navigation(|url| crate::is_allowed_app_page_url(url, "/mini-queue.html"));
+        .focused(false);
 
         #[cfg(windows)]
-        let mini_queue_browser_args = crate::shared_webview_browser_args();
-        #[cfg(windows)]
-        {
-            builder = builder.additional_browser_args(&mini_queue_browser_args);
-            builder = builder.no_redirection_bitmap(true);
-            builder = builder.owner(&mini_win)?;
-        }
+        let builder = builder.owner(&mini_win)?;
 
         let q_win = builder.build()?;
 
@@ -1283,23 +1299,9 @@ impl WindowModeController {
                 if q_hwnd_raw == 0
                     || ctrl_ev.inner.queue_hwnd.load(Ordering::SeqCst) == q_hwnd_raw =>
             {
-                ctrl_ev.inner.queue_hwnd.store(0, Ordering::SeqCst);
-                ctrl_ev.inner.queue_ready.store(false, Ordering::SeqCst);
-                ctrl_ev.inner.queue_suspended.store(false, Ordering::SeqCst);
-                ctrl_ev.inner.queue_closing.store(false, Ordering::SeqCst);
-                ctrl_ev.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst);
-                ctrl_ev.detach_queue_backdrop(&app_ev);
-                if ctrl_ev.inner.queue_open.swap(false, Ordering::SeqCst) {
-                    let side = ctrl_ev.queue_side();
-                    let _ = app_ev.emit_to(
-                        MINI_WINDOW_LABEL,
-                        MINI_QUEUE_STATE_EVENT,
-                        MiniQueueEvent {
-                            open: false,
-                            side,
-                            reduced_motion: true,
-                        },
-                    );
+                let side = ctrl_ev.queue_side();
+                if ctrl_ev.clear_queue_runtime_state(&app_ev, false) {
+                    ctrl_ev.emit_queue_closed_to_pill(&app_ev, side);
                 }
             }
             _ => {}
@@ -1313,29 +1315,13 @@ impl WindowModeController {
         if self.inner.mini_gen.load(Ordering::SeqCst) != gen {
             return;
         }
-        let was_open = self.inner.queue_open.swap(false, Ordering::SeqCst);
         let side = self.queue_side();
-        self.inner.queue_closing.store(false, Ordering::SeqCst);
-        self.inner.queue_ready.store(false, Ordering::SeqCst);
-        self.inner.queue_suspended.store(false, Ordering::SeqCst);
-        self.inner.queue_hwnd.store(0, Ordering::SeqCst);
-        self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
-        self.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst);
-        self.detach_queue_backdrop(app);
-
+        let was_open = self.clear_queue_runtime_state(app, true);
         if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
             let _ = q_win.destroy();
         }
         if was_open {
-            let _ = app.emit_to(
-                MINI_WINDOW_LABEL,
-                MINI_QUEUE_STATE_EVENT,
-                MiniQueueEvent {
-                    open: false,
-                    side,
-                    reduced_motion: true,
-                },
-            );
+            self.emit_queue_closed_to_pill(app, side);
         }
         if self.is_mini() {
             let ctrl = self.clone();
@@ -1349,175 +1335,74 @@ impl WindowModeController {
         }
     }
 
+    fn can_suspend_queue(&self, gen: u64, sgen: u64) -> bool {
+        self.inner.queue_suspend_gen.load(Ordering::SeqCst) == sgen
+            && self.inner.mini_gen.load(Ordering::SeqCst) == gen
+            && self.is_mini()
+            && !self.is_queue_open()
+            && !self.inner.queue_closing.load(Ordering::SeqCst)
+            && self.inner.queue_ready.load(Ordering::SeqCst)
+    }
+
     fn schedule_queue_suspend(&self, app: &AppHandle, gen: u64, delay: Duration) {
         let sgen = self.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctrl = self.clone();
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(delay).await;
-            if ctrl.inner.queue_suspend_gen.load(Ordering::SeqCst) != sgen
-                || ctrl.inner.mini_gen.load(Ordering::SeqCst) != gen
-                || !ctrl.is_mini()
-                || ctrl.is_queue_open()
-                || ctrl.inner.queue_closing.load(Ordering::SeqCst)
-                || !ctrl.inner.queue_ready.load(Ordering::SeqCst)
-            {
+            if !ctrl.can_suspend_queue(gen, sgen) {
                 return;
             }
             if let Some(q_win) = app_clone.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-                ctrl.try_suspend_queue_webview(&app_clone, &q_win, gen);
+                ctrl.try_suspend_queue_webview(&app_clone, &q_win, gen, sgen);
             }
         });
     }
 
-    #[cfg(windows)]
     fn mark_queue_inactive(&self, win: &WebviewWindow) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-        };
-        use windows_core::Interface;
-
         let ctrl = self.clone();
-        let _ = win.with_webview(move |wv| unsafe {
-            if ctrl.is_queue_open() || ctrl.inner.queue_closing.load(Ordering::SeqCst) {
-                return;
-            }
-            let controller = wv.controller();
-            let _ = controller.SetIsVisible(false);
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                    let _ = core19
-                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-                }
-            }
+        crate::suspend::mark_webview_inactive_if(win, move || {
+            !ctrl.is_queue_open() && !ctrl.inner.queue_closing.load(Ordering::SeqCst)
         });
     }
 
-    #[cfg(not(windows))]
-    fn mark_queue_inactive(&self, _win: &WebviewWindow) {}
-
-    #[cfg(windows)]
-    fn try_suspend_queue_webview(&self, app: &AppHandle, win: &WebviewWindow, gen: u64) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        };
-        use webview2_com::TrySuspendCompletedHandler;
-        use windows_core::Interface;
-
-        let ctrl = self.clone();
+    fn try_suspend_queue_webview(&self, app: &AppHandle, win: &WebviewWindow, gen: u64, sgen: u64) {
+        let ctrl_can = self.clone();
+        let ctrl_resume = self.clone();
+        let ctrl_stale = self.clone();
         let app_cb = app.clone();
-        let _ = win.with_webview(move |wv| unsafe {
-            if ctrl.is_queue_open()
-                || ctrl.inner.queue_closing.load(Ordering::SeqCst)
-                || ctrl.inner.mini_gen.load(Ordering::SeqCst) != gen
-                || !ctrl.is_mini()
-            {
-                return;
-            }
-            let controller = wv.controller();
-            let _ = controller.SetIsVisible(false);
-            let Ok(core) = controller.CoreWebView2() else {
-                return;
-            };
-            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                let _ =
-                    core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-            }
-            let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
-                return;
-            };
-            let ctrl_cb = ctrl.clone();
-            let controller_cb = controller.clone();
-            let core3_cb = core3.clone();
-            let core_cb = core.clone();
-            let app_for_cb = app_cb.clone();
-            let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, is_successful| {
-                if hr.is_ok() && is_successful {
-                    if !ctrl_cb.is_queue_open()
-                        && !ctrl_cb.inner.queue_closing.load(Ordering::SeqCst)
-                        && ctrl_cb.inner.mini_gen.load(Ordering::SeqCst) == gen
-                        && ctrl_cb.is_mini()
-                    {
-                        ctrl_cb.inner.queue_suspended.store(true, Ordering::SeqCst);
-                        log::debug!("Mini-queue WebView2 suspended for low idle RAM");
-                    } else if ctrl_cb.inner.mini_gen.load(Ordering::SeqCst) == gen
-                        && ctrl_cb.is_mini()
-                    {
-                        // User opened queue while TrySuspend was in flight — resume immediately!
-                        let _ = core3_cb.Resume();
-                        if let Ok(core19) = core_cb.cast::<ICoreWebView2_19>() {
-                            let _ = core19.SetMemoryUsageTargetLevel(
-                                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-                            );
-                        }
-                        let _ = controller_cb.SetIsVisible(true);
-                        ctrl_cb.inner.queue_suspended.store(false, Ordering::SeqCst);
-                        if ctrl_cb.is_queue_open()
-                            && !ctrl_cb.inner.queue_animate_acked.load(Ordering::SeqCst)
-                        {
-                            let side = ctrl_cb.queue_side();
-                            ctrl_cb.push_player_snapshot_to_queue(&app_for_cb);
-                            let _ = app_for_cb.emit_to(
-                                MINI_QUEUE_WINDOW_LABEL,
-                                MINI_QUEUE_STATE_EVENT,
-                                MiniQueueEvent {
-                                    open: true,
-                                    side,
-                                    reduced_motion: false,
-                                },
-                            );
-                        }
-                    }
+        crate::suspend::try_suspend_webview_guarded(
+            win,
+            Arc::clone(&self.inner.queue_suspended),
+            move || ctrl_can.can_suspend_queue(gen, sgen),
+            move || ctrl_resume.inner.mini_gen.load(Ordering::SeqCst) == gen && ctrl_resume.is_mini(),
+            || log::debug!("Mini-queue WebView2 suspended for low idle RAM"),
+            move || {
+                if ctrl_stale.is_queue_open()
+                    && !ctrl_stale.inner.queue_animate_acked.load(Ordering::SeqCst)
+                {
+                    ctrl_stale.emit_queue_open_refresh(&app_cb, false);
                 }
-                Ok(())
-            }));
-            let _ = core3.TrySuspend(&handler);
-        });
+            },
+        );
     }
 
-    #[cfg(not(windows))]
-    fn try_suspend_queue_webview(&self, _app: &AppHandle, _win: &WebviewWindow, _gen: u64) {}
-
-    #[cfg(windows)]
     async fn resume_queue_webview_sync(&self, win: &WebviewWindow) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        };
-        use windows_core::Interface;
-
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let tx = Mutex::new(Some(tx));
-        let ctrl = self.clone();
-        if win
-            .with_webview(move |wv| unsafe {
-                let controller = wv.controller();
-                if let Ok(core) = controller.CoreWebView2() {
-                    if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                        let _ = core3.Resume();
-                    }
-                    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                        let _ = core19.SetMemoryUsageTargetLevel(
-                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-                        );
-                    }
-                }
-                let _ = controller.SetIsVisible(true);
-                let _ = controller.NotifyParentWindowPositionChanged();
-                ctrl.inner.queue_suspended.store(false, Ordering::SeqCst);
-                if let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if crate::suspend::resume_webview_with(
+            win,
+            Arc::clone(&self.inner.queue_suspended),
+            true,
+            false,
+            move || {
+                if let Some(sender) = lock_unpoison(&tx).take() {
                     let _ = sender.send(());
                 }
-            })
-            .is_ok()
-        {
+            },
+        ) {
             let _ = tokio::time::timeout(Duration::from_millis(250), rx).await;
         }
-    }
-
-    #[cfg(not(windows))]
-    async fn resume_queue_webview_sync(&self, _win: &WebviewWindow) {
-        self.inner.queue_suspended.store(false, Ordering::SeqCst);
     }
 
     /// Starts a native ~120Hz Win32 horizontal edge resize loop while the left mouse button is held.
@@ -1532,16 +1417,14 @@ impl WindowModeController {
         if !self.is_mini() || self.inner.resizing.swap(true, Ordering::SeqCst) {
             return;
         }
+        let resizing_guard = AtomicFlagGuard(Arc::clone(&self.inner.resizing));
         let Some(win) = app.get_webview_window(MINI_WINDOW_LABEL) else {
-            self.inner.resizing.store(false, Ordering::SeqCst);
             return;
         };
         let Ok(hwnd) = win.hwnd() else {
-            self.inner.resizing.store(false, Ordering::SeqCst);
             return;
         };
         let Some((start_x, _start_y, start_w, _start_h)) = get_hwnd_rect(hwnd) else {
-            self.inner.resizing.store(false, Ordering::SeqCst);
             return;
         };
         let start_cursor_x = unsafe {
@@ -1549,7 +1432,6 @@ impl WindowModeController {
             if GetCursorPos(&mut pt).is_ok() {
                 pt.x
             } else {
-                self.inner.resizing.store(false, Ordering::SeqCst);
                 return;
             }
         };
@@ -1563,6 +1445,7 @@ impl WindowModeController {
         let app_clone = app.clone();
 
         tauri::async_runtime::spawn(async move {
+            let _resizing_guard = resizing_guard;
             let mut last_x = start_x;
             let mut last_w = start_w;
             loop {
@@ -1638,7 +1521,7 @@ impl WindowModeController {
                 }
                 tokio::time::sleep(Duration::from_millis(8)).await;
             }
-            ctrl.inner.resizing.store(false, Ordering::SeqCst);
+            drop(_resizing_guard);
             if let Some(w) = app_clone.get_webview_window(MINI_WINDOW_LABEL) {
                 ctrl.capture_mini_position_and_width(&w);
                 ctrl.schedule_persist();
@@ -1676,13 +1559,14 @@ impl WindowModeController {
         if self.is_mini() {
             if let Some(win) = app.get_webview_window(MINI_WINDOW_LABEL) {
                 let _ = win.show();
-                raise_topmost(&win);
+                crate::suspend::raise_window_topmost(&win, false);
             }
             return true;
         }
         if self.inner.building.swap(true, Ordering::SeqCst) {
             return self.is_mini();
         }
+        let _building_guard = AtomicFlagGuard(Arc::clone(&self.inner.building));
 
         let pill_width = self.saved_mini_pill_width();
 
@@ -1750,7 +1634,7 @@ impl WindowModeController {
         })
         .await;
 
-        self.inner.building.store(false, Ordering::SeqCst);
+        drop(_building_guard);
 
         match built {
             Ok(Ok(())) => {
@@ -1772,19 +1656,25 @@ impl WindowModeController {
             }
             Ok(Err(err)) => {
                 log::warn!("Failed to create transparent mini-player window: {err}");
-                self.inner.mini.store(false, Ordering::SeqCst);
-                let _ = app.emit_to("main", "window:miniMode", false);
-                suspend.show_and_resume(app, Some(player_for_build));
-                false
+                self.rollback_failed_mini_enter(app, suspend, player_for_build)
             }
             Err(err) => {
                 log::warn!("Mini-player build task failed: {err}");
-                self.inner.mini.store(false, Ordering::SeqCst);
-                let _ = app.emit_to("main", "window:miniMode", false);
-                suspend.show_and_resume(app, Some(player_for_build));
-                false
+                self.rollback_failed_mini_enter(app, suspend, player_for_build)
             }
         }
+    }
+
+    fn rollback_failed_mini_enter(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        player_state: crate::models::PlayerState,
+    ) -> bool {
+        self.inner.mini.store(false, Ordering::SeqCst);
+        let _ = app.emit_to("main", "window:miniMode", false);
+        suspend.show_and_resume(app, Some(player_state));
+        false
     }
 
     fn build_mini_window(
@@ -1796,35 +1686,15 @@ impl WindowModeController {
         suspend: &SuspendController,
     ) -> tauri::Result<()> {
         let initial_win_width = pill_width + MINI_PAD_X * 2.0;
-        let mut builder = WebviewWindowBuilder::new(
+        let mut builder = transparent_mini_window_builder(
             app,
             MINI_WINDOW_LABEL,
-            WebviewUrl::App("mini.html".into()),
-        )
-        .title("MeloDesk")
-        .inner_size(initial_win_width, MINI_WINDOW_HEIGHT)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .resizable(false)
-        .minimizable(false)
-        .maximizable(false)
-        .skip_taskbar(false)
-        .always_on_top(true)
-        .visible(false)
-        .disable_drag_drop_handler()
-        .devtools(cfg!(debug_assertions))
-        .on_navigation(|url| crate::is_allowed_app_page_url(url, "/mini.html"));
-
-        #[cfg(windows)]
-        let mini_browser_args = crate::shared_webview_browser_args();
-        #[cfg(windows)]
-        {
-            builder = builder.additional_browser_args(&mini_browser_args);
-            // WS_EX_NOREDIRECTIONBITMAP is required by Windows.UI.Composition HostBackdropBrush
-            // so DWM composites the rounded Gaussian blur visuals underneath WebView2 cleanly.
-            builder = builder.no_redirection_bitmap(true);
-        }
+            "mini.html",
+            "/mini.html",
+            initial_win_width,
+            MINI_WINDOW_HEIGHT,
+            false,
+        );
 
         if let Some(icon) = app.default_window_icon().cloned() {
             builder = builder.icon(icon)?;
@@ -1834,8 +1704,7 @@ impl WindowModeController {
 
         if let Some((tx, ty)) = target_pos {
             let _ = mini_win.set_position(PhysicalPosition::new(tx, ty));
-            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut s) = *guard {
+            if let Some(ref mut s) = *lock_unpoison(&self.inner.state) {
                 s.mini_x = Some(tx);
                 s.mini_y = Some(ty);
                 s.mini_width = Some(pill_width as u32);
@@ -1927,6 +1796,20 @@ impl WindowModeController {
     }
 
     #[cfg(windows)]
+    fn run_on_main_sync(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if app
+            .run_on_main_thread(move || {
+                f();
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
+    #[cfg(windows)]
     fn attach_pill_backdrop(
         &self,
         app: &AppHandle,
@@ -1941,44 +1824,25 @@ impl WindowModeController {
         let scale = self.set_mini_scale(win.scale_factor().unwrap_or(1.0));
         let ctrl = self.clone();
         let win_clone = win.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
-        if app
-            .run_on_main_thread(move || {
-                let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut core::ffi::c_void);
-                let still_valid = ctrl.inner.mini_gen.load(Ordering::SeqCst) == gen
-                    && ctrl.is_mini()
-                    && unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool()
-                    };
-                if !still_valid {
-                    ctrl.inner.backdrop_pending.store(false, Ordering::SeqCst);
-                    let _ = tx.send(false);
-                    return;
-                }
-                let active =
-                    crate::mini_backdrop::attach_pill_on_ui_thread(hwnd, pill_width, scale);
-                ctrl.inner.native_blur.store(active, Ordering::SeqCst);
+        Self::run_on_main_sync(app, move || {
+            let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut core::ffi::c_void);
+            let still_valid = ctrl.inner.mini_gen.load(Ordering::SeqCst) == gen
+                && ctrl.is_mini()
+                && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() };
+            if !still_valid {
                 ctrl.inner.backdrop_pending.store(false, Ordering::SeqCst);
-                *ctrl
-                    .inner
-                    .pill_backdrop_target
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    active.then(|| BackdropDims::new(pill_width, scale));
-                *ctrl
-                    .inner
-                    .queue_backdrop_target
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                if active {
-                    let _ = win_clone.eval("document.documentElement.dataset.nativeBlur = '';");
-                }
-                let _ = tx.send(active);
-            })
-            .is_ok()
-        {
-            let _ = rx.recv_timeout(Duration::from_secs(2));
-        }
+                return;
+            }
+            let active = crate::mini_backdrop::attach_pill_on_ui_thread(hwnd, pill_width, scale);
+            ctrl.inner.native_blur.store(active, Ordering::SeqCst);
+            ctrl.inner.backdrop_pending.store(false, Ordering::SeqCst);
+            *lock_unpoison(&ctrl.inner.pill_backdrop_target) =
+                active.then(|| BackdropDims::new(pill_width, scale));
+            *lock_unpoison(&ctrl.inner.queue_backdrop_target) = None;
+            if active {
+                let _ = win_clone.eval("document.documentElement.dataset.nativeBlur = '';");
+            }
+        });
     }
 
     #[cfg(windows)]
@@ -1999,66 +1863,42 @@ impl WindowModeController {
         let hwnd_raw = hwnd.0 as isize;
         let ctrl = self.clone();
         let win_clone = win.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
-        if app
-            .run_on_main_thread(move || {
-                let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut core::ffi::c_void);
-                let still_valid = ctrl.inner.mini_gen.load(Ordering::SeqCst) == gen
-                    && ctrl.is_mini()
-                    && ctrl.inner.native_blur.load(Ordering::SeqCst)
-                    && ctrl.inner.queue_hwnd.load(Ordering::SeqCst) == hwnd_raw
-                    && unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool()
-                    };
-                if !still_valid {
-                    let _ = tx.send(false);
-                    return;
-                }
-                let active =
-                    crate::mini_backdrop::attach_queue_on_ui_thread(hwnd, pill_width, scale);
-                if active {
-                    *ctrl
-                        .inner
-                        .queue_backdrop_target
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        Some(BackdropDims::new(pill_width, scale));
-                    let _ = win_clone.eval("document.documentElement.dataset.nativeBlur = '';");
-                }
-                let _ = tx.send(active);
-            })
-            .is_ok()
-        {
-            let _ = rx.recv_timeout(Duration::from_secs(2));
+        Self::run_on_main_sync(app, move || {
+            let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut core::ffi::c_void);
+            let still_valid = ctrl.inner.mini_gen.load(Ordering::SeqCst) == gen
+                && ctrl.is_mini()
+                && ctrl.inner.native_blur.load(Ordering::SeqCst)
+                && ctrl.inner.queue_hwnd.load(Ordering::SeqCst) == hwnd_raw
+                && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() };
+            if !still_valid {
+                return;
+            }
+            if crate::mini_backdrop::attach_queue_on_ui_thread(hwnd, pill_width, scale) {
+                *lock_unpoison(&ctrl.inner.queue_backdrop_target) =
+                    Some(BackdropDims::new(pill_width, scale));
+                let _ = win_clone.eval("document.documentElement.dataset.nativeBlur = '';");
+            }
+        });
+    }
+
+    #[cfg(any(windows, test))]
+    fn record_backdrop_sync(slot: &Mutex<Option<BackdropDims>>, next: BackdropDims) -> bool {
+        let mut target = lock_unpoison(slot);
+        if *target == Some(next) {
+            return false;
         }
+        *target = Some(next);
+        true
     }
 
     #[cfg(any(windows, test))]
     fn record_pill_backdrop_sync(&self, next: BackdropDims) -> bool {
-        let mut target = self
-            .inner
-            .pill_backdrop_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *target == Some(next) {
-            return false;
-        }
-        *target = Some(next);
-        true
+        Self::record_backdrop_sync(&self.inner.pill_backdrop_target, next)
     }
 
     #[cfg(any(windows, test))]
     fn record_queue_backdrop_sync(&self, next: BackdropDims) -> bool {
-        let mut target = self
-            .inner
-            .queue_backdrop_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *target == Some(next) {
-            return false;
-        }
-        *target = Some(next);
-        true
+        Self::record_backdrop_sync(&self.inner.queue_backdrop_target, next)
     }
 
     #[cfg(windows)]
@@ -2073,20 +1913,10 @@ impl WindowModeController {
                 if !ctrl.inner.native_blur.load(Ordering::SeqCst) {
                     return;
                 }
-                let pill_latest = *ctrl
-                    .inner
-                    .pill_backdrop_target
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let queue_latest = *ctrl
-                    .inner
-                    .queue_backdrop_target
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(p) = pill_latest {
+                if let Some(p) = *lock_unpoison(&ctrl.inner.pill_backdrop_target) {
                     crate::mini_backdrop::update_pill_on_ui_thread(p.pill_width(), p.scale());
                 }
-                if let Some(q) = queue_latest {
+                if let Some(q) = *lock_unpoison(&ctrl.inner.queue_backdrop_target) {
                     crate::mini_backdrop::update_queue_on_ui_thread(q.pill_width(), q.scale());
                 }
             })
@@ -2115,7 +1945,7 @@ impl WindowModeController {
     }
 
     #[cfg(not(windows))]
-    fn sync_queue_backdrop(&self, _app: &AppHandle, _pill_width: f64, _scale: f64) {}
+    fn sync_queue_backdrop(&self, _: &AppHandle, _: f64, _: f64) {}
 
     #[cfg(windows)]
     fn sync_both_backdrops(&self, app: &AppHandle, pill_width: f64, scale: f64) {
@@ -2136,7 +1966,7 @@ impl WindowModeController {
     }
 
     #[cfg(not(windows))]
-    fn sync_both_backdrops(&self, _app: &AppHandle, _pill_width: f64, _scale: f64) {}
+    fn sync_both_backdrops(&self, _: &AppHandle, _: f64, _: f64) {}
 
     #[cfg(windows)]
     fn animate_queue_backdrop(
@@ -2155,14 +1985,7 @@ impl WindowModeController {
     }
 
     #[cfg(not(windows))]
-    fn animate_queue_backdrop(
-        &self,
-        _app: &AppHandle,
-        _open: bool,
-        _side_up: bool,
-        _reduced_motion: bool,
-    ) {
-    }
+    fn animate_queue_backdrop(&self, _: &AppHandle, _: bool, _: bool, _: bool) {}
 
     #[cfg(windows)]
     fn hide_queue_backdrop(&self, app: &AppHandle) {
@@ -2175,44 +1998,32 @@ impl WindowModeController {
     }
 
     #[cfg(not(windows))]
-    fn hide_queue_backdrop(&self, _app: &AppHandle) {}
+    fn hide_queue_backdrop(&self, _: &AppHandle) {}
 
     #[cfg(windows)]
     fn detach_queue_backdrop(&self, app: &AppHandle) {
-        *self
-            .inner
-            .queue_backdrop_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *lock_unpoison(&self.inner.queue_backdrop_target) = None;
         let _ = app.run_on_main_thread(|| {
             crate::mini_backdrop::detach_queue_on_ui_thread();
         });
     }
 
     #[cfg(not(windows))]
-    fn detach_queue_backdrop(&self, _app: &AppHandle) {}
+    fn detach_queue_backdrop(&self, _: &AppHandle) {}
 
     #[cfg(windows)]
     fn detach_all_mini_backdrops(&self, app: &AppHandle) {
         self.inner.native_blur.store(false, Ordering::SeqCst);
         self.inner.backdrop_pending.store(false, Ordering::SeqCst);
-        *self
-            .inner
-            .pill_backdrop_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        *self
-            .inner
-            .queue_backdrop_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *lock_unpoison(&self.inner.pill_backdrop_target) = None;
+        *lock_unpoison(&self.inner.queue_backdrop_target) = None;
         let _ = app.run_on_main_thread(|| {
             crate::mini_backdrop::detach_all_on_ui_thread();
         });
     }
 
     #[cfg(not(windows))]
-    fn detach_all_mini_backdrops(&self, _app: &AppHandle) {}
+    fn detach_all_mini_backdrops(&self, _: &AppHandle) {}
 
     pub fn notify_mini_ready(&self, app: &AppHandle) {
         if !self.is_mini() {
@@ -2237,7 +2048,7 @@ impl WindowModeController {
             let _ = win.eval("document.documentElement.dataset.nativeBlur = '';");
         }
         let _ = win.show();
-        raise_topmost(&win);
+        crate::suspend::raise_window_topmost(&win, false);
         let _ = win.set_focus();
         let _ = win.emit("mini:reveal", ());
         #[cfg(windows)]
@@ -2249,13 +2060,7 @@ impl WindowModeController {
         self.schedule_queue_prewarm(app, gen);
     }
 
-    pub fn exit_mini_mode(
-        &self,
-        app: &AppHandle,
-        suspend: &SuspendController,
-        latest_state: Option<crate::models::PlayerState>,
-        restore_main: bool,
-    ) {
+    fn teardown_mini_windows(&self, app: &AppHandle) -> bool {
         let was_mini = self.inner.mini.swap(false, Ordering::SeqCst);
         self.inner.mini_ready.store(false, Ordering::SeqCst);
         self.inner.resizing.store(false, Ordering::SeqCst);
@@ -2271,6 +2076,17 @@ impl WindowModeController {
             self.persist_now();
             let _ = mini_win.destroy();
         }
+        was_mini
+    }
+
+    pub fn exit_mini_mode(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        latest_state: Option<crate::models::PlayerState>,
+        restore_main: bool,
+    ) {
+        let was_mini = self.teardown_mini_windows(app);
         if was_mini {
             let _ = app.emit_to("main", "window:miniMode", false);
         }
@@ -2293,20 +2109,7 @@ impl WindowModeController {
     }
 
     pub fn destroy_mini_only(&self, app: &AppHandle) {
-        self.inner.mini.store(false, Ordering::SeqCst);
-        self.inner.mini_ready.store(false, Ordering::SeqCst);
-        self.inner.resizing.store(false, Ordering::SeqCst);
-        self.inner.mini_gen.fetch_add(1, Ordering::SeqCst);
-        self.reset_queue_flags();
-        self.detach_all_mini_backdrops(app);
-        if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-            let _ = q_win.destroy();
-        }
-        if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
-            self.capture_mini_position_and_width(&mini_win);
-            self.persist_now();
-            let _ = mini_win.destroy();
-        }
+        let _ = self.teardown_mini_windows(app);
     }
 
     /// Single unified click-through tracker managing BOTH `mini-player` and `mini-queue` HWNDs
@@ -2448,20 +2251,13 @@ impl WindowModeController {
                 prev_queue_above = queue_above;
                 prev_scale_bits = scale_bits;
 
-                let scale = {
-                    let s = f64::from_bits(scale_bits);
-                    if s > 0.0 && s.is_finite() { s } else { 1.0 }
-                };
+                let scale = crate::suspend::sanitize_scale(f64::from_bits(scale_bits));
                 let win_w = ((rc.right - rc.left) as f64) / scale;
                 let win_h = ((rc.bottom - rc.top) as f64) / scale;
                 let lx = (cursor.x - rc.left) as f64 / scale;
                 let ly = (cursor.y - rc.top) as f64 / scale;
 
-                let mut near_window = (-MINI_NEAR_HALO_PX..=win_w + MINI_NEAR_HALO_PX).contains(&lx)
-                    && (-MINI_NEAR_HALO_PX..=win_h + MINI_NEAR_HALO_PX).contains(&ly);
-                let mut mid_window = near_window
-                    || ((-MINI_MID_HALO_PX..=win_w + MINI_MID_HALO_PX).contains(&lx)
-                        && (-MINI_MID_HALO_PX..=win_h + MINI_MID_HALO_PX).contains(&ly));
+                let (mut near_window, mut mid_window) = halo_membership(lx, ly, win_w, win_h);
 
                 let q_local = if let Some(qrc) = q_rc {
                     let qw = ((qrc.right - qrc.left) as f64) / scale;
@@ -2469,11 +2265,7 @@ impl WindowModeController {
                     let qlx = (cursor.x - qrc.left) as f64 / scale;
                     let qly = (cursor.y - qrc.top) as f64 / scale;
                     if queue_open {
-                        let q_near = (-MINI_NEAR_HALO_PX..=qw + MINI_NEAR_HALO_PX).contains(&qlx)
-                            && (-MINI_NEAR_HALO_PX..=qh + MINI_NEAR_HALO_PX).contains(&qly);
-                        let q_mid = q_near
-                            || ((-MINI_MID_HALO_PX..=qw + MINI_MID_HALO_PX).contains(&qlx)
-                                && (-MINI_MID_HALO_PX..=qh + MINI_MID_HALO_PX).contains(&qly));
+                        let (q_near, q_mid) = halo_membership(qlx, qly, qw, qh);
                         near_window |= q_near;
                         mid_window |= q_mid;
                     }
@@ -2565,38 +2357,63 @@ impl WindowModeController {
     }
 }
 
+fn transparent_mini_window_builder<'a>(
+    app: &'a AppHandle,
+    label: &str,
+    html_file: &str,
+    allowed_path: &'static str,
+    width: f64,
+    height: f64,
+    skip_taskbar: bool,
+) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(html_file.into()))
+        .title("MeloDesk")
+        .inner_size(width, height)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
+        .skip_taskbar(skip_taskbar)
+        .always_on_top(true)
+        .visible(false)
+        .disable_drag_drop_handler()
+        .devtools(cfg!(debug_assertions))
+        .on_navigation(move |url| crate::is_allowed_app_page_url(url, allowed_path));
+
+    #[cfg(windows)]
+    {
+        // WS_EX_NOREDIRECTIONBITMAP is required by Windows.UI.Composition HostBackdropBrush
+        // so DWM composites the rounded Gaussian blur visuals underneath WebView2 cleanly.
+        let args = crate::shared_webview_browser_args();
+        builder
+            .additional_browser_args(&args)
+            .no_redirection_bitmap(true)
+    }
+    #[cfg(not(windows))]
+    {
+        builder
+    }
+}
+
+#[cfg(windows)]
+#[inline]
+fn halo_membership(x: f64, y: f64, w: f64, h: f64) -> (bool, bool) {
+    let near = (-MINI_NEAR_HALO_PX..=w + MINI_NEAR_HALO_PX).contains(&x)
+        && (-MINI_NEAR_HALO_PX..=h + MINI_NEAR_HALO_PX).contains(&y);
+    let mid = near
+        || ((-MINI_MID_HALO_PX..=w + MINI_MID_HALO_PX).contains(&x)
+            && (-MINI_MID_HALO_PX..=h + MINI_MID_HALO_PX).contains(&y));
+    (near, mid)
+}
+
 #[cfg(windows)]
 fn work_area_y_for_mini_rect(x: i32, y: i32, w: i32, scale: f64) -> Option<(i32, i32)> {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-
-    let s = if scale > 0.0 && scale.is_finite() {
-        scale
-    } else {
-        1.0
-    };
-    let pill_cx = x + w / 2;
-    let pill_cy = y + ((MINI_PAD_TOP + MINI_PILL_HEIGHT * 0.5) * s).round() as i32;
-    unsafe {
-        let monitor = MonitorFromPoint(
-            POINT {
-                x: pill_cx,
-                y: pill_cy,
-            },
-            MONITOR_DEFAULTTONEAREST,
-        );
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            Some((info.rcWork.top, info.rcWork.bottom))
-        } else {
-            None
-        }
-    }
+    let s = crate::suspend::sanitize_scale(scale);
+    let pill_cx = x.saturating_add(w / 2);
+    let pill_cy = y.saturating_add(((MINI_PAD_TOP + MINI_PILL_HEIGHT * 0.5) * s).round() as i32);
+    crate::suspend::monitor_work_area_for_point(pill_cx, pill_cy).map(|(_, top, _, bottom)| (top, bottom))
 }
 
 #[cfg(windows)]
@@ -2738,107 +2555,13 @@ fn set_hwnd_click_through(hwnd: windows::Win32::Foundation::HWND, ignore: bool) 
 }
 
 #[cfg(windows)]
-fn raise_topmost(win: &WebviewWindow) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    };
-
-    if let Ok(hwnd) = win.hwnd() {
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn raise_topmost(_win: &WebviewWindow) {}
-
-#[cfg(windows)]
-fn configure_mini_webview_common(
-    win: &WebviewWindow,
-    allowed_path: &'static str,
-    on_process_failed: impl Fn() + Send + Sync + 'static,
-) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2Controller2, ICoreWebView2NavigationStartingEventArgs,
-        ICoreWebView2NewWindowRequestedEventArgs, COREWEBVIEW2_COLOR,
-    };
-    use webview2_com::{
-        NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    };
-    use windows_core::{Interface, PWSTR};
-
-    let _ = win.with_webview(move |wv| unsafe {
-        let controller = wv.controller();
-        if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
-            let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                A: 0,
-                R: 0,
-                G: 0,
-                B: 0,
-            });
-        }
-        let Ok(core) = controller.CoreWebView2() else {
-            return;
-        };
-        crate::suspend::harden_core_webview2(&core);
-        let mut nt = 0i64;
-        let _ = core.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(
-                move |_, args: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
-                    if let Some(args) = args {
-                        let _ = args.SetHandled(true);
-                    }
-                    Ok(())
-                },
-            )),
-            &mut nt,
-        );
-        let mut nav_token = 0i64;
-        let _ = core.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(
-                move |_, args: Option<ICoreWebView2NavigationStartingEventArgs>| {
-                    if let Some(args) = args {
-                        let mut uri_ptr = PWSTR::null();
-                        if args.Uri(&mut uri_ptr).is_ok() {
-                            let uri = webview2_com::take_pwstr(uri_ptr);
-                            if !crate::is_allowed_app_page_navigation(&uri, allowed_path) {
-                                let _ = args.SetCancel(true);
-                            }
-                        }
-                    }
-                    Ok(())
-                },
-            )),
-            &mut nav_token,
-        );
-        let mut pf_token = 0i64;
-        let _ = core.add_ProcessFailed(
-            &ProcessFailedEventHandler::create(Box::new(move |_, _| {
-                on_process_failed();
-                Ok(())
-            })),
-            &mut pf_token,
-        );
-    });
-}
-
-#[cfg(windows)]
 fn configure_mini_webview(
     win: &WebviewWindow,
     ctrl: WindowModeController,
     app: AppHandle,
     suspend: SuspendController,
 ) {
-    configure_mini_webview_common(win, "/mini.html", move || {
+    crate::suspend::configure_transparent_app_webview(win, "/mini.html", move || {
         let latest = app
             .try_state::<crate::ipc::AppState>()
             .map(|s| s.player.state());
@@ -2853,9 +2576,143 @@ fn configure_mini_queue_webview(
     app: AppHandle,
     gen: u64,
 ) {
-    configure_mini_webview_common(win, "/mini-queue.html", move || {
+    crate::suspend::configure_transparent_app_webview(win, "/mini-queue.html", move || {
         ctrl.on_queue_process_failed(&app, gen);
     });
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn point_in_rounded_rect(
+        x: f64,
+        y: f64,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+        radius: f64,
+    ) -> bool {
+        super::point_in_rounded_rect(x, y, left, top, right, bottom, radius)
+    }
+
+    pub(crate) fn point_in_pill_interactive_zone(
+        x: f64,
+        y: f64,
+        win_w: f64,
+        queue_open: bool,
+        queue_side_up: bool,
+    ) -> bool {
+        super::point_in_pill_interactive_zone(x, y, win_w, queue_open, queue_side_up)
+    }
+
+    pub(crate) fn point_in_queue_card(x: f64, y: f64, win_w: f64) -> bool {
+        super::point_in_queue_card(x, y, win_w)
+    }
+
+    pub(crate) fn test_moved_preserves_width(
+        init_w: u32,
+        new_x: i32,
+        new_y: i32,
+    ) -> Option<(Option<i32>, Option<i32>, Option<u32>)> {
+        let ctrl = WindowModeController::new(
+            Some(SavedWindowState {
+                x: 100,
+                y: 100,
+                width: 1280,
+                height: 800,
+                maximized: false,
+                mini_x: Some(200),
+                mini_y: Some(200),
+                mini_width: Some(init_w),
+            }),
+            None,
+        );
+        ctrl.capture_mini_moved_position(new_x, new_y);
+        ctrl.snapshot().map(|s| (s.mini_x, s.mini_y, s.mini_width))
+    }
+
+    /// BE-13 + BE-11: Tests `WindowModeController` queue suspend generation guard and RAII `building`/`resizing` flags.
+    pub(crate) fn test_queue_suspend_gen_and_raii(ops: &[u8]) -> Result<(), String> {
+        let ctrl = WindowModeController::new(None, None);
+        ctrl.inner.mini.store(true, Ordering::SeqCst);
+        ctrl.inner.queue_ready.store(true, Ordering::SeqCst);
+        let mut mini_gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut scheduled_for: Option<(u64, u64)> = Some((mini_gen, sgen));
+        let mut queue_open = false;
+
+        for &op in ops {
+            match op % 5 {
+                0 => {
+                    // Schedule a fresh suspend token while queue is closed
+                    queue_open = false;
+                    ctrl.inner.queue_open.store(false, Ordering::SeqCst);
+                    sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    scheduled_for = Some((mini_gen, sgen));
+                    if !ctrl.can_suspend_queue(mini_gen, sgen) {
+                        return Err("fresh queue suspend gen rejected while closed".into());
+                    }
+                }
+                1 => {
+                    // Concurrent set_queue_open(true) bumps queue_suspend_gen BEFORE setting queue_open!
+                    sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some((sg_m, sg_s)) = scheduled_for {
+                        if sg_s != sgen && ctrl.can_suspend_queue(sg_m, sg_s) {
+                            return Err("BE-13: stale queue suspend gen allowed after wakeup bump!".into());
+                        }
+                    }
+                }
+                2 => {
+                    queue_open = true;
+                    ctrl.inner.queue_open.store(true, Ordering::SeqCst);
+                    if let Some((sg_m, sg_s)) = scheduled_for {
+                        if ctrl.can_suspend_queue(sg_m, sg_s) {
+                            return Err("BE-13: queue suspend allowed while queue_open == true".into());
+                        }
+                    }
+                }
+                3 => {
+                    // Mini generation changes -> previous suspend token invalidated
+                    mini_gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some((sg_m, sg_s)) = scheduled_for {
+                        if sg_m != mini_gen && ctrl.can_suspend_queue(sg_m, sg_s) {
+                            return Err("BE-13: stale mini_gen allowed queue suspend".into());
+                        }
+                    }
+                }
+                _ => {
+                    // BE-11: RAII guard on building & resizing always resets on normal drop
+                    let _ = queue_open;
+                    if ctrl.inner.building.swap(true, Ordering::SeqCst) {
+                        return Err("BE-11: building flag already locked".into());
+                    }
+                    {
+                        let _g = AtomicFlagGuard(Arc::clone(&ctrl.inner.building));
+                    }
+                    if ctrl.inner.building.load(Ordering::SeqCst) {
+                        return Err("BE-11: building flag wedged after drop".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn test_atomic_flag_guard_unwind_safety() -> Result<(), String> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let f = Arc::clone(&flag);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            assert!(!f.swap(true, Ordering::SeqCst));
+            let _g = AtomicFlagGuard(f);
+            panic!("BE-11 unwind check");
+        }));
+        if flag.load(Ordering::SeqCst) {
+            return Err("BE-11: AtomicFlagGuard failed to release flag on panic unwind".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3163,5 +3020,74 @@ mod tests {
         assert_eq!(snap.mini_x, Some(1420));
         assert_eq!(snap.mini_y, Some(740));
         assert_eq!(snap.mini_width, Some(560));
+    }
+
+    #[test]
+    fn geometry_and_state_guards_handle_be12_counterexamples_without_panic() {
+        // 1. Float rounding edge case where `left + r > right - r` previously panicked in `.clamp()`.
+        assert!(point_in_rounded_rect(
+            0.5,
+            0.0,
+            -0.6 * f64::EPSILON,
+            -10.0,
+            1.0,
+            10.0,
+            10.0
+        ));
+        // Inverted, zero-width, negative-radius, and NaN rects never panic.
+        assert!(!point_in_rounded_rect(0.0, 0.0, 10.0, 0.0, 5.0, 10.0, 4.0));
+        assert!(!point_in_rounded_rect(f64::NAN, 0.0, 0.0, 0.0, 10.0, 10.0, 4.0));
+        assert!(point_in_rounded_rect(5.0, 5.0, 0.0, 0.0, 10.0, 10.0, -5.0));
+
+        // 2. Extreme i32 coordinates and huge/infinite DPI scales never overflow or panic.
+        let _ = compute_default_mini_position(-1920, 0, 1920, 520.0, f64::INFINITY);
+        let _ = compute_default_mini_position(i32::MAX, i32::MIN, i32::MAX, 520.0, 1e10);
+        let _ = compute_queue_placement(i32::MAX, 1e10, i32::MIN, i32::MAX, None);
+        let _ = compute_queue_placement(i32::MIN, f64::NAN, 0, 1040, Some(QueueSide::Up));
+
+        // 3. load_window_state rejects extreme main coordinates and sanitizes extreme mini coordinates.
+        let tmp_dir = std::env::temp_dir();
+        let bad_main = tmp_dir.join(format!("melodesk_be12_bad_{}.json", std::process::id()));
+        std::fs::write(
+            &bad_main,
+            r#"{"x":2147483600,"y":0,"width":1280,"height":800,"maximized":false}"#,
+        )
+        .unwrap();
+        assert!(load_window_state(&bad_main).is_none());
+        let _ = std::fs::remove_file(&bad_main);
+
+        let bad_mini = tmp_dir.join(format!("melodesk_be12_mini_{}.json", std::process::id()));
+        std::fs::write(
+            &bad_mini,
+            r#"{"x":100,"y":100,"width":1280,"height":800,"maximized":false,"miniX":2147483600,"miniY":-2147483648}"#,
+        )
+        .unwrap();
+        let loaded = load_window_state(&bad_mini).expect("valid main state should still load");
+        assert_eq!(loaded.mini_x, None);
+        assert_eq!(loaded.mini_y, None);
+        let _ = std::fs::remove_file(&bad_mini);
+    }
+
+    #[test]
+    fn queue_suspend_gen_and_raii_flag_guards_prevent_be13_and_be11_races() {
+        let ctrl = WindowModeController::new(None, None);
+        ctrl.inner.mini.store(true, Ordering::SeqCst);
+        ctrl.inner.queue_ready.store(true, Ordering::SeqCst);
+        let gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(ctrl.can_suspend_queue(gen, sgen));
+
+        // Simulate set_queue_open(true) bumping queue_suspend_gen BEFORE queue_open becomes true:
+        ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst);
+        assert!(!ctrl.is_queue_open());
+        assert!(!ctrl.can_suspend_queue(gen, sgen));
+
+        // BE-11 RAII guard always clears flag on early drop.
+        assert!(!ctrl.inner.building.swap(true, Ordering::SeqCst));
+        {
+            let _g = AtomicFlagGuard(Arc::clone(&ctrl.inner.building));
+            assert!(ctrl.inner.building.load(Ordering::SeqCst));
+        }
+        assert!(!ctrl.inner.building.load(Ordering::SeqCst));
     }
 }

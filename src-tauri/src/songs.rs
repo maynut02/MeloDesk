@@ -3,7 +3,7 @@ use crate::db::Database;
 use crate::error::AppResult;
 use crate::innertube::InnerTube;
 use crate::lyrics_store::{find_videos_with_lyrics, list_videos_with_lyrics, read_lyrics};
-use crate::models::{is_video_id, Song, SongSearchPage, SongSearchResult, Track};
+use crate::models::{is_video_id, Song, SongSearchPage, SongSearchResult, Track, TrackInfo};
 use crate::music_lyrics::fetch_music_lyrics;
 use crate::oembed::{fetch_video_meta, VideoMeta};
 use crate::search::SearchService;
@@ -13,6 +13,22 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 const TRACK_LOOKUPS_AT_ONCE: usize = 8;
+
+async fn fetch_meta_and_info(
+    cache: &LookupCache,
+    yt: &InnerTube,
+    video_id: &str,
+) -> Option<(VideoMeta, Option<TrackInfo>)> {
+    let (meta_res, info_res) = tokio::join!(
+        fetch_video_meta(yt.http(), cache, video_id),
+        fetch_track_info(yt, cache, video_id)
+    );
+    let meta = meta_res.unwrap_or(VideoMeta::Restricted);
+    if matches!(meta, VideoMeta::Missing) {
+        return None;
+    }
+    Some((meta, info_res.ok().flatten()))
+}
 
 pub async fn find_song(
     db: &Database,
@@ -28,9 +44,8 @@ pub async fn find_song(
     let stored_lyrics = read_lyrics(db, video_id)?;
     let should_offer = offer_lyrics && stored_lyrics.is_none();
 
-    let (meta_res, info_res, offered_res) = tokio::join!(
-        fetch_video_meta(yt.http(), cache, video_id),
-        fetch_track_info(yt, cache, video_id),
+    let (meta_info, offered_res) = tokio::join!(
+        fetch_meta_and_info(cache, yt, video_id),
         async {
             if should_offer {
                 fetch_music_lyrics(yt, cache, video_id).await.ok().flatten()
@@ -40,41 +55,35 @@ pub async fn find_song(
         }
     );
 
-    let meta = meta_res.unwrap_or(VideoMeta::Restricted);
-    if matches!(meta, VideoMeta::Missing) {
+    let Some((meta, info)) = meta_info else {
         return Ok(None);
-    }
-    let info = info_res.ok().flatten();
+    };
 
-    let mut song = match meta {
+    let (title, artist, artists, art_track) = match meta {
         VideoMeta::Found {
             title,
             author,
             art_track,
-        } => Song {
-            video_id: video_id.to_string(),
-            title,
-            artist: author.clone(),
-            artists: vec![author],
-            art_track: Some(art_track),
-            lines: Vec::new(),
-            lyrics_synced: true,
-            info: None,
-            lyrics_source: None,
-            music_lyrics: None,
-        },
-        _ => Song {
-            video_id: video_id.to_string(),
-            title: video_id.to_string(),
-            artist: "영상 정보를 불러올 수 없습니다".to_string(),
-            artists: Vec::new(),
-            art_track: Some(false),
-            lines: Vec::new(),
-            lyrics_synced: true,
-            info: None,
-            lyrics_source: None,
-            music_lyrics: None,
-        },
+        } => (title, author.clone(), vec![author], Some(art_track)),
+        _ => (
+            video_id.to_string(),
+            "영상 정보를 불러올 수 없습니다".to_string(),
+            Vec::new(),
+            Some(false),
+        ),
+    };
+
+    let mut song = Song {
+        video_id: video_id.to_string(),
+        title,
+        artist,
+        artists,
+        art_track,
+        lines: Vec::new(),
+        lyrics_synced: true,
+        info: None,
+        lyrics_source: None,
+        music_lyrics: None,
     };
 
     if let Some(info) = info {
@@ -127,15 +136,7 @@ pub async fn find_songs(
 }
 
 async fn find_track(cache: &LookupCache, yt: &InnerTube, video_id: &str) -> Option<Track> {
-    let (meta_res, info_res) = tokio::join!(
-        fetch_video_meta(yt.http(), cache, video_id),
-        fetch_track_info(yt, cache, video_id)
-    );
-    let meta = meta_res.unwrap_or(VideoMeta::Restricted);
-    if matches!(meta, VideoMeta::Missing) {
-        return None;
-    }
-    let info = info_res.ok().flatten();
+    let (meta, info) = fetch_meta_and_info(cache, yt, video_id).await?;
     let (found_title, found_author, found_art) = match meta {
         VideoMeta::Found {
             title,
@@ -155,11 +156,7 @@ async fn find_track(cache: &LookupCache, yt: &InnerTube, video_id: &str) -> Opti
             video_id: video_id.to_string(),
             title: info.title,
             artist,
-            duration_sec: if info.duration_sec > 0 {
-                Some(info.duration_sec)
-            } else {
-                None
-            },
+            duration_sec: (info.duration_sec > 0).then_some(info.duration_sec),
             art_track: Some(true),
             rank: None,
             rank_trend: None,
@@ -177,6 +174,8 @@ async fn find_track(cache: &LookupCache, yt: &InnerTube, video_id: &str) -> Opti
     })
 }
 
+/// Fetches track metadata for saved-lyrics songs using a sliding concurrency window of
+/// `TRACK_LOOKUPS_AT_ONCE` (eliminating fixed-chunk tail-latency barriers, B5).
 pub async fn find_songs_with_lyrics(
     db: &Database,
     cache: &Arc<LookupCache>,
@@ -184,22 +183,30 @@ pub async fn find_songs_with_lyrics(
     limit: usize,
 ) -> AppResult<Vec<Track>> {
     let video_ids = list_videos_with_lyrics(db, limit)?;
-    let mut tracks = Vec::with_capacity(video_ids.len());
-    for chunk in video_ids.chunks(TRACK_LOOKUPS_AT_ONCE) {
-        let mut set = JoinSet::new();
-        for (idx, id) in chunk.iter().enumerate() {
-            let cache_c = Arc::clone(cache);
-            let yt_c = Arc::clone(yt);
-            let vid = id.clone();
-            set.spawn(async move { (idx, find_track(&cache_c, &yt_c, &vid).await) });
+    let mut ordered: Vec<Option<Track>> = vec![None; video_ids.len()];
+    let mut set = JoinSet::new();
+    let mut iter = video_ids.into_iter().enumerate();
+
+    let spawn_next = |set: &mut JoinSet<(usize, Option<Track>)>, idx: usize, vid: String| {
+        let cache_c = Arc::clone(cache);
+        let yt_c = Arc::clone(yt);
+        set.spawn(async move { (idx, find_track(&cache_c, &yt_c, &vid).await) });
+    };
+
+    for _ in 0..TRACK_LOOKUPS_AT_ONCE {
+        if let Some((idx, vid)) = iter.next() {
+            spawn_next(&mut set, idx, vid);
         }
-        let mut ordered: Vec<Option<Track>> = vec![None; chunk.len()];
-        while let Some(res) = set.join_next().await {
-            if let Ok((idx, track)) = res {
-                ordered[idx] = track;
-            }
-        }
-        tracks.extend(ordered.into_iter().flatten());
     }
-    Ok(tracks)
+
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, track)) = res {
+            ordered[idx] = track;
+        }
+        if let Some((idx, vid)) = iter.next() {
+            spawn_next(&mut set, idx, vid);
+        }
+    }
+
+    Ok(ordered.into_iter().flatten().collect())
 }

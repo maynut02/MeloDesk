@@ -3,6 +3,7 @@ use crate::audio::airplay::{
     AirPlayCallbacks, AirPlayManager, AirPlayNowPlaying, AirPlayRemoteCommand, AirPlayState,
     AirPlayStatus, PcmPullFn, AIRPLAY_CHANNELS, AIRPLAY_SAMPLE_RATE, DEFAULT_AIRPLAY_LATENCY_MS,
 };
+use crate::audio::cipher;
 use crate::audio::eq::{clamp_eq_band_db, loudness_gain, GraphicEq, EQ_BAND_COUNT};
 use crate::audio::http_source::{HttpRangeMediaSource, SourceOpenError};
 use crate::audio::lock_unpoison;
@@ -32,6 +33,7 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
+use tokio::sync::watch;
 
 const ERR_CRASHED: &str = "재생이 중단되었습니다. 다시 재생해 주세요.";
 // UI interpolates position locally (`positionMs + (Date.now() - at)`), and all state transitions
@@ -70,6 +72,7 @@ pub struct AudioEngineCallbacks {
 
 /// Computes equal-power crossfade gains `(gain_a, gain_b)` for progress `t` in `[0.0, 1.0]`.
 /// Satisfies `gain_a^2 + gain_b^2 == 1.0` for constant perceived loudness with no center dip.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn equal_power_gains(t: f32) -> (f32, f32) {
     if !t.is_finite() || t <= 0.0 {
@@ -80,6 +83,77 @@ fn equal_power_gains(t: f32) -> (f32, f32) {
     }
     let (sin_a, cos_a) = (t * std::f32::consts::FRAC_PI_2).sin_cos();
     (cos_a.max(0.0), sin_a.max(0.0))
+}
+
+/// Complex-rotation equal-power crossfade stepper (B2): replaces per-frame `sin_cos()` with
+/// 4 scalar FLOPs, renormalizing exactly from `sin_cos()` every 4096 frames for zero drift.
+#[derive(Debug, Clone, Copy)]
+struct EqualPowerStepper {
+    cos_a: f64,
+    sin_a: f64,
+    cos_d: f64,
+    sin_d: f64,
+    since_renorm: u32,
+}
+
+impl EqualPowerStepper {
+    const IDLE: Self = Self {
+        cos_a: 1.0,
+        sin_a: 0.0,
+        cos_d: 1.0,
+        sin_d: 0.0,
+        since_renorm: 0,
+    };
+
+    #[inline]
+    fn start(total_frames: u64) -> Self {
+        let total = total_frames.max(1) as f64;
+        let (sin_d, cos_d) = (std::f64::consts::FRAC_PI_2 / total).sin_cos();
+        Self {
+            cos_a: 1.0,
+            sin_a: 0.0,
+            cos_d,
+            sin_d,
+            since_renorm: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn current(&self, pos: u64, total: u64) -> (f32, f32) {
+        if pos == 0 {
+            (1.0, 0.0)
+        } else if pos >= total {
+            (0.0, 1.0)
+        } else {
+            ((self.cos_a as f32).max(0.0), (self.sin_a as f32).max(0.0))
+        }
+    }
+
+    #[inline(always)]
+    fn next_gains(&mut self, pos: u64, total: u64) -> (f32, f32) {
+        let gains = self.current(pos, total);
+        let next_pos = pos.saturating_add(1);
+        if next_pos >= total {
+            self.cos_a = 0.0;
+            self.sin_a = 1.0;
+            self.since_renorm = 0;
+        } else {
+            self.since_renorm += 1;
+            if self.since_renorm >= 4096 {
+                self.since_renorm = 0;
+                let angle = (next_pos as f64 / total.max(1) as f64) * std::f64::consts::FRAC_PI_2;
+                let (s, c) = angle.sin_cos();
+                self.cos_a = c;
+                self.sin_a = s;
+            } else {
+                let nc = self.cos_a * self.cos_d - self.sin_a * self.sin_d;
+                let ns = self.sin_a * self.cos_d + self.cos_a * self.sin_d;
+                self.cos_a = nc;
+                self.sin_a = ns;
+            }
+        }
+        gains
+    }
 }
 
 /// Computes effective crossfade duration in milliseconds for `crossfade_seconds` against
@@ -335,14 +409,20 @@ fn soft_clamp_sample(sample: f32) -> f32 {
     }
 }
 
-/// Streaming linear resampler operating on interleaved `f32` audio with seamless packet boundaries.
+const RESAMPLER_FRAC_BITS: u32 = 32;
+const RESAMPLER_ONE_FP: u64 = 1u64 << RESAMPLER_FRAC_BITS;
+const RESAMPLER_FRAC_MASK: u64 = RESAMPLER_ONE_FP - 1;
+const RESAMPLER_INV_SCALE: f32 = 1.0 / (RESAMPLER_ONE_FP as f32);
+
+/// Streaming linear resampler operating on interleaved `f32` audio with seamless packet boundaries
+/// using 32.32 fixed-point phase accumulation and direct slice writes (B3).
 #[derive(Debug, Clone)]
 struct LinearResampler {
     in_rate: u32,
     out_rate: u32,
     channels: usize,
-    ratio: f64,
-    pos: f64,
+    step_fp: u64,
+    pos_fp: u64,
     prev_frame: Vec<f32>,
     has_prev: bool,
 }
@@ -352,12 +432,14 @@ impl LinearResampler {
         let in_rate = in_rate.max(1);
         let out_rate = out_rate.max(1);
         let channels = channels.max(1);
+        let num = ((in_rate as u128) << RESAMPLER_FRAC_BITS) + (out_rate as u128 / 2);
+        let step_fp = (num / out_rate as u128).clamp(1, u64::MAX as u128) as u64;
         Self {
             in_rate,
             out_rate,
             channels,
-            ratio: in_rate as f64 / out_rate as f64,
-            pos: 0.0,
+            step_fp,
+            pos_fp: 0,
             prev_frame: vec![0.0; channels],
             has_prev: false,
         }
@@ -373,7 +455,7 @@ impl LinearResampler {
     }
 
     pub fn reset(&mut self) {
-        self.pos = 0.0;
+        self.pos_fp = 0;
         self.has_prev = false;
         self.prev_frame.fill(0.0);
     }
@@ -392,9 +474,18 @@ impl LinearResampler {
 
         let offset = usize::from(self.has_prev);
         let total_frames = offset + in_frames;
-        let total_f64 = total_frames as f64;
-        let raw_est = ((in_frames as f64) / self.ratio).ceil();
-        if !raw_est.is_finite() || raw_est < 0.0 || raw_est > MAX_RESAMPLER_OUT_FRAMES as f64 {
+        let Some(limit_fp) = ((total_frames - 1) as u64).checked_shl(RESAMPLER_FRAC_BITS) else {
+            return;
+        };
+
+        let mut pos_fp = self.pos_fp;
+        let step_fp = self.step_fp;
+        let total_out_frames = if pos_fp < limit_fp {
+            (((limit_fp - pos_fp - 1) / step_fp) + 1) as usize
+        } else {
+            0
+        };
+        if total_out_frames > MAX_RESAMPLER_OUT_FRAMES {
             log::warn!(
                 "Skipping resampler packet exceeding output frame cap (in_frames={in_frames}, in_rate={}, out_rate={})",
                 self.in_rate,
@@ -402,68 +493,65 @@ impl LinearResampler {
             );
             return;
         }
-        let est_out_frames = (raw_est as usize)
-            .saturating_add(2)
-            .min(MAX_RESAMPLER_OUT_FRAMES);
-        out.reserve(est_out_frames.saturating_mul(ch));
 
-        let mut pos = self.pos;
-        let ratio = self.ratio;
+        if total_out_frames > 0 {
+            let out_start = out.len();
+            out.resize(out_start + total_out_frames * ch, 0.0);
+            let dst = &mut out[out_start..];
+            let mut written_frames = 0usize;
 
-        // Phase 1: Bridge across the previous packet's tail frame (`idx0 == 0, idx1 == 1`).
-        if self.has_prev {
-            while pos < 1.0 && pos + 1.0 < total_f64 {
-                let frac = pos as f32;
-                let inv = 1.0 - frac;
-                for (&s0, &s1) in self.prev_frame[..ch].iter().zip(&input[..ch]) {
-                    out.push(sanitize_sample(s0 * inv + s1 * frac));
-                }
-                pos += ratio;
-            }
-        }
-
-        // Phase 2: Interior frames read strictly from `input` with zero boundary branches.
-        match ch {
-            2 => {
-                while pos + 1.0 < total_f64 {
-                    let idx0 = pos as usize;
-                    let frac = (pos - idx0 as f64) as f32;
-                    let inv = 1.0 - frac;
-                    let base = (idx0 - offset) * 2;
-                    let s0_l = input[base];
-                    let s0_r = input[base + 1];
-                    let s1_l = input[base + 2];
-                    let s1_r = input[base + 3];
-                    out.push(sanitize_sample(s0_l * inv + s1_l * frac));
-                    out.push(sanitize_sample(s0_r * inv + s1_r * frac));
-                    pos += ratio;
-                }
-            }
-            1 => {
-                while pos + 1.0 < total_f64 {
-                    let idx0 = pos as usize;
-                    let frac = (pos - idx0 as f64) as f32;
-                    let inv = 1.0 - frac;
-                    let base = idx0 - offset;
-                    let s0 = input[base];
-                    let s1 = input[base + 1];
-                    out.push(sanitize_sample(s0 * inv + s1 * frac));
-                    pos += ratio;
-                }
-            }
-            _ => {
-                while pos + 1.0 < total_f64 {
-                    let idx0 = pos as usize;
-                    let frac = (pos - idx0 as f64) as f32;
-                    let inv = 1.0 - frac;
-                    let base = (idx0 - offset) * ch;
-                    let next = base + ch;
+            // Phase 1: Bridge across the previous packet's tail frame (`idx0 == 0, idx1 == 1`).
+            if self.has_prev {
+                let phase1_limit = RESAMPLER_ONE_FP.min(limit_fp);
+                while pos_fp < phase1_limit {
+                    let frac = (pos_fp & RESAMPLER_FRAC_MASK) as f32 * RESAMPLER_INV_SCALE;
+                    let base = written_frames * ch;
                     for c in 0..ch {
-                        let s0 = input[base + c];
-                        let s1 = input[next + c];
-                        out.push(sanitize_sample(s0 * inv + s1 * frac));
+                        let s0 = self.prev_frame[c];
+                        dst[base + c] = s0 + (input[c] - s0) * frac;
                     }
-                    pos += ratio;
+                    pos_fp += step_fp;
+                    written_frames += 1;
+                }
+            }
+
+            // Phase 2: Interior frames read strictly from `input` with direct slice writes.
+            let rem_dst = &mut dst[written_frames * ch..];
+            match ch {
+                2 => {
+                    for out_frame in rem_dst.as_chunks_mut::<2>().0 {
+                        let idx0 = (pos_fp >> RESAMPLER_FRAC_BITS) as usize;
+                        let frac = (pos_fp & RESAMPLER_FRAC_MASK) as f32 * RESAMPLER_INV_SCALE;
+                        let base = (idx0 - offset) * 2;
+                        let s0_l = input[base];
+                        let s0_r = input[base + 1];
+                        out_frame[0] = s0_l + (input[base + 2] - s0_l) * frac;
+                        out_frame[1] = s0_r + (input[base + 3] - s0_r) * frac;
+                        pos_fp += step_fp;
+                    }
+                }
+                1 => {
+                    for slot in rem_dst.iter_mut() {
+                        let idx0 = (pos_fp >> RESAMPLER_FRAC_BITS) as usize;
+                        let frac = (pos_fp & RESAMPLER_FRAC_MASK) as f32 * RESAMPLER_INV_SCALE;
+                        let base = idx0 - offset;
+                        let s0 = input[base];
+                        *slot = s0 + (input[base + 1] - s0) * frac;
+                        pos_fp += step_fp;
+                    }
+                }
+                _ => {
+                    for out_frame in rem_dst.chunks_exact_mut(ch) {
+                        let idx0 = (pos_fp >> RESAMPLER_FRAC_BITS) as usize;
+                        let frac = (pos_fp & RESAMPLER_FRAC_MASK) as f32 * RESAMPLER_INV_SCALE;
+                        let base = (idx0 - offset) * ch;
+                        let next = base + ch;
+                        for c in 0..ch {
+                            let s0 = input[base + c];
+                            out_frame[c] = s0 + (input[next + c] - s0) * frac;
+                        }
+                        pos_fp += step_fp;
+                    }
                 }
             }
         }
@@ -473,7 +561,7 @@ impl LinearResampler {
         self.prev_frame
             .copy_from_slice(&input[last_start..last_start + ch]);
         self.has_prev = true;
-        self.pos = (pos - (total_frames - 1) as f64).max(0.0);
+        self.pos_fp = pos_fp.saturating_sub(limit_fp);
     }
 }
 
@@ -481,6 +569,7 @@ struct WorkerHandle {
     generation: u64,
     deck: AtomicU8,
     cancel: Arc<AtomicBool>,
+    cancel_tx: watch::Sender<bool>,
     paused: AtomicBool,
     ready: AtomicBool,
     finished: AtomicBool,
@@ -496,10 +585,12 @@ struct WorkerHandle {
 
 impl WorkerHandle {
     fn new(generation: u64, initial_start_ms: u64, deck: usize) -> Arc<Self> {
+        let (cancel_tx, _) = watch::channel(false);
         Arc::new(Self {
             generation,
             deck: AtomicU8::new((deck.min(1)) as u8),
             cancel: Arc::new(AtomicBool::new(false)),
+            cancel_tx,
             paused: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -523,6 +614,7 @@ impl WorkerHandle {
     #[inline]
     fn cancel_and_wake(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(true);
         self.notify();
     }
 
@@ -570,31 +662,30 @@ impl WorkerHandle {
         }
     }
 
-    fn current_position_ms(&self, fallback_ms: u64, duration_ms: u64) -> u64 {
-        if !self.ready.load(Ordering::Acquire) {
-            return fallback_ms;
-        }
-        let deck = (self.deck.load(Ordering::Acquire) as usize).min(1);
-        let (frames, rate, latency_ms) = {
-            let guard = lock_unpoison(&self.output_shared);
-            match guard.as_ref() {
-                Some(s)
-                    if !s.closed.load(Ordering::Acquire)
-                        && s.decks[deck].owner_generation.load(Ordering::Acquire)
-                            == self.generation =>
-                {
-                    (
-                        s.decks[deck].played_frames.load(Ordering::Acquire),
-                        s.out_rate as u64,
-                        s.output_latency_ms.load(Ordering::Relaxed) as u64,
-                    )
-                }
-                _ => (
-                    self.frozen_played_frames.load(Ordering::Acquire),
-                    self.output_sample_rate.load(Ordering::Acquire),
-                    self.frozen_latency_ms.load(Ordering::Acquire),
-                ),
+    fn position_ms_for_shared(
+        &self,
+        shared: Option<&OutputSharedState>,
+        deck: usize,
+        fallback_ms: u64,
+        duration_ms: u64,
+    ) -> u64 {
+        let d = deck.min(1);
+        let (frames, rate, latency_ms) = match shared {
+            Some(s)
+                if !s.closed.load(Ordering::Acquire)
+                    && s.decks[d].owner_generation.load(Ordering::Acquire) == self.generation =>
+            {
+                (
+                    s.decks[d].played_frames.load(Ordering::Acquire),
+                    s.out_rate as u64,
+                    s.output_latency_ms.load(Ordering::Relaxed) as u64,
+                )
             }
+            _ => (
+                self.frozen_played_frames.load(Ordering::Acquire),
+                self.output_sample_rate.load(Ordering::Acquire),
+                self.frozen_latency_ms.load(Ordering::Acquire),
+            ),
         };
         if rate == 0 {
             return fallback_ms;
@@ -607,6 +698,15 @@ impl WorkerHandle {
         } else {
             pos
         }
+    }
+
+    fn current_position_ms(&self, fallback_ms: u64, duration_ms: u64) -> u64 {
+        if !self.ready.load(Ordering::Acquire) {
+            return fallback_ms;
+        }
+        let deck = (self.deck.load(Ordering::Acquire) as usize).min(1);
+        let guard = lock_unpoison(&self.output_shared);
+        self.position_ms_for_shared(guard.as_deref(), deck, fallback_ms, duration_ms)
     }
 }
 
@@ -871,6 +971,7 @@ impl EngineInner {
                 }
             }
             engine.output.close_if_idle(seq);
+            cipher::evict_idle_vm();
         });
     }
 
@@ -1080,10 +1181,13 @@ impl EngineInner {
         let mut transitioned_from_ended = false;
         let mut preload_to_drain: Option<(usize, u64)> = None;
         let next = self.publish_with(|st| {
+            // AD-10: Clamp to i64::MAX so casting to AtomicI64 never wraps negative (which would
+            // match the -1 sentinel and silently drop the seek).
+            let bounded = ms.min(i64::MAX as u64);
             let clamped = if st.player.duration_ms > 0 {
-                ms.min(st.player.duration_ms)
+                bounded.min(st.player.duration_ms)
             } else {
-                ms
+                bounded
             };
             st.player.position_ms = clamped;
             st.player.at = now_unix_ms();
@@ -1187,7 +1291,9 @@ impl EngineInner {
         });
 
         let pull = self.output.activate_airplay_sink(lead_ms);
-        self.reload_active_track(false);
+        // AD-08: Do NOT call request_flush() on the brand-new empty AirPlay handle before its
+        // PcmPullFn starts pulling (otherwise acquire_for_generation can time out).
+        self.reload_active_track(false, false);
         pull
     }
 
@@ -1208,10 +1314,10 @@ impl EngineInner {
                 st.player.muted = local_muted;
             }
         });
-        self.reload_active_track(pause_instead);
+        self.reload_active_track(pause_instead, true);
     }
 
-    fn reload_active_track(self: &Arc<Self>, pause_instead: bool) {
+    fn reload_active_track(self: &Arc<Self>, pause_instead: bool, flush_output: bool) {
         let (preload_to_drain, reload, paused_state) = {
             let mut guard = lock_unpoison(&self.state);
             let preload_to_drain = guard.cancel_preload();
@@ -1277,7 +1383,9 @@ impl EngineInner {
         if let Some((deck, generation)) = preload_to_drain {
             self.output.request_deck_drain(deck, generation);
         }
-        self.output.request_flush();
+        if flush_output {
+            self.output.request_flush();
+        }
 
         if let Some((generation, video_id, resume_ms, next_state)) = reload {
             self.output.bump_idle_seq();
@@ -1304,9 +1412,10 @@ impl EngineInner {
         }
         // Cancel any active worker so paused tracks resolve the new quality on next play,
         // and playing tracks seamlessly reload at the exact current position.
-        self.reload_active_track(false);
+        self.reload_active_track(false, true);
     }
 
+    #[cfg(test)]
     fn crossfade_seconds(&self) -> u8 {
         self.crossfade_seconds.load(Ordering::Acquire)
     }
@@ -1409,6 +1518,7 @@ impl EngineInner {
 
         // Smoothly ramp to 0.0 and close the persistent WASAPI stream on dispose.
         self.output.fade_out_and_close();
+        cipher::evict_idle_vm();
 
         self.update_smtc_status(if next.video_id.is_some() {
             SmtcStatus::Paused
@@ -1477,6 +1587,45 @@ impl EngineInner {
         }
     }
 
+    /// Opens (or reuses) the output sink and acquires Deck 0 for `generation`, retrying once
+    /// if the sink errored mid-acquire and calling `fail_generation` if acquisition still fails
+    /// while `generation` is current (AD-08: prevents permanent `Loading` deadlock).
+    fn open_and_acquire_output(
+        self: &Arc<Self>,
+        generation: u64,
+        cancel: &AtomicBool,
+        context: &str,
+    ) -> Option<Arc<OutputHandle>> {
+        for attempt in 0..2 {
+            let output = match self.output.ensure_open() {
+                Ok(out) => out,
+                Err(err) => {
+                    log::error!("Failed to open audio output ({context}): {err}");
+                    if self.is_current_generation(generation, cancel) {
+                        self.fail_generation(generation, ERR_CRASHED.to_string());
+                    }
+                    return None;
+                }
+            };
+            if output.acquire_for_generation(generation, cancel, || {
+                self.is_current_generation(generation, cancel)
+            }) {
+                return Some(output);
+            }
+            if !self.is_current_generation(generation, cancel) {
+                return None;
+            }
+            if attempt == 0 && output.needs_reopen() {
+                log::warn!("Audio output invalidated during acquire ({context}); retrying once");
+                continue;
+            }
+            log::error!("Failed to acquire audio output for generation {generation} ({context})");
+            self.fail_generation(generation, ERR_CRASHED.to_string());
+            return None;
+        }
+        None
+    }
+
     fn run_playback_worker(
         self: &Arc<Self>,
         generation: u64,
@@ -1520,9 +1669,13 @@ impl EngineInner {
         }
 
         // 3 & 4. Open HTTP Range MediaSource, probe container, and instantiate Symphonia decoder.
-        // If a direct InnerTube stream fails with 403/410/HTTP error or probe/decoder failure,
-        // automatically retry once via yt-dlp fallback.
-        let mut opened = match self.open_and_probe_with_fallback(&mut resolved, &cookie, quality, &cancel) {
+        let mut opened = match self.open_and_probe_with_fallback(
+            &mut resolved,
+            &cookie,
+            quality,
+            &cancel,
+            Some(worker.cancel_tx.subscribe()),
+        ) {
             Ok(p) => p,
             Err(OpenProbeError::Cancelled) => return,
             Err(OpenProbeError::Unavailable) => {
@@ -1587,96 +1740,40 @@ impl EngineInner {
         worker.frozen_played_frames.store(0, Ordering::Release);
         worker.frozen_latency_ms.store(0, Ordering::Release);
 
-        // 7. Acquire the SINGLE persistent WASAPI output stream (opened once, reused across
-        // track switches, quality switches, crossfades, seeks, and short pauses to prevent
-        // hardware pops and USB DAC stream teardown/recreation noise).
-        let output = match self.output.ensure_open() {
-            Ok(out) => out,
-            Err(err) => {
-                log::error!("Failed to open persistent WASAPI output stream: {err}");
-                if self.is_current_generation(generation, &cancel) {
-                    self.fail_generation(generation, ERR_CRASHED.to_string());
-                }
-                return;
-            }
-        };
-
-        let my_deck = 0usize;
-        if !output.acquire_for_generation(generation, &cancel, || {
-            self.is_current_generation(generation, &cancel)
-        }) {
+        // 7. Acquire the SINGLE persistent WASAPI/AirPlay output stream.
+        let Some(output) = self.open_and_acquire_output(generation, &cancel, "track start") else {
             return;
-        }
+        };
+        let my_deck = 0usize;
         output.set_deck_loudness(my_deck, resolved.loudness_db);
         worker.attach_output(&output.shared, my_deck);
 
-        let out_channels = output.shared.out_channels;
-        let out_rate = output.shared.out_rate;
-        let ring_capacity = output.shared.ring_capacity;
-
-        // 8. Decode / resample / prebuffer state (fresh per track so zero resampler history bleeds).
-        let mut sample_buf: Option<SampleBuffer<f32>> = None;
-        let mut mapped_buf: Vec<f32> = Vec::with_capacity(8192);
-        let mut resampled_buf: Vec<f32> = Vec::with_capacity(8192);
-        let mut pending_offset: usize = 0;
-
-        let init_in_rate = opened.codec_params.sample_rate.unwrap_or(out_rate);
-        let mut resampler = LinearResampler::new(init_in_rate, out_rate, out_channels);
-
-        let mut eof_reached = false;
-        let mut consecutive_decode_errors = 0u32;
-
-        // Pre-buffer ~80 ms of fresh, sanitized PCM while the callback holds MODE_SILENT
-        // so the initial 10ms fade-in NEVER underruns or crackles on track start!
-        let prebuffer_samples = prebuffer_target_samples(out_rate, out_channels, ring_capacity);
-        let mut prebuffered = 0usize;
-        while prebuffered < prebuffer_samples
-            && !eof_reached
-            && !cancel.load(Ordering::Relaxed)
-            && !worker.paused.load(Ordering::Acquire)
-        {
-            match decode_next_packet_to_resampled(
-                opened.format.as_mut(),
-                opened.decoder.as_mut(),
-                opened.track_id,
-                out_rate,
-                out_channels,
-                &cancel,
-                &mut sample_buf,
-                &mut mapped_buf,
-                &mut resampler,
-                &mut resampled_buf,
-                &mut consecutive_decode_errors,
-            ) {
-                DecodeStep::Samples => {
-                    let Some(pushed) = output.try_push_for_generation(
-                        my_deck,
-                        generation,
-                        &resampled_buf,
-                        out_channels,
-                    ) else {
-                        return;
-                    };
-                    prebuffered += pushed;
-                    pending_offset = pushed;
-                    if pending_offset >= resampled_buf.len() {
-                        resampled_buf.clear();
-                        pending_offset = 0;
-                    } else {
-                        break;
-                    }
-                }
-                DecodeStep::Skip => continue,
-                DecodeStep::Eof => {
-                    eof_reached = true;
-                    break;
-                }
-                DecodeStep::Cancelled => return,
-                DecodeStep::Fatal(msg) => {
-                    log::warn!("Audio decode error during prebuffer on {video_id}: {msg}");
-                    self.fail_generation(generation, ERR_CRASHED.to_string());
-                    return;
-                }
+        // 8. Decode / resample / prebuffer ~80 ms while the callback holds MODE_SILENT.
+        let mut pipe = DecodePipeline::new(
+            opened,
+            output.shared.out_rate,
+            output.shared.out_channels,
+        );
+        let prebuffer_samples = prebuffer_target_samples(
+            output.shared.out_rate,
+            output.shared.out_channels,
+            output.shared.ring_capacity,
+        );
+        match pipe.prebuffer_into(
+            &output,
+            my_deck,
+            generation,
+            prebuffer_samples,
+            0,
+            &cancel,
+            Some(&worker.paused),
+        ) {
+            PrebufferOutcome::Ready(_) => {}
+            PrebufferOutcome::Superseded | PrebufferOutcome::Cancelled => return,
+            PrebufferOutcome::Fatal(msg) => {
+                log::warn!("Audio decode error during prebuffer on {video_id}: {msg}");
+                self.fail_generation(generation, ERR_CRASHED.to_string());
+                return;
             }
         }
 
@@ -1690,17 +1787,10 @@ impl EngineInner {
             worker,
             output,
             my_deck,
-            opened,
+            pipe,
             resolved,
             duration_ms,
             effective_start_ms,
-            sample_buf,
-            mapped_buf,
-            resampler,
-            resampled_buf,
-            pending_offset,
-            eof_reached,
-            consecutive_decode_errors,
             false,
         );
     }
@@ -1838,11 +1928,12 @@ impl EngineInner {
             return;
         }
 
-        let mut opened = match self.open_and_probe_with_fallback(
+        let opened = match self.open_and_probe_with_fallback(
             &mut resolved,
             &cookie,
             preload.quality,
             &cancel,
+            Some(worker.cancel_tx.subscribe()),
         ) {
             Ok(p) => p,
             Err(OpenProbeError::Cancelled) => return,
@@ -1871,67 +1962,26 @@ impl EngineInner {
 
         let out_channels = output.shared.out_channels;
         let out_rate = output.shared.out_rate;
-        let ring_capacity = output.shared.ring_capacity;
-
-        let mut sample_buf: Option<SampleBuffer<f32>> = None;
-        let mut mapped_buf: Vec<f32> = Vec::with_capacity(8192);
-        let mut resampled_buf: Vec<f32> = Vec::with_capacity(8192);
-        let mut pending_offset: usize = 0;
-
-        let init_in_rate = opened.codec_params.sample_rate.unwrap_or(out_rate);
-        let mut resampler = LinearResampler::new(init_in_rate, out_rate, out_channels);
-        let mut eof_reached = false;
-        let mut consecutive_decode_errors = 0u32;
-
-        // Pre-buffer ~1.6s of fresh, sanitized PCM into the standby deck so the equal-power
-        // fade-in NEVER underruns even while Track A is still decoding its tail!
-        let target_prebuf = crossfade_prebuffer_target_samples(out_rate, out_channels, ring_capacity);
-        let mut prebuffered = 0usize;
-        while prebuffered < target_prebuf && !eof_reached && !cancel.load(Ordering::Relaxed) {
-            match decode_next_packet_to_resampled(
-                opened.format.as_mut(),
-                opened.decoder.as_mut(),
-                opened.track_id,
-                out_rate,
-                out_channels,
-                &cancel,
-                &mut sample_buf,
-                &mut mapped_buf,
-                &mut resampler,
-                &mut resampled_buf,
-                &mut consecutive_decode_errors,
-            ) {
-                DecodeStep::Samples => {
-                    let Some(pushed) = output.try_push_for_generation(
-                        standby_deck,
-                        generation,
-                        &resampled_buf,
-                        out_channels,
-                    ) else {
-                        return;
-                    };
-                    prebuffered += pushed;
-                    pending_offset = pushed;
-                    if pending_offset >= resampled_buf.len() {
-                        resampled_buf.clear();
-                        pending_offset = 0;
-                    } else {
-                        break;
-                    }
-                }
-                DecodeStep::Skip => continue,
-                DecodeStep::Eof => {
-                    eof_reached = true;
-                    break;
-                }
-                DecodeStep::Cancelled => return,
-                DecodeStep::Fatal(msg) => {
-                    log::warn!("Crossfade preload decode error on {video_id}: {msg}");
-                    mark_failed();
-                    return;
-                }
+        let mut pipe = DecodePipeline::new(opened, out_rate, out_channels);
+        let target_prebuf =
+            crossfade_prebuffer_target_samples(out_rate, out_channels, output.shared.ring_capacity);
+        let prebuffered = match pipe.prebuffer_into(
+            &output,
+            standby_deck,
+            generation,
+            target_prebuf,
+            0,
+            &cancel,
+            None,
+        ) {
+            PrebufferOutcome::Ready(n) => n,
+            PrebufferOutcome::Superseded | PrebufferOutcome::Cancelled => return,
+            PrebufferOutcome::Fatal(msg) => {
+                log::warn!("Crossfade preload decode error on {video_id}: {msg}");
+                mark_failed();
+                return;
             }
-        }
+        };
 
         if cancel.load(Ordering::Relaxed) || output.needs_reopen() {
             output.request_deck_drain(standby_deck, generation);
@@ -1983,17 +2033,10 @@ impl EngineInner {
             worker,
             output,
             standby_deck,
-            opened,
+            pipe,
             resolved,
             duration_ms,
             0,
-            sample_buf,
-            mapped_buf,
-            resampler,
-            resampled_buf,
-            pending_offset,
-            eof_reached,
-            consecutive_decode_errors,
             true,
         );
     }
@@ -2142,25 +2185,13 @@ impl EngineInner {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_crossfade_tail(
         &self,
         generation: u64,
         my_deck: usize,
         worker: &Arc<WorkerHandle>,
         output: &Arc<OutputHandle>,
-        format: &mut dyn FormatReader,
-        decoder: &mut dyn Decoder,
-        track_id: u32,
-        out_rate: u32,
-        out_channels: usize,
-        sample_buf: &mut Option<SampleBuffer<f32>>,
-        mapped_buf: &mut Vec<f32>,
-        resampler: &mut LinearResampler,
-        resampled_buf: &mut Vec<f32>,
-        pending_offset: &mut usize,
-        eof_reached: &mut bool,
-        consecutive_decode_errors: &mut u32,
+        pipe: &mut DecodePipeline,
     ) {
         let cancel = &worker.cancel;
         while !cancel.load(Ordering::Relaxed)
@@ -2172,65 +2203,24 @@ impl EngineInner {
                 continue;
             }
 
-            if *pending_offset + out_channels <= resampled_buf.len() {
-                let Some(pushed) = output.try_push_for_generation(
-                    my_deck,
-                    generation,
-                    &resampled_buf[*pending_offset..],
-                    out_channels,
-                ) else {
-                    break;
-                };
-                *pending_offset += pushed;
-                if *pending_offset + out_channels <= resampled_buf.len() {
+            match pipe.flush_pending(output, my_deck, generation) {
+                PendingPush::Cleared(_) => {}
+                PendingPush::RingFull(_) => {
                     worker.wait_cancellable(Duration::from_millis(40));
                     continue;
                 }
-                resampled_buf.clear();
-                *pending_offset = 0;
-            } else if !resampled_buf.is_empty() {
-                resampled_buf.clear();
-                *pending_offset = 0;
+                PendingPush::Superseded => break,
             }
 
-            if *eof_reached {
+            if pipe.eof_reached {
                 worker.wait_cancellable(Duration::from_millis(25));
                 continue;
             }
 
-            match decode_next_packet_to_resampled(
-                format,
-                decoder,
-                track_id,
-                out_rate,
-                out_channels,
-                cancel,
-                sample_buf,
-                mapped_buf,
-                resampler,
-                resampled_buf,
-                consecutive_decode_errors,
-            ) {
-                DecodeStep::Samples => {
-                    let Some(pushed) = output.try_push_for_generation(
-                        my_deck,
-                        generation,
-                        resampled_buf,
-                        out_channels,
-                    ) else {
-                        break;
-                    };
-                    *pending_offset = pushed;
-                    if *pending_offset >= resampled_buf.len() {
-                        resampled_buf.clear();
-                        *pending_offset = 0;
-                    }
-                }
-                DecodeStep::Skip => continue,
-                DecodeStep::Eof | DecodeStep::Fatal(_) => {
-                    *eof_reached = true;
-                }
-                DecodeStep::Cancelled => break,
+            match pipe.decode_and_push_one(output, my_deck, generation, cancel) {
+                DecodePush::Pushed(_) | DecodePush::Skip => {}
+                DecodePush::Eof | DecodePush::Fatal(_) => pipe.eof_reached = true,
+                DecodePush::Superseded | DecodePush::Cancelled => break,
             }
         }
 
@@ -2247,6 +2237,44 @@ impl EngineInner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn reopen_output_for_worker(
+        self: &Arc<Self>,
+        generation: u64,
+        worker: &Arc<WorkerHandle>,
+        pipe: &mut DecodePipeline,
+        loudness_db: Option<f32>,
+        resume_pos: u64,
+        reseek: bool,
+        context: &str,
+    ) -> Option<Arc<OutputHandle>> {
+        {
+            let mut guard = lock_unpoison(&self.state);
+            if guard.generation == generation {
+                guard.cancel_draining();
+                guard.cancel_preload();
+            }
+        }
+        let output = self.open_and_acquire_output(generation, &worker.cancel, context)?;
+        output.set_deck_loudness(0, loudness_db);
+        worker.attach_output(&output.shared, 0);
+        pipe.reconfigure_output(output.shared.out_rate, output.shared.out_channels);
+
+        let base_ms = if reseek {
+            let actual = pipe.seek_with_preroll(resume_pos).unwrap_or(resume_pos);
+            pipe.reset_after_seek();
+            actual
+        } else {
+            pipe.clear_pending();
+            resume_pos
+        };
+        worker.base_position_ms.store(base_ms, Ordering::Release);
+        worker.frozen_played_frames.store(0, Ordering::Release);
+        worker.frozen_latency_ms.store(0, Ordering::Release);
+        output.shared.decks[0].played_frames.store(0, Ordering::Release);
+        Some(output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_active_playback_loop(
         self: &Arc<Self>,
         generation: u64,
@@ -2254,29 +2282,13 @@ impl EngineInner {
         worker: Arc<WorkerHandle>,
         mut output: Arc<OutputHandle>,
         mut my_deck: usize,
-        opened: OpenedStream,
+        mut pipe: DecodePipeline,
         resolved: ResolvedAudio,
         duration_ms: u64,
         effective_start_ms: u64,
-        mut sample_buf: Option<SampleBuffer<f32>>,
-        mut mapped_buf: Vec<f32>,
-        mut resampler: LinearResampler,
-        mut resampled_buf: Vec<f32>,
-        mut pending_offset: usize,
-        mut eof_reached: bool,
-        mut consecutive_decode_errors: u32,
         already_playing_from_crossfade: bool,
     ) {
         let cancel = Arc::clone(&worker.cancel);
-        let mut format = opened.format;
-        let track_id = opened.track_id;
-        let codec_params = opened.codec_params;
-        let time_base = opened.time_base;
-        let mut decoder = opened.decoder;
-
-        let mut out_channels = output.shared.out_channels;
-        let mut out_rate = output.shared.out_rate;
-        let mut ring_capacity = output.shared.ring_capacity;
 
         // Prepare playback tracker for YouTube Music history / watchtime, then drop `resolved`
         // immediately so URL/header/metadata strings are not held for the entire song duration.
@@ -2351,33 +2363,7 @@ impl EngineInner {
         let mut last_preload_check = Instant::now() - Duration::from_secs(1);
 
         let calc_pos = |out: &OutputHandle, deck: usize| -> u64 {
-            let d = deck.min(1);
-            let (frames, rate, latency_ms) = if !out.shared.closed.load(Ordering::Acquire)
-                && out.shared.decks[d].owner_generation.load(Ordering::Acquire) == generation
-            {
-                (
-                    out.shared.decks[d].played_frames.load(Ordering::Acquire),
-                    out.shared.out_rate as u64,
-                    out.shared.output_latency_ms.load(Ordering::Relaxed) as u64,
-                )
-            } else {
-                (
-                    worker.frozen_played_frames.load(Ordering::Acquire),
-                    worker.output_sample_rate.load(Ordering::Acquire),
-                    worker.frozen_latency_ms.load(Ordering::Acquire),
-                )
-            };
-            if rate == 0 {
-                return effective_start_ms;
-            }
-            let base = worker.base_position_ms.load(Ordering::Acquire);
-            let elapsed_ms = (frames.saturating_mul(1000) / rate).saturating_sub(latency_ms);
-            let pos = base.saturating_add(elapsed_ms);
-            if duration_ms > 0 {
-                pos.min(duration_ms)
-            } else {
-                pos
-            }
+            worker.position_ms_for_shared(Some(&out.shared), deck, effective_start_ms, duration_ms)
         };
 
         while !cancel.load(Ordering::Relaxed) {
@@ -2404,124 +2390,43 @@ impl EngineInner {
                 // (or encountered a device error), seamlessly reopen & re-seek to exact position.
                 if output.needs_reopen() {
                     let resume_pos = calc_pos(&output, my_deck);
-                    {
-                        let mut guard = lock_unpoison(&self.state);
-                        if guard.generation == generation {
-                            guard.cancel_draining();
-                            guard.cancel_preload();
-                        }
-                    }
-                    output = match self.output.ensure_open() {
-                        Ok(o) => o,
-                        Err(err) => {
-                            log::error!("Failed to reopen WASAPI stream on resume: {err}");
-                            self.fail_generation(generation, ERR_CRASHED.to_string());
-                            return;
-                        }
-                    };
-                    if !output.acquire_for_generation(generation, &cancel, || {
-                        self.is_current_generation(generation, &cancel)
-                    }) {
-                        return;
-                    }
-                    my_deck = 0;
-                    output.set_deck_loudness(my_deck, loudness_db);
-                    worker.attach_output(&output.shared, my_deck);
-                    out_channels = output.shared.out_channels;
-                    out_rate = output.shared.out_rate;
-                    ring_capacity = output.shared.ring_capacity;
-
-                    let actual_ms = seek_with_preroll(
-                        format.as_mut(),
-                        decoder.as_mut(),
-                        track_id,
-                        codec_params.codec,
-                        time_base,
+                    let Some(reopened) = self.reopen_output_for_worker(
+                        generation,
+                        &worker,
+                        &mut pipe,
+                        loudness_db,
                         resume_pos,
-                    )
-                    .unwrap_or(resume_pos);
-                    resampler = LinearResampler::new(
-                        codec_params.sample_rate.unwrap_or(out_rate),
-                        out_rate,
-                        out_channels,
-                    );
-                    resampled_buf.clear();
-                    pending_offset = 0;
-                    eof_reached = false;
-                    consecutive_decode_errors = 0;
-                    worker.base_position_ms.store(actual_ms, Ordering::Release);
-                    worker.frozen_played_frames.store(0, Ordering::Release);
-                    worker.frozen_latency_ms.store(0, Ordering::Release);
-                    output.shared.decks[my_deck]
-                        .played_frames
-                        .store(0, Ordering::Release);
+                        true,
+                        "resume reopen",
+                    ) else {
+                        return;
+                    };
+                    output = reopened;
+                    my_deck = 0;
                 }
 
                 // Pre-buffer up to ~80 ms while still in MODE_SILENT if ring buffer is low.
-                let target_prebuf = prebuffer_target_samples(out_rate, out_channels, ring_capacity);
-                let mut buffered = output.buffered_samples(my_deck);
-                while buffered < target_prebuf && !eof_reached && !cancel.load(Ordering::Relaxed) {
-                    if pending_offset + out_channels <= resampled_buf.len() {
-                        let Some(pushed) = output.try_push_for_generation(
-                            my_deck,
-                            generation,
-                            &resampled_buf[pending_offset..],
-                            out_channels,
-                        ) else {
-                            return;
-                        };
-                        buffered += pushed;
-                        pending_offset += pushed;
-                        if pending_offset + out_channels > resampled_buf.len() {
-                            resampled_buf.clear();
-                            pending_offset = 0;
-                        } else if pushed == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    match decode_next_packet_to_resampled(
-                        format.as_mut(),
-                        decoder.as_mut(),
-                        track_id,
-                        out_rate,
-                        out_channels,
-                        &cancel,
-                        &mut sample_buf,
-                        &mut mapped_buf,
-                        &mut resampler,
-                        &mut resampled_buf,
-                        &mut consecutive_decode_errors,
-                    ) {
-                        DecodeStep::Samples => {
-                            let Some(pushed) = output.try_push_for_generation(
-                                my_deck,
-                                generation,
-                                &resampled_buf,
-                                out_channels,
-                            ) else {
-                                return;
-                            };
-                            buffered += pushed;
-                            pending_offset = pushed;
-                            if pending_offset >= resampled_buf.len() {
-                                resampled_buf.clear();
-                                pending_offset = 0;
-                            } else {
-                                break;
-                            }
-                        }
-                        DecodeStep::Skip => continue,
-                        DecodeStep::Eof => {
-                            eof_reached = true;
-                            break;
-                        }
-                        DecodeStep::Cancelled => return,
-                        DecodeStep::Fatal(msg) => {
-                            log::warn!("Audio decode error during resume prebuffer on {video_id}: {msg}");
-                            self.fail_generation(generation, ERR_CRASHED.to_string());
-                            return;
-                        }
+                let target_prebuf = prebuffer_target_samples(
+                    output.shared.out_rate,
+                    output.shared.out_channels,
+                    output.shared.ring_capacity,
+                );
+                let buffered = output.buffered_samples(my_deck);
+                match pipe.prebuffer_into(
+                    &output,
+                    my_deck,
+                    generation,
+                    target_prebuf,
+                    buffered,
+                    &cancel,
+                    None,
+                ) {
+                    PrebufferOutcome::Ready(_) => {}
+                    PrebufferOutcome::Superseded | PrebufferOutcome::Cancelled => return,
+                    PrebufferOutcome::Fatal(msg) => {
+                        log::warn!("Audio decode error during resume prebuffer on {video_id}: {msg}");
+                        self.fail_generation(generation, ERR_CRASHED.to_string());
+                        return;
                     }
                 }
 
@@ -2565,23 +2470,18 @@ impl EngineInner {
                 if !output.needs_reopen()
                     && !output.flush_and_hold_silent(my_deck, generation, &cancel)
                 {
-                    return;
+                    if !self.is_current_generation(generation, &cancel) {
+                        return;
+                    }
+                    if !output.needs_reopen() {
+                        log::warn!("Seek flush timed out on {video_id}; failing generation cleanly");
+                        self.fail_generation(generation, ERR_CRASHED.to_string());
+                        return;
+                    }
                 }
 
-                let actual_ms = seek_with_preroll(
-                    format.as_mut(),
-                    decoder.as_mut(),
-                    track_id,
-                    codec_params.codec,
-                    time_base,
-                    target_ms,
-                )
-                .unwrap_or(target_ms);
-                resampler.reset();
-                resampled_buf.clear();
-                pending_offset = 0;
-                eof_reached = false;
-                consecutive_decode_errors = 0;
+                let actual_ms = pipe.seek_with_preroll(target_ms).unwrap_or(target_ms);
+                pipe.reset_after_seek();
 
                 worker.base_position_ms.store(actual_ms, Ordering::Release);
                 worker.frozen_played_frames.store(0, Ordering::Release);
@@ -2592,55 +2492,26 @@ impl EngineInner {
 
                 if stream_playing && !output.needs_reopen() {
                     // Pre-buffer ~80 ms of post-seek audio while callback holds silence, then fade in smoothly!
-                    let target_prebuf =
-                        prebuffer_target_samples(out_rate, out_channels, ring_capacity);
-                    let mut prebuf = 0usize;
-                    while prebuf < target_prebuf
-                        && !eof_reached
-                        && !cancel.load(Ordering::Relaxed)
-                    {
-                        match decode_next_packet_to_resampled(
-                            format.as_mut(),
-                            decoder.as_mut(),
-                            track_id,
-                            out_rate,
-                            out_channels,
-                            &cancel,
-                            &mut sample_buf,
-                            &mut mapped_buf,
-                            &mut resampler,
-                            &mut resampled_buf,
-                            &mut consecutive_decode_errors,
-                        ) {
-                            DecodeStep::Samples => {
-                                let Some(pushed) = output.try_push_for_generation(
-                                    my_deck,
-                                    generation,
-                                    &resampled_buf,
-                                    out_channels,
-                                ) else {
-                                    return;
-                                };
-                                prebuf += pushed;
-                                pending_offset = pushed;
-                                if pending_offset >= resampled_buf.len() {
-                                    resampled_buf.clear();
-                                    pending_offset = 0;
-                                } else {
-                                    break;
-                                }
-                            }
-                            DecodeStep::Skip => continue,
-                            DecodeStep::Eof => {
-                                eof_reached = true;
-                                break;
-                            }
-                            DecodeStep::Cancelled => return,
-                            DecodeStep::Fatal(msg) => {
-                                log::warn!("Audio decode error after seek on {video_id}: {msg}");
-                                self.fail_generation(generation, ERR_CRASHED.to_string());
-                                return;
-                            }
+                    let target_prebuf = prebuffer_target_samples(
+                        output.shared.out_rate,
+                        output.shared.out_channels,
+                        output.shared.ring_capacity,
+                    );
+                    match pipe.prebuffer_into(
+                        &output,
+                        my_deck,
+                        generation,
+                        target_prebuf,
+                        0,
+                        &cancel,
+                        None,
+                    ) {
+                        PrebufferOutcome::Ready(_) => {}
+                        PrebufferOutcome::Superseded | PrebufferOutcome::Cancelled => return,
+                        PrebufferOutcome::Fatal(msg) => {
+                            log::warn!("Audio decode error after seek on {video_id}: {msg}");
+                            self.fail_generation(generation, ERR_CRASHED.to_string());
+                            return;
                         }
                     }
                     if !cancel.load(Ordering::Relaxed)
@@ -2666,48 +2537,20 @@ impl EngineInner {
             if stream_playing && output.shared.stream_errored.load(Ordering::Acquire) {
                 let pos = calc_pos(&output, my_deck);
                 log::warn!("WASAPI device invalidated mid-playback on {video_id}; attempting seamless reopen");
-                {
-                    let mut guard = lock_unpoison(&self.state);
-                    if guard.generation == generation {
-                        guard.cancel_draining();
-                        guard.cancel_preload();
-                    }
-                }
-                match self.output.ensure_open() {
-                    Ok(reopened) => {
-                        if !reopened.acquire_for_generation(generation, &cancel, || {
-                            self.is_current_generation(generation, &cancel)
-                        }) {
-                            return;
-                        }
-                        output = reopened;
-                        my_deck = 0;
-                        output.set_deck_loudness(my_deck, loudness_db);
-                        worker.attach_output(&output.shared, my_deck);
-                        out_channels = output.shared.out_channels;
-                        out_rate = output.shared.out_rate;
-                        ring_capacity = output.shared.ring_capacity;
-                        resampler = LinearResampler::new(
-                            codec_params.sample_rate.unwrap_or(out_rate),
-                            out_rate,
-                            out_channels,
-                        );
-                        resampled_buf.clear();
-                        pending_offset = 0;
-                        worker.base_position_ms.store(pos, Ordering::Release);
-                        worker.frozen_played_frames.store(0, Ordering::Release);
-                        worker.frozen_latency_ms.store(0, Ordering::Release);
-                        output.shared.decks[my_deck]
-                            .played_frames
-                            .store(0, Ordering::Release);
-                        output.set_playing();
-                    }
-                    Err(err) => {
-                        log::error!("Failed to recover WASAPI stream: {err}");
-                        self.fail_generation(generation, ERR_CRASHED.to_string());
-                        return;
-                    }
-                }
+                let Some(reopened) = self.reopen_output_for_worker(
+                    generation,
+                    &worker,
+                    &mut pipe,
+                    loudness_db,
+                    pos,
+                    false,
+                    "device recovery",
+                ) else {
+                    return;
+                };
+                output = reopened;
+                my_deck = 0;
+                output.set_playing();
             }
 
             // (d) Periodic UI clock heartbeat, 30s watchtime reporting, and SMTC timeline sync.
@@ -2771,45 +2614,20 @@ impl EngineInner {
                     my_deck,
                     duration_ms,
                     pos,
-                    eof_reached,
+                    pipe.eof_reached,
                     &output,
                 ) {
                     // Finalize YouTube playbackTracking watchtime ping for Deck A immediately at crossfade start!
                     tracker.on_ended(pos);
-                    self.run_crossfade_tail(
-                        generation,
-                        my_deck,
-                        &worker,
-                        &output,
-                        format.as_mut(),
-                        decoder.as_mut(),
-                        track_id,
-                        out_rate,
-                        out_channels,
-                        &mut sample_buf,
-                        &mut mapped_buf,
-                        &mut resampler,
-                        &mut resampled_buf,
-                        &mut pending_offset,
-                        &mut eof_reached,
-                        &mut consecutive_decode_errors,
-                    );
+                    self.run_crossfade_tail(generation, my_deck, &worker, &output, &mut pipe);
                     return;
                 }
             }
 
             // (f) Push any buffered resampled audio into the lock-free ring buffer (whole frames only).
-            if pending_offset + out_channels <= resampled_buf.len() {
-                let Some(pushed) = output.try_push_for_generation(
-                    my_deck,
-                    generation,
-                    &resampled_buf[pending_offset..],
-                    out_channels,
-                ) else {
-                    return;
-                };
-                pending_offset += pushed;
-                if pending_offset + out_channels <= resampled_buf.len() {
+            match pipe.flush_pending(&output, my_deck, generation) {
+                PendingPush::Cleared(_) => {}
+                PendingPush::RingFull(_) => {
                     // Ring buffer is full (2000 ms buffered) — park on Condvar so pause/seek/cancel
                     // wake in <1 ms while steady playback wakes at ~12 Hz instead of 125 Hz.
                     // Tighten to 16 ms only when approaching the crossfade trigger window.
@@ -2827,16 +2645,12 @@ impl EngineInner {
                     worker.wait_cancellable(Duration::from_millis(wait_ms));
                     continue;
                 }
-                resampled_buf.clear();
-                pending_offset = 0;
-            } else if !resampled_buf.is_empty() {
-                resampled_buf.clear();
-                pending_offset = 0;
+                PendingPush::Superseded => return,
             }
 
             // (g) If demuxer hit EOF, wait until the ring buffer drains completely, then emit Ended
             // while keeping the persistent WASAPI stream warm & silent for gapless next-track start!
-            if eof_reached {
+            if pipe.eof_reached {
                 let rem_ring_ms = output.buffered_ms(my_deck);
                 if rem_ring_ms == 0 && output.is_ring_empty(my_deck) {
                     // Small tail grace period for WASAPI hardware output buffer to finish playing.
@@ -2878,40 +2692,12 @@ impl EngineInner {
             }
 
             // (h) Decode next audio packet from Symphonia.
-            match decode_next_packet_to_resampled(
-                format.as_mut(),
-                decoder.as_mut(),
-                track_id,
-                out_rate,
-                out_channels,
-                &cancel,
-                &mut sample_buf,
-                &mut mapped_buf,
-                &mut resampler,
-                &mut resampled_buf,
-                &mut consecutive_decode_errors,
-            ) {
-                DecodeStep::Samples => {
-                    let Some(pushed) = output.try_push_for_generation(
-                        my_deck,
-                        generation,
-                        &resampled_buf,
-                        out_channels,
-                    ) else {
-                        return;
-                    };
-                    pending_offset = pushed;
-                    if pending_offset >= resampled_buf.len() {
-                        resampled_buf.clear();
-                        pending_offset = 0;
-                    }
-                }
-                DecodeStep::Skip => continue,
-                DecodeStep::Eof => {
-                    eof_reached = true;
-                }
-                DecodeStep::Cancelled => break,
-                DecodeStep::Fatal(msg) => {
+            match pipe.decode_and_push_one(&output, my_deck, generation, &cancel) {
+                DecodePush::Pushed(_) | DecodePush::Skip => {}
+                DecodePush::Eof => pipe.eof_reached = true,
+                DecodePush::Superseded => return,
+                DecodePush::Cancelled => break,
+                DecodePush::Fatal(msg) => {
                     log::warn!("Fatal audio decode error on {video_id}: {msg}");
                     self.fail_generation(generation, ERR_CRASHED.to_string());
                     return;
@@ -2930,8 +2716,15 @@ impl EngineInner {
         cookie: &str,
         quality: AudioQuality,
         cancel: &Arc<AtomicBool>,
+        cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<OpenedStream, OpenProbeError> {
-        let first = open_and_probe_stream(resolved, &self.http, &self.runtime, cancel);
+        let first = open_and_probe_stream(
+            resolved,
+            &self.http,
+            &self.runtime,
+            cancel,
+            cancel_rx.clone(),
+        );
         match first {
             Ok(opened) => Ok(opened),
             Err(OpenProbeError::Cancelled) => Err(OpenProbeError::Cancelled),
@@ -2955,7 +2748,7 @@ impl EngineInner {
                         _ => first_err,
                     })?;
                 *resolved = fallback;
-                open_and_probe_stream(resolved, &self.http, &self.runtime, cancel)
+                open_and_probe_stream(resolved, &self.http, &self.runtime, cancel, cancel_rx)
             }
             Err(err) => Err(err),
         }
@@ -2970,6 +2763,219 @@ struct OpenedStream {
     decoder: Box<dyn Decoder>,
 }
 
+enum PendingPush {
+    Cleared(usize),
+    RingFull(usize),
+    Superseded,
+}
+
+enum DecodePush {
+    Pushed(usize),
+    Skip,
+    Eof,
+    Cancelled,
+    Superseded,
+    Fatal(String),
+}
+
+enum PrebufferOutcome {
+    Ready(usize),
+    Superseded,
+    Cancelled,
+    Fatal(String),
+}
+
+/// Encapsulates per-track Symphonia decode, channel mapping, resampling, and ring-buffer pushing
+/// (replaces 5 duplicated decode/prebuffer/tail loops across `EngineInner`).
+struct DecodePipeline {
+    opened: OpenedStream,
+    sample_buf: Option<SampleBuffer<f32>>,
+    mapped_buf: Vec<f32>,
+    resampler: LinearResampler,
+    resampled_buf: Vec<f32>,
+    pending_offset: usize,
+    eof_reached: bool,
+    consecutive_decode_errors: u32,
+    out_rate: u32,
+    out_channels: usize,
+}
+
+impl DecodePipeline {
+    fn new(opened: OpenedStream, out_rate: u32, out_channels: usize) -> Self {
+        let init_in_rate = opened.codec_params.sample_rate.unwrap_or(out_rate);
+        Self {
+            opened,
+            sample_buf: None,
+            mapped_buf: Vec::with_capacity(8192),
+            resampler: LinearResampler::new(init_in_rate, out_rate, out_channels),
+            resampled_buf: Vec::with_capacity(8192),
+            pending_offset: 0,
+            eof_reached: false,
+            consecutive_decode_errors: 0,
+            out_rate,
+            out_channels,
+        }
+    }
+
+    fn reconfigure_output(&mut self, out_rate: u32, out_channels: usize) {
+        self.out_rate = out_rate;
+        self.out_channels = out_channels;
+        self.resampler = LinearResampler::new(
+            self.opened.codec_params.sample_rate.unwrap_or(out_rate),
+            out_rate,
+            out_channels,
+        );
+    }
+
+    fn clear_pending(&mut self) {
+        self.resampled_buf.clear();
+        self.pending_offset = 0;
+    }
+
+    fn reset_after_seek(&mut self) {
+        self.resampler.reset();
+        self.clear_pending();
+        self.eof_reached = false;
+        self.consecutive_decode_errors = 0;
+    }
+
+    fn seek_with_preroll(&mut self, target_ms: u64) -> Option<u64> {
+        seek_with_preroll(
+            self.opened.format.as_mut(),
+            self.opened.decoder.as_mut(),
+            self.opened.track_id,
+            self.opened.codec_params.codec,
+            self.opened.time_base,
+            target_ms,
+        )
+    }
+
+    fn flush_pending(&mut self, output: &OutputHandle, deck: usize, generation: u64) -> PendingPush {
+        if self.pending_offset + self.out_channels <= self.resampled_buf.len() {
+            let Some(pushed) = output.try_push_for_generation(
+                deck,
+                generation,
+                &self.resampled_buf[self.pending_offset..],
+                self.out_channels,
+            ) else {
+                return PendingPush::Superseded;
+            };
+            self.pending_offset += pushed;
+            if self.pending_offset + self.out_channels <= self.resampled_buf.len() {
+                return PendingPush::RingFull(pushed);
+            }
+            self.clear_pending();
+            PendingPush::Cleared(pushed)
+        } else {
+            if !self.resampled_buf.is_empty() {
+                self.clear_pending();
+            }
+            PendingPush::Cleared(0)
+        }
+    }
+
+    fn decode_and_push_one(
+        &mut self,
+        output: &OutputHandle,
+        deck: usize,
+        generation: u64,
+        cancel: &AtomicBool,
+    ) -> DecodePush {
+        match decode_next_packet_to_resampled(
+            self.opened.format.as_mut(),
+            self.opened.decoder.as_mut(),
+            self.opened.track_id,
+            self.out_rate,
+            self.out_channels,
+            cancel,
+            &mut self.sample_buf,
+            &mut self.mapped_buf,
+            &mut self.resampler,
+            &mut self.resampled_buf,
+            &mut self.consecutive_decode_errors,
+        ) {
+            DecodeStep::Samples => {
+                let Some(pushed) = output.try_push_for_generation(
+                    deck,
+                    generation,
+                    &self.resampled_buf,
+                    self.out_channels,
+                ) else {
+                    return DecodePush::Superseded;
+                };
+                self.pending_offset = pushed;
+                if self.pending_offset >= self.resampled_buf.len() {
+                    self.clear_pending();
+                }
+                DecodePush::Pushed(pushed)
+            }
+            DecodeStep::Skip => DecodePush::Skip,
+            DecodeStep::Eof => DecodePush::Eof,
+            DecodeStep::Cancelled => DecodePush::Cancelled,
+            DecodeStep::Fatal(msg) => DecodePush::Fatal(msg),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prebuffer_into(
+        &mut self,
+        output: &OutputHandle,
+        deck: usize,
+        generation: u64,
+        target_samples: usize,
+        initial_buffered: usize,
+        cancel: &AtomicBool,
+        stop_if_paused: Option<&AtomicBool>,
+    ) -> PrebufferOutcome {
+        let mut buffered = initial_buffered;
+        while buffered < target_samples
+            && !self.eof_reached
+            && !cancel.load(Ordering::Relaxed)
+            && !stop_if_paused.is_some_and(|p| p.load(Ordering::Acquire))
+        {
+            if self.pending_offset + self.out_channels <= self.resampled_buf.len() {
+                match self.flush_pending(output, deck, generation) {
+                    PendingPush::Cleared(n) => buffered += n,
+                    PendingPush::RingFull(n) => {
+                        buffered += n;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    PendingPush::Superseded => return PrebufferOutcome::Superseded,
+                }
+                continue;
+            }
+            match self.decode_and_push_one(output, deck, generation, cancel) {
+                DecodePush::Pushed(n) => {
+                    buffered += n;
+                    if !self.resampled_buf.is_empty() {
+                        break;
+                    }
+                }
+                DecodePush::Skip => continue,
+                DecodePush::Eof => {
+                    self.eof_reached = true;
+                    break;
+                }
+                DecodePush::Superseded => return PrebufferOutcome::Superseded,
+                DecodePush::Cancelled => return PrebufferOutcome::Cancelled,
+                DecodePush::Fatal(msg) => return PrebufferOutcome::Fatal(msg),
+            }
+        }
+        PrebufferOutcome::Ready(buffered)
+    }
+}
+
+fn calc_time_to_ms(t: Time) -> u64 {
+    let frac_ms = if t.frac.is_finite() && t.frac > 0.0 {
+        (t.frac * 1000.0).round() as u64
+    } else {
+        0
+    };
+    t.seconds.saturating_mul(1000).saturating_add(frac_ms)
+}
+
 fn resolve_track_duration_ms(resolved: &ResolvedAudio, opened: &OpenedStream) -> u64 {
     if resolved.duration_ms > 0 {
         return resolved.duration_ms;
@@ -2979,8 +2985,7 @@ fn resolve_track_duration_ms(resolved: &ResolvedAudio, opened: &OpenedStream) ->
         .n_frames
         .and_then(|n_frames| {
             if let Some(tb) = opened.time_base {
-                let t = tb.calc_time(n_frames);
-                Some((t.seconds * 1000) + (t.frac * 1000.0).round() as u64)
+                Some(calc_time_to_ms(tb.calc_time(n_frames)))
             } else {
                 opened
                     .codec_params
@@ -3004,6 +3009,7 @@ fn open_and_probe_stream(
     http: &reqwest::Client,
     runtime: &tokio::runtime::Handle,
     cancel: &Arc<AtomicBool>,
+    cancel_rx: Option<watch::Receiver<bool>>,
 ) -> Result<OpenedStream, OpenProbeError> {
     let source = HttpRangeMediaSource::open_with_initial_chunk(
         resolved.url.clone(),
@@ -3013,6 +3019,7 @@ fn open_and_probe_stream(
         http.clone(),
         runtime.clone(),
         Arc::clone(cancel),
+        cancel_rx,
     )
     .map_err(|err| match err {
         SourceOpenError::Cancelled => OpenProbeError::Cancelled,
@@ -3632,46 +3639,14 @@ impl OutputHandle {
 
     /// Smoothly fades out the current playback/crossfade (10ms), drains ALL frames from BOTH
     /// ring buffers, and transitions to `MODE_SILENT` with `deck` active while keeping `generation`
-    /// as owner of `deck`.
+    /// as owner of `deck`. Returns `true` ONLY once both rings are verified empty and `fade_complete`
+    /// has cleared callback crossfade state (AD-09).
     fn flush_and_hold_silent(&self, deck: usize, generation: u64, cancel: &AtomicBool) -> bool {
         let idx = deck.min(1);
         let other = 1 - idx;
-        if self.shared.decks[idx]
-            .owner_generation
-            .load(Ordering::Acquire)
-            != generation
-        {
-            return false;
-        }
-        self.shared.decks[other]
-            .owner_generation
-            .store(0, Ordering::Release);
-        self.shared.fade_complete.store(false, Ordering::Release);
-        self.shared.mode.store(MODE_FLUSHING, Ordering::Release);
-        self.wait_fade_complete(cancel, Duration::from_millis(120));
-        if cancel.load(Ordering::Relaxed)
-            || self.shared.decks[idx]
-                .owner_generation
-                .load(Ordering::Acquire)
-                != generation
-        {
-            return false;
-        }
-        let g0 = lock_unpoison(&self.producers[0]);
-        let g1 = lock_unpoison(&self.producers[1]);
-        if self.shared.decks[idx]
-            .owner_generation
-            .load(Ordering::Acquire)
-            != generation
-        {
-            return false;
-        }
-        // Double-check both rings are fully drained before switching to MODE_SILENT.
-        if g0.slots() < self.shared.ring_capacity || g1.slots() < self.shared.ring_capacity {
-            drop(g1);
-            drop(g0);
-            self.wait_fade_complete(cancel, Duration::from_millis(60));
+        for _ in 0..3 {
             if cancel.load(Ordering::Relaxed)
+                || self.needs_reopen()
                 || self.shared.decks[idx]
                     .owner_generation
                     .load(Ordering::Acquire)
@@ -3679,17 +3654,50 @@ impl OutputHandle {
             {
                 return false;
             }
+            self.shared.decks[other]
+                .owner_generation
+                .store(0, Ordering::Release);
+            self.shared.fade_complete.store(false, Ordering::Release);
+            self.shared.mode.store(MODE_FLUSHING, Ordering::Release);
+            self.wait_fade_complete(cancel, Duration::from_millis(120));
+            if cancel.load(Ordering::Relaxed)
+                || self.needs_reopen()
+                || self.shared.decks[idx]
+                    .owner_generation
+                    .load(Ordering::Acquire)
+                    != generation
+            {
+                return false;
+            }
+            let g0 = lock_unpoison(&self.producers[0]);
+            let g1 = lock_unpoison(&self.producers[1]);
+            if self.shared.decks[idx]
+                .owner_generation
+                .load(Ordering::Acquire)
+                != generation
+                || self.needs_reopen()
+            {
+                return false;
+            }
+            let rings_empty =
+                g0.slots() >= self.shared.ring_capacity && g1.slots() >= self.shared.ring_capacity;
+            let fade_done = self.shared.fade_complete.load(Ordering::Acquire)
+                && self.shared.xfade_state.load(Ordering::Acquire) == XFADE_IDLE;
+            if rings_empty && fade_done {
+                self.shared.active_deck.store(idx as u8, Ordering::Release);
+                self.shared.decks[0]
+                    .drain_requested
+                    .store(false, Ordering::Release);
+                self.shared.decks[1]
+                    .drain_requested
+                    .store(false, Ordering::Release);
+                self.shared.mode.store(MODE_SILENT, Ordering::Release);
+                return true;
+            }
+            drop(g1);
+            drop(g0);
         }
-        self.shared.active_deck.store(idx as u8, Ordering::Release);
-        self.shared.xfade_state.store(XFADE_IDLE, Ordering::Release);
-        self.shared.decks[0]
-            .drain_requested
-            .store(false, Ordering::Release);
-        self.shared.decks[1]
-            .drain_requested
-            .store(false, Ordering::Release);
-        self.shared.mode.store(MODE_SILENT, Ordering::Release);
-        true
+        false
     }
 
     /// Pushes whole frames into `deck`'s ring buffer ONLY if `generation` is still its exclusive
@@ -4079,6 +4087,7 @@ struct AudioCallbackContext {
     xfade_to: usize,
     xfade_pos: u64,
     xfade_total: u64,
+    xfade_stepper: EqualPowerStepper,
     deck_a_env: f32,
     deck_b_env: f32,
 }
@@ -4123,8 +4132,103 @@ impl AudioCallbackContext {
             xfade_to: 1,
             xfade_pos: 0,
             xfade_total: 0,
+            xfade_stepper: EqualPowerStepper::IDLE,
             deck_a_env: 1.0,
             deck_b_env: 1.0,
+        }
+    }
+
+    #[inline(always)]
+    fn step_gains(&mut self, target_vol: f32, target_norm: [f32; 2], step: f32) {
+        step_gains_into(
+            &mut self.volume_gain,
+            &mut self.deck_norm_gain,
+            target_vol,
+            target_norm,
+            step,
+        );
+    }
+
+    #[inline(always)]
+    fn reset_fade_state(&mut self, clear_both_decks: bool, active_deck: usize) {
+        if clear_both_decks {
+            self.last_frames[0].fill(0.0);
+            self.last_frames[1].fill(0.0);
+        } else {
+            self.last_frames[active_deck].fill(0.0);
+        }
+        self.last_mixed_frame.fill(0.0);
+        self.eq.reset_state();
+    }
+
+    #[inline(always)]
+    fn finish_crossfade(&mut self, active_deck: &mut usize, sync_mixed: bool) {
+        let from = self.xfade_from;
+        let to = self.xfade_to;
+        self.xfade_active = false;
+        self.shared.active_deck.store(to as u8, Ordering::Release);
+        self.shared.decks[from]
+            .drain_requested
+            .store(true, Ordering::Release);
+        self.shared.xfade_state.store(XFADE_IDLE, Ordering::Release);
+        if sync_mixed {
+            let norm_to = self.deck_norm_gain[to];
+            for (lm, &lf) in self
+                .last_mixed_frame
+                .iter_mut()
+                .zip(self.last_frames[to].iter())
+            {
+                *lm = lf * norm_to;
+            }
+        }
+        *active_deck = to;
+    }
+
+    #[inline(always)]
+    fn render_single_deck_frame<T>(
+        &mut self,
+        active_deck: usize,
+        frame: &mut [T],
+        total_gain: f32,
+        channels: usize,
+    ) where
+        T: SizedSample + FromSample<f32>,
+    {
+        render_single_deck_frame_into(
+            self.deck_norm_gain[active_deck],
+            &self.last_frames[active_deck],
+            &mut self.last_mixed_frame,
+            &mut self.work_frame,
+            &mut self.eq,
+            frame,
+            total_gain,
+            channels,
+        );
+    }
+
+    #[inline(always)]
+    fn render_xfade_frame<T>(
+        &mut self,
+        frame: &mut [T],
+        gain_a: f32,
+        gain_b: f32,
+        master: f32,
+        channels: usize,
+    ) where
+        T: SizedSample + FromSample<f32>,
+    {
+        let from = self.xfade_from;
+        let to = self.xfade_to;
+        let eff_a = gain_a * smoothstep(self.deck_a_env) * self.deck_norm_gain[from];
+        let eff_b = gain_b * smoothstep(self.deck_b_env) * self.deck_norm_gain[to];
+        for c in 0..channels {
+            let mixed = self.last_frames[from][c] * eff_a + self.last_frames[to][c] * eff_b;
+            self.last_mixed_frame[c] = mixed;
+            self.work_frame[c] = mixed;
+        }
+        self.eq.process_frame(&mut self.work_frame);
+        for (slot, &w) in frame.iter_mut().zip(&self.work_frame[..channels]) {
+            *slot = T::from_sample(soft_clamp_sample(w * master));
         }
     }
 
@@ -4277,6 +4381,167 @@ fn read_slice_pair(first: &[f32], second: &[f32], offset: usize, dst: &mut [f32]
     }
 }
 
+#[inline(always)]
+fn step_gains_into(
+    volume_gain: &mut f32,
+    deck_norm_gain: &mut [f32; 2],
+    target_vol: f32,
+    target_norm: [f32; 2],
+    step: f32,
+) {
+    *volume_gain = step_toward(*volume_gain, target_vol, step);
+    deck_norm_gain[0] = step_toward(deck_norm_gain[0], target_norm[0], step);
+    deck_norm_gain[1] = step_toward(deck_norm_gain[1], target_norm[1], step);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn render_single_deck_frame_into<T>(
+    norm: f32,
+    last_frame: &[f32],
+    last_mixed_frame: &mut [f32],
+    work_frame: &mut [f32],
+    eq: &mut GraphicEq,
+    frame: &mut [T],
+    total_gain: f32,
+    channels: usize,
+) where
+    T: SizedSample + FromSample<f32>,
+{
+    if eq.is_active() {
+        for c in 0..channels {
+            let s = last_frame[c] * norm;
+            last_mixed_frame[c] = s;
+            work_frame[c] = s;
+        }
+        eq.process_frame(work_frame);
+        for (slot, &w) in frame.iter_mut().zip(&work_frame[..channels]) {
+            *slot = T::from_sample(soft_clamp_sample(w * total_gain));
+        }
+    } else {
+        for (slot, (&lf, lm)) in frame
+            .iter_mut()
+            .zip(last_frame.iter().zip(last_mixed_frame.iter_mut()))
+        {
+            let s = lf * norm;
+            *lm = s;
+            *slot = T::from_sample(sanitize_sample(s * total_gain));
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn render_fade_out_mode<T>(
+    ctx: &mut AudioCallbackContext,
+    aligned_out: &mut [T],
+    total_frames: usize,
+    channels: usize,
+    active_deck: &mut usize,
+    frames_consumed: &mut [u64; 2],
+    target_vol: f32,
+    target_norm: [f32; 2],
+    gain_step_per_frame: f32,
+    env_step_per_frame: f32,
+    is_flushing: bool,
+) where
+    T: SizedSample + FromSample<f32>,
+{
+    let finish_zero = |ctx: &mut AudioCallbackContext, rem_frames: usize| {
+        ctx.volume_gain = target_vol;
+        if is_flushing {
+            ctx.deck_norm_gain = target_norm;
+        } else {
+            let step_all = gain_step_per_frame * rem_frames as f32;
+            ctx.deck_norm_gain[0] = step_toward(ctx.deck_norm_gain[0], target_norm[0], step_all);
+            ctx.deck_norm_gain[1] = step_toward(ctx.deck_norm_gain[1], target_norm[1], step_all);
+            ctx.shared.fade_complete.store(true, Ordering::Release);
+        }
+    };
+
+    if ctx.transport_env == 0.0 {
+        aligned_out.fill(T::EQUILIBRIUM);
+        finish_zero(ctx, total_frames);
+        return;
+    }
+
+    for f_idx in 0..total_frames {
+        if ctx.transport_env == 0.0 {
+            aligned_out[f_idx * channels..].fill(T::EQUILIBRIUM);
+            finish_zero(ctx, total_frames - f_idx);
+            break;
+        }
+        let frame = &mut aligned_out[f_idx * channels..(f_idx + 1) * channels];
+        ctx.step_gains(target_vol, target_norm, gain_step_per_frame);
+
+        if ctx.xfade_active {
+            let from = ctx.xfade_from;
+            let to = ctx.xfade_to;
+            let (gain_a, gain_b) = if is_flushing {
+                ctx.xfade_stepper.current(ctx.xfade_pos, ctx.xfade_total)
+            } else {
+                ctx.xfade_stepper.next_gains(ctx.xfade_pos, ctx.xfade_total)
+            };
+            let got_a = consume_or_hold_last_frame(
+                &mut ctx.consumers[from],
+                &mut ctx.last_frames[from],
+                channels,
+            );
+            let got_b = consume_or_hold_last_frame(
+                &mut ctx.consumers[to],
+                &mut ctx.last_frames[to],
+                channels,
+            );
+            if !is_flushing {
+                if got_a {
+                    frames_consumed[from] += 1;
+                }
+                if got_b {
+                    frames_consumed[to] += 1;
+                }
+            }
+            ctx.transport_env = (ctx.transport_env - env_step_per_frame).max(0.0);
+            let master = smoothstep(ctx.transport_env) * ctx.volume_gain;
+            ctx.render_xfade_frame(frame, gain_a, gain_b, master, channels);
+            if !is_flushing {
+                ctx.xfade_pos += 1;
+                if ctx.xfade_pos >= ctx.xfade_total {
+                    ctx.finish_crossfade(active_deck, false);
+                }
+            }
+            if ctx.transport_env == 0.0 {
+                if is_flushing {
+                    ctx.reset_fade_state(true, *active_deck);
+                    ctx.xfade_active = false;
+                } else {
+                    ctx.last_mixed_frame.fill(0.0);
+                    ctx.eq.reset_state();
+                    ctx.shared.fade_complete.store(true, Ordering::Release);
+                }
+            }
+        } else {
+            let deck = *active_deck;
+            if consume_or_hold_last_frame(
+                &mut ctx.consumers[deck],
+                &mut ctx.last_frames[deck],
+                channels,
+            ) && !is_flushing
+            {
+                frames_consumed[deck] += 1;
+            }
+            ctx.transport_env = (ctx.transport_env - env_step_per_frame).max(0.0);
+            let total_gain = smoothstep(ctx.transport_env) * ctx.volume_gain;
+            ctx.render_single_deck_frame(deck, frame, total_gain, channels);
+            if ctx.transport_env == 0.0 {
+                ctx.reset_fade_state(is_flushing, deck);
+                if !is_flushing {
+                    ctx.shared.fade_complete.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 fn render_audio_callback<T>(
     ctx: &mut AudioCallbackContext,
@@ -4318,6 +4583,7 @@ fn render_audio_callback<T>(
             ctx.xfade_to = to;
             ctx.xfade_pos = 0;
             ctx.xfade_total = total;
+            ctx.xfade_stepper = EqualPowerStepper::start(total);
             ctx.deck_a_env = 1.0;
             ctx.deck_b_env = 1.0;
             ctx.deck_norm_gain[to] = target_norm[to];
@@ -4366,7 +4632,6 @@ fn render_audio_callback<T>(
                         let mut mix_buf = [0.0f32; CALLBACK_BLOCK_SAMPLES];
                         let mut master_gains = [0.0f32; CALLBACK_BLOCK_SAMPLES];
                         let eq_active = ctx.eq.is_active();
-                        let xfade_total_f32 = ctx.xfade_total as f32;
 
                         let mut done = 0usize;
                         while done < batch {
@@ -4379,20 +4644,15 @@ fn render_audio_callback<T>(
                             for (k, master_slot) in
                                 master_gains.iter_mut().enumerate().take(sub_frames)
                             {
-                                ctx.volume_gain =
-                                    step_toward(ctx.volume_gain, target_vol, gain_step_per_frame);
-                                ctx.deck_norm_gain[0] = step_toward(
-                                    ctx.deck_norm_gain[0],
-                                    target_norm[0],
+                                step_gains_into(
+                                    &mut ctx.volume_gain,
+                                    &mut ctx.deck_norm_gain,
+                                    target_vol,
+                                    target_norm,
                                     gain_step_per_frame,
                                 );
-                                ctx.deck_norm_gain[1] = step_toward(
-                                    ctx.deck_norm_gain[1],
-                                    target_norm[1],
-                                    gain_step_per_frame,
-                                );
-                                let t = (ctx.xfade_pos as f32) / xfade_total_f32;
-                                let (gain_a, gain_b) = equal_power_gains(t);
+                                let (gain_a, gain_b) =
+                                    ctx.xfade_stepper.next_gains(ctx.xfade_pos, ctx.xfade_total);
                                 ctx.deck_a_env = (ctx.deck_a_env + env_step_per_frame).min(1.0);
                                 ctx.deck_b_env = (ctx.deck_b_env + env_step_per_frame).min(1.0);
                                 ctx.transport_env =
@@ -4450,15 +4710,7 @@ fn render_audio_callback<T>(
                         frame_pos += batch;
 
                         if ctx.xfade_pos >= ctx.xfade_total {
-                            // Zero-gap, zero-click promotion of Deck B -> active_deck inside the callback!
-                            ctx.xfade_active = false;
-                            ctx.shared.active_deck.store(to as u8, Ordering::Release);
-                            ctx.shared.decks[from]
-                                .drain_requested
-                                .store(true, Ordering::Release);
-                            ctx.shared.xfade_state.store(XFADE_IDLE, Ordering::Release);
-                            ctx.last_mixed_frame.copy_from_slice(&ctx.last_frames[to]);
-                            active_deck = to;
+                            ctx.finish_crossfade(&mut active_deck, true);
                         }
                         continue;
                     }
@@ -4466,14 +4718,8 @@ fn render_audio_callback<T>(
 
                 // Fallback single-frame crossfade path (handles dry deck / early EOF smooth 10ms decay).
                 let frame = &mut aligned_out[frame_pos * channels..(frame_pos + 1) * channels];
-                ctx.volume_gain = step_toward(ctx.volume_gain, target_vol, gain_step_per_frame);
-                ctx.deck_norm_gain[0] =
-                    step_toward(ctx.deck_norm_gain[0], target_norm[0], gain_step_per_frame);
-                ctx.deck_norm_gain[1] =
-                    step_toward(ctx.deck_norm_gain[1], target_norm[1], gain_step_per_frame);
-
-                let t = (ctx.xfade_pos as f32) / (ctx.xfade_total as f32);
-                let (gain_a, gain_b) = equal_power_gains(t);
+                ctx.step_gains(target_vol, target_norm, gain_step_per_frame);
+                let (gain_a, gain_b) = ctx.xfade_stepper.next_gains(ctx.xfade_pos, ctx.xfade_total);
 
                 let got_a = consume_or_hold_last_frame(
                     &mut ctx.consumers[from],
@@ -4484,7 +4730,6 @@ fn render_audio_callback<T>(
                     frames_consumed[from] += 1;
                     ctx.deck_a_env = (ctx.deck_a_env + env_step_per_frame).min(1.0);
                 } else if ctx.deck_a_env > 0.0 {
-                    // Deck A hit EOF/dry early before crossfade ended: decay Deck A smoothly over 10ms.
                     ctx.deck_a_env = (ctx.deck_a_env - env_step_per_frame).max(0.0);
                     if ctx.deck_a_env == 0.0 {
                         ctx.last_frames[from].fill(0.0);
@@ -4512,31 +4757,13 @@ fn render_audio_callback<T>(
                     ctx.transport_env = (ctx.transport_env - env_step_per_frame).max(0.0);
                 }
 
-                let eff_a = gain_a * smoothstep(ctx.deck_a_env) * ctx.deck_norm_gain[from];
-                let eff_b = gain_b * smoothstep(ctx.deck_b_env) * ctx.deck_norm_gain[to];
                 let master = smoothstep(ctx.transport_env) * ctx.volume_gain;
-
-                for c in 0..channels {
-                    let mixed = ctx.last_frames[from][c] * eff_a + ctx.last_frames[to][c] * eff_b;
-                    ctx.last_mixed_frame[c] = mixed;
-                    ctx.work_frame[c] = mixed;
-                }
-                ctx.eq.process_frame(&mut ctx.work_frame);
-                for (slot, &w) in frame.iter_mut().zip(&ctx.work_frame[..channels]) {
-                    *slot = T::from_sample(soft_clamp_sample(w * master));
-                }
+                ctx.render_xfade_frame(frame, gain_a, gain_b, master, channels);
 
                 ctx.xfade_pos += 1;
                 frame_pos += 1;
                 if ctx.xfade_pos >= ctx.xfade_total {
-                    ctx.xfade_active = false;
-                    ctx.shared.active_deck.store(to as u8, Ordering::Release);
-                    ctx.shared.decks[from]
-                        .drain_requested
-                        .store(true, Ordering::Release);
-                    ctx.shared.xfade_state.store(XFADE_IDLE, Ordering::Release);
-                    ctx.last_mixed_frame.copy_from_slice(&ctx.last_frames[to]);
-                    active_deck = to;
+                    ctx.finish_crossfade(&mut active_deck, true);
                 }
             }
 
@@ -4558,39 +4785,28 @@ fn render_audio_callback<T>(
                             && ctx.transport_env == 1.0;
 
                         if gains_steady && !eq_active {
-                            // Hot steady-state path (~99% of playback without EQ):
-                            // zero atomics, single precomputed gain, single sanitize per sample.
+                            // Hot steady-state path (~99% of playback without EQ).
                             let norm = ctx.deck_norm_gain[active_deck];
                             let vol = ctx.volume_gain;
                             let combined = norm * vol;
-                            let n1 = first.len();
+                            let (out1, out2) = out_slice.split_at_mut(first.len());
                             if combined == 0.0 {
                                 out_slice.fill(T::EQUILIBRIUM);
                             } else if combined == 1.0 {
-                                for (dst, &raw) in out_slice[..n1].iter_mut().zip(first.iter()) {
-                                    *dst = T::from_sample(sanitize_sample(raw));
-                                }
-                                if !second.is_empty() {
-                                    for (dst, &raw) in out_slice[n1..].iter_mut().zip(second.iter()) {
+                                for (dst_s, src_s) in [(out1, first), (out2, second)] {
+                                    for (dst, &raw) in dst_s.iter_mut().zip(src_s.iter()) {
                                         *dst = T::from_sample(sanitize_sample(raw));
                                     }
                                 }
                             } else if (0.0..=1.0).contains(&combined) {
-                                for (dst, &raw) in out_slice[..n1].iter_mut().zip(first.iter()) {
-                                    *dst = T::from_sample(sanitize_sample(raw) * combined);
-                                }
-                                if !second.is_empty() {
-                                    for (dst, &raw) in out_slice[n1..].iter_mut().zip(second.iter()) {
+                                for (dst_s, src_s) in [(out1, first), (out2, second)] {
+                                    for (dst, &raw) in dst_s.iter_mut().zip(src_s.iter()) {
                                         *dst = T::from_sample(sanitize_sample(raw) * combined);
                                     }
                                 }
                             } else {
-                                for (dst, &raw) in out_slice[..n1].iter_mut().zip(first.iter()) {
-                                    let s = sanitize_sample(raw) * norm;
-                                    *dst = T::from_sample(sanitize_sample(s * vol));
-                                }
-                                if !second.is_empty() {
-                                    for (dst, &raw) in out_slice[n1..].iter_mut().zip(second.iter()) {
+                                for (dst_s, src_s) in [(out1, first), (out2, second)] {
+                                    for (dst, &raw) in dst_s.iter_mut().zip(src_s.iter()) {
                                         let s = sanitize_sample(raw) * norm;
                                         *dst = T::from_sample(sanitize_sample(s * vol));
                                     }
@@ -4655,19 +4871,11 @@ fn render_audio_callback<T>(
                                 for (k, gain_slot) in
                                     total_gains.iter_mut().enumerate().take(sub_frames)
                                 {
-                                    ctx.volume_gain = step_toward(
-                                        ctx.volume_gain,
+                                    step_gains_into(
+                                        &mut ctx.volume_gain,
+                                        &mut ctx.deck_norm_gain,
                                         target_vol,
-                                        gain_step_per_frame,
-                                    );
-                                    ctx.deck_norm_gain[0] = step_toward(
-                                        ctx.deck_norm_gain[0],
-                                        target_norm[0],
-                                        gain_step_per_frame,
-                                    );
-                                    ctx.deck_norm_gain[1] = step_toward(
-                                        ctx.deck_norm_gain[1],
-                                        target_norm[1],
+                                        target_norm,
                                         gain_step_per_frame,
                                     );
                                     ctx.transport_env =
@@ -4694,27 +4902,19 @@ fn render_audio_callback<T>(
                                 let dst_block = &mut out_slice[sample_off..sample_off + sub_samples];
                                 if eq_active {
                                     ctx.eq.process_interleaved(&mut buf[..sub_samples]);
-                                    for (k, out_frame) in
-                                        dst_block.chunks_exact_mut(channels).enumerate()
-                                    {
-                                        let g = total_gains[k];
-                                        let base = k * channels;
-                                        for c in 0..channels {
-                                            out_frame[c] = T::from_sample(soft_clamp_sample(
-                                                buf[base + c] * g,
-                                            ));
-                                        }
-                                    }
-                                } else {
-                                    for (k, out_frame) in
-                                        dst_block.chunks_exact_mut(channels).enumerate()
-                                    {
-                                        let g = total_gains[k];
-                                        let base = k * channels;
-                                        for c in 0..channels {
-                                            out_frame[c] =
-                                                T::from_sample(sanitize_sample(buf[base + c] * g));
-                                        }
+                                }
+                                for (k, out_frame) in
+                                    dst_block.chunks_exact_mut(channels).enumerate()
+                                {
+                                    let g = total_gains[k];
+                                    let base = k * channels;
+                                    for c in 0..channels {
+                                        let v = buf[base + c] * g;
+                                        out_frame[c] = T::from_sample(if eq_active {
+                                            soft_clamp_sample(v)
+                                        } else {
+                                            sanitize_sample(v)
+                                        });
                                     }
                                 }
                                 done += sub_frames;
@@ -4731,46 +4931,27 @@ fn render_audio_callback<T>(
                                 for s in &mut ctx.last_frames[active_deck] {
                                     *s = sanitize_sample(*s);
                                 }
-                                ctx.volume_gain =
-                                    step_toward(ctx.volume_gain, target_vol, gain_step_per_frame);
-                                ctx.deck_norm_gain[0] = step_toward(
-                                    ctx.deck_norm_gain[0],
-                                    target_norm[0],
-                                    gain_step_per_frame,
-                                );
-                                ctx.deck_norm_gain[1] = step_toward(
-                                    ctx.deck_norm_gain[1],
-                                    target_norm[1],
+                                step_gains_into(
+                                    &mut ctx.volume_gain,
+                                    &mut ctx.deck_norm_gain,
+                                    target_vol,
+                                    target_norm,
                                     gain_step_per_frame,
                                 );
                                 ctx.transport_env =
                                     (ctx.transport_env + env_step_per_frame).min(1.0);
-                                let norm = ctx.deck_norm_gain[active_deck];
                                 let total_gain = smoothstep(ctx.transport_env) * ctx.volume_gain;
                                 let frame = &mut out_slice[k * channels..(k + 1) * channels];
-                                if eq_active {
-                                    for c in 0..channels {
-                                        let s = ctx.last_frames[active_deck][c] * norm;
-                                        ctx.last_mixed_frame[c] = s;
-                                        ctx.work_frame[c] = s;
-                                    }
-                                    ctx.eq.process_frame(&mut ctx.work_frame);
-                                    for (slot, &w) in
-                                        frame.iter_mut().zip(&ctx.work_frame[..channels])
-                                    {
-                                        *slot = T::from_sample(soft_clamp_sample(w * total_gain));
-                                    }
-                                } else {
-                                    for (slot, (&lf, lm)) in frame.iter_mut().zip(
-                                        ctx.last_frames[active_deck]
-                                            .iter()
-                                            .zip(ctx.last_mixed_frame.iter_mut()),
-                                    ) {
-                                        let s = lf * norm;
-                                        *lm = s;
-                                        *slot = T::from_sample(sanitize_sample(s * total_gain));
-                                    }
-                                }
+                                render_single_deck_frame_into(
+                                    ctx.deck_norm_gain[active_deck],
+                                    &ctx.last_frames[active_deck],
+                                    &mut ctx.last_mixed_frame,
+                                    &mut ctx.work_frame,
+                                    &mut ctx.eq,
+                                    frame,
+                                    total_gain,
+                                    channels,
+                                );
                             }
                         }
 
@@ -4783,291 +4964,50 @@ fn render_audio_callback<T>(
                 // (3) Underrun tail (if ring buffer ran dry before the end of this callback).
                 while frame_pos < total_frames {
                     if ctx.transport_env == 0.0 {
-                        let rem = (total_frames - frame_pos) as f32;
-                        let step_all = gain_step_per_frame * rem;
-                        ctx.volume_gain = step_toward(ctx.volume_gain, target_vol, step_all);
-                        ctx.deck_norm_gain[0] =
-                            step_toward(ctx.deck_norm_gain[0], target_norm[0], step_all);
-                        ctx.deck_norm_gain[1] =
-                            step_toward(ctx.deck_norm_gain[1], target_norm[1], step_all);
+                        let step_all = gain_step_per_frame * (total_frames - frame_pos) as f32;
+                        ctx.step_gains(target_vol, target_norm, step_all);
                         aligned_out[frame_pos * channels..].fill(T::EQUILIBRIUM);
                         break;
                     }
                     let frame = &mut aligned_out[frame_pos * channels..(frame_pos + 1) * channels];
-                    ctx.volume_gain =
-                        step_toward(ctx.volume_gain, target_vol, gain_step_per_frame);
-                    ctx.deck_norm_gain[0] =
-                        step_toward(ctx.deck_norm_gain[0], target_norm[0], gain_step_per_frame);
-                    ctx.deck_norm_gain[1] =
-                        step_toward(ctx.deck_norm_gain[1], target_norm[1], gain_step_per_frame);
-
-                    // Ring buffer underrun: smoothly ramp down from last_frame to 0.0 instead of hard-popping.
+                    ctx.step_gains(target_vol, target_norm, gain_step_per_frame);
                     ctx.transport_env = (ctx.transport_env - env_step_per_frame).max(0.0);
-                    let norm = ctx.deck_norm_gain[active_deck];
                     let total_gain = smoothstep(ctx.transport_env) * ctx.volume_gain;
-                    if ctx.eq.is_active() {
-                        for c in 0..channels {
-                            let s = ctx.last_frames[active_deck][c] * norm;
-                            ctx.last_mixed_frame[c] = s;
-                            ctx.work_frame[c] = s;
-                        }
-                        ctx.eq.process_frame(&mut ctx.work_frame);
-                        for (slot, &w) in frame.iter_mut().zip(&ctx.work_frame[..channels]) {
-                            *slot = T::from_sample(soft_clamp_sample(w * total_gain));
-                        }
-                    } else {
-                        for (slot, (&lf, lm)) in frame.iter_mut().zip(
-                            ctx.last_frames[active_deck]
-                                .iter()
-                                .zip(ctx.last_mixed_frame.iter_mut()),
-                        ) {
-                            let s = lf * norm;
-                            *lm = s;
-                            *slot = T::from_sample(sanitize_sample(s * total_gain));
-                        }
-                    }
+                    ctx.render_single_deck_frame(active_deck, frame, total_gain, channels);
                     if ctx.transport_env == 0.0 {
-                        ctx.last_frames[active_deck].fill(0.0);
-                        ctx.last_mixed_frame.fill(0.0);
-                        ctx.eq.reset_state();
+                        ctx.reset_fade_state(false, active_deck);
                     }
                     frame_pos += 1;
                 }
             }
         }
-        MODE_PAUSING => {
-            if ctx.transport_env == 0.0 {
-                aligned_out.fill(T::EQUILIBRIUM);
-                ctx.volume_gain = target_vol;
-                let step_all = gain_step_per_frame * total_frames as f32;
-                ctx.deck_norm_gain[0] =
-                    step_toward(ctx.deck_norm_gain[0], target_norm[0], step_all);
-                ctx.deck_norm_gain[1] =
-                    step_toward(ctx.deck_norm_gain[1], target_norm[1], step_all);
-                ctx.shared.fade_complete.store(true, Ordering::Release);
-            } else {
-                let mut f_idx = 0usize;
-                while f_idx < total_frames {
-                    if ctx.transport_env == 0.0 {
-                        aligned_out[f_idx * channels..].fill(T::EQUILIBRIUM);
-                        ctx.volume_gain = target_vol;
-                        let step_all = gain_step_per_frame * (total_frames - f_idx) as f32;
-                        ctx.deck_norm_gain[0] =
-                            step_toward(ctx.deck_norm_gain[0], target_norm[0], step_all);
-                        ctx.deck_norm_gain[1] =
-                            step_toward(ctx.deck_norm_gain[1], target_norm[1], step_all);
-                        ctx.shared.fade_complete.store(true, Ordering::Release);
-                        break;
-                    }
-                    let frame = &mut aligned_out[f_idx * channels..(f_idx + 1) * channels];
-                    ctx.volume_gain =
-                        step_toward(ctx.volume_gain, target_vol, gain_step_per_frame);
-                    ctx.deck_norm_gain[0] =
-                        step_toward(ctx.deck_norm_gain[0], target_norm[0], gain_step_per_frame);
-                    ctx.deck_norm_gain[1] =
-                        step_toward(ctx.deck_norm_gain[1], target_norm[1], gain_step_per_frame);
-
-                    if ctx.xfade_active {
-                        let from = ctx.xfade_from;
-                        let to = ctx.xfade_to;
-                        let t = (ctx.xfade_pos as f32) / (ctx.xfade_total as f32);
-                        let (gain_a, gain_b) = equal_power_gains(t);
-                        if consume_or_hold_last_frame(
-                            &mut ctx.consumers[from],
-                            &mut ctx.last_frames[from],
-                            channels,
-                        ) {
-                            frames_consumed[from] += 1;
-                        }
-                        if consume_or_hold_last_frame(
-                            &mut ctx.consumers[to],
-                            &mut ctx.last_frames[to],
-                            channels,
-                        ) {
-                            frames_consumed[to] += 1;
-                        }
-                        ctx.transport_env = (ctx.transport_env - env_step_per_frame).max(0.0);
-                        let eff_a = gain_a * smoothstep(ctx.deck_a_env) * ctx.deck_norm_gain[from];
-                        let eff_b = gain_b * smoothstep(ctx.deck_b_env) * ctx.deck_norm_gain[to];
-                        let master = smoothstep(ctx.transport_env) * ctx.volume_gain;
-                        for c in 0..channels {
-                            let mixed =
-                                ctx.last_frames[from][c] * eff_a + ctx.last_frames[to][c] * eff_b;
-                            ctx.last_mixed_frame[c] = mixed;
-                            ctx.work_frame[c] = mixed;
-                        }
-                        ctx.eq.process_frame(&mut ctx.work_frame);
-                        for (slot, &w) in frame.iter_mut().zip(&ctx.work_frame[..channels]) {
-                            *slot = T::from_sample(soft_clamp_sample(w * master));
-                        }
-                        ctx.xfade_pos += 1;
-                        if ctx.xfade_pos >= ctx.xfade_total {
-                            ctx.xfade_active = false;
-                            ctx.shared.active_deck.store(to as u8, Ordering::Release);
-                            ctx.shared.decks[from]
-                                .drain_requested
-                                .store(true, Ordering::Release);
-                            ctx.shared.xfade_state.store(XFADE_IDLE, Ordering::Release);
-                            active_deck = to;
-                        }
-                        if ctx.transport_env == 0.0 {
-                            ctx.last_mixed_frame.fill(0.0);
-                            ctx.eq.reset_state();
-                            ctx.shared.fade_complete.store(true, Ordering::Release);
-                        }
-                    } else {
-                        // Prefer fading out using the real outgoing audio tail (keeping remaining buffer intact for instant resume).
-                        if consume_or_hold_last_frame(
-                            &mut ctx.consumers[active_deck],
-                            &mut ctx.last_frames[active_deck],
-                            channels,
-                        ) {
-                            frames_consumed[active_deck] += 1;
-                        }
-                        ctx.transport_env = (ctx.transport_env - env_step_per_frame).max(0.0);
-                        let norm = ctx.deck_norm_gain[active_deck];
-                        let total_gain = smoothstep(ctx.transport_env) * ctx.volume_gain;
-                        if ctx.eq.is_active() {
-                            for c in 0..channels {
-                                let s = ctx.last_frames[active_deck][c] * norm;
-                                ctx.last_mixed_frame[c] = s;
-                                ctx.work_frame[c] = s;
-                            }
-                            ctx.eq.process_frame(&mut ctx.work_frame);
-                            for (slot, &w) in frame.iter_mut().zip(&ctx.work_frame[..channels]) {
-                                *slot = T::from_sample(soft_clamp_sample(w * total_gain));
-                            }
-                        } else {
-                            for (slot, (&lf, lm)) in frame.iter_mut().zip(
-                                ctx.last_frames[active_deck]
-                                    .iter()
-                                    .zip(ctx.last_mixed_frame.iter_mut()),
-                            ) {
-                                let s = lf * norm;
-                                *lm = s;
-                                *slot = T::from_sample(sanitize_sample(s * total_gain));
-                            }
-                        }
-                        if ctx.transport_env == 0.0 {
-                            ctx.last_frames[active_deck].fill(0.0);
-                            ctx.last_mixed_frame.fill(0.0);
-                            ctx.eq.reset_state();
-                            ctx.shared.fade_complete.store(true, Ordering::Release);
-                        }
-                    }
-                    f_idx += 1;
-                }
-            }
-        }
-        MODE_FLUSHING => {
-            if ctx.transport_env == 0.0 {
-                aligned_out.fill(T::EQUILIBRIUM);
-                ctx.volume_gain = target_vol;
-                ctx.deck_norm_gain = target_norm;
-            } else {
-                let mut f_idx = 0usize;
-                while f_idx < total_frames {
-                    if ctx.transport_env == 0.0 {
-                        aligned_out[f_idx * channels..].fill(T::EQUILIBRIUM);
-                        ctx.volume_gain = target_vol;
-                        ctx.deck_norm_gain = target_norm;
-                        break;
-                    }
-                    let frame = &mut aligned_out[f_idx * channels..(f_idx + 1) * channels];
-                    ctx.volume_gain =
-                        step_toward(ctx.volume_gain, target_vol, gain_step_per_frame);
-                    ctx.deck_norm_gain[0] =
-                        step_toward(ctx.deck_norm_gain[0], target_norm[0], gain_step_per_frame);
-                    ctx.deck_norm_gain[1] =
-                        step_toward(ctx.deck_norm_gain[1], target_norm[1], gain_step_per_frame);
-
-                    if ctx.xfade_active {
-                        let from = ctx.xfade_from;
-                        let to = ctx.xfade_to;
-                        let t = (ctx.xfade_pos as f32) / (ctx.xfade_total as f32);
-                        let (gain_a, gain_b) = equal_power_gains(t);
-                        let _ = consume_or_hold_last_frame(
-                            &mut ctx.consumers[from],
-                            &mut ctx.last_frames[from],
-                            channels,
-                        );
-                        let _ = consume_or_hold_last_frame(
-                            &mut ctx.consumers[to],
-                            &mut ctx.last_frames[to],
-                            channels,
-                        );
-                        ctx.transport_env = (ctx.transport_env - env_step_per_frame).max(0.0);
-                        let eff_a = gain_a * smoothstep(ctx.deck_a_env) * ctx.deck_norm_gain[from];
-                        let eff_b = gain_b * smoothstep(ctx.deck_b_env) * ctx.deck_norm_gain[to];
-                        let master = smoothstep(ctx.transport_env) * ctx.volume_gain;
-                        for c in 0..channels {
-                            let mixed =
-                                ctx.last_frames[from][c] * eff_a + ctx.last_frames[to][c] * eff_b;
-                            ctx.last_mixed_frame[c] = mixed;
-                            ctx.work_frame[c] = mixed;
-                        }
-                        ctx.eq.process_frame(&mut ctx.work_frame);
-                        for (slot, &w) in frame.iter_mut().zip(&ctx.work_frame[..channels]) {
-                            *slot = T::from_sample(soft_clamp_sample(w * master));
-                        }
-                        if ctx.transport_env == 0.0 {
-                            ctx.last_frames[0].fill(0.0);
-                            ctx.last_frames[1].fill(0.0);
-                            ctx.last_mixed_frame.fill(0.0);
-                            ctx.eq.reset_state();
-                            ctx.xfade_active = false;
-                        }
-                    } else {
-                        // Smooth 10ms fade-out of the outgoing track/pre-seek tail BEFORE draining old frames.
-                        let _ = consume_or_hold_last_frame(
-                            &mut ctx.consumers[active_deck],
-                            &mut ctx.last_frames[active_deck],
-                            channels,
-                        );
-                        ctx.transport_env = (ctx.transport_env - env_step_per_frame).max(0.0);
-                        let norm = ctx.deck_norm_gain[active_deck];
-                        let total_gain = smoothstep(ctx.transport_env) * ctx.volume_gain;
-                        if ctx.eq.is_active() {
-                            for c in 0..channels {
-                                let s = ctx.last_frames[active_deck][c] * norm;
-                                ctx.last_mixed_frame[c] = s;
-                                ctx.work_frame[c] = s;
-                            }
-                            ctx.eq.process_frame(&mut ctx.work_frame);
-                            for (slot, &w) in frame.iter_mut().zip(&ctx.work_frame[..channels]) {
-                                *slot = T::from_sample(soft_clamp_sample(w * total_gain));
-                            }
-                        } else {
-                            for (slot, (&lf, lm)) in frame.iter_mut().zip(
-                                ctx.last_frames[active_deck]
-                                    .iter()
-                                    .zip(ctx.last_mixed_frame.iter_mut()),
-                            ) {
-                                let s = lf * norm;
-                                *lm = s;
-                                *slot = T::from_sample(sanitize_sample(s * total_gain));
-                            }
-                        }
-                        if ctx.transport_env == 0.0 {
-                            ctx.last_frames[0].fill(0.0);
-                            ctx.last_frames[1].fill(0.0);
-                            ctx.last_mixed_frame.fill(0.0);
-                            ctx.eq.reset_state();
-                        }
-                    }
-                    f_idx += 1;
-                }
-            }
+        MODE_PAUSING | MODE_FLUSHING => {
+            render_fade_out_mode(
+                ctx,
+                aligned_out,
+                total_frames,
+                channels,
+                &mut active_deck,
+                &mut frames_consumed,
+                target_vol,
+                target_norm,
+                gain_step_per_frame,
+                env_step_per_frame,
+                mode == MODE_FLUSHING,
+            );
         }
         _ => {
             // MODE_SILENT: hold silence without consuming or draining the ring buffers.
+            // AD-09 defensive sync: ensure local `xfade_active` never stays stale once shared state is IDLE.
+            if ctx.shared.xfade_state.load(Ordering::Acquire) == XFADE_IDLE {
+                ctx.xfade_active = false;
+            }
             if ctx.transport_env == 0.0 {
                 aligned_out.fill(T::EQUILIBRIUM);
                 ctx.volume_gain = target_vol;
                 ctx.deck_norm_gain = target_norm;
             } else {
-                let mut f_idx = 0usize;
-                while f_idx < total_frames {
+                for f_idx in 0..total_frames {
                     if ctx.transport_env == 0.0 {
                         aligned_out[f_idx * channels..].fill(T::EQUILIBRIUM);
                         ctx.volume_gain = target_vol;
@@ -5075,24 +5015,15 @@ fn render_audio_callback<T>(
                         break;
                     }
                     let frame = &mut aligned_out[f_idx * channels..(f_idx + 1) * channels];
-                    ctx.volume_gain =
-                        step_toward(ctx.volume_gain, target_vol, gain_step_per_frame);
-                    ctx.deck_norm_gain[0] =
-                        step_toward(ctx.deck_norm_gain[0], target_norm[0], gain_step_per_frame);
-                    ctx.deck_norm_gain[1] =
-                        step_toward(ctx.deck_norm_gain[1], target_norm[1], gain_step_per_frame);
+                    ctx.step_gains(target_vol, target_norm, gain_step_per_frame);
                     ctx.transport_env = (ctx.transport_env - env_step_per_frame).max(0.0);
                     let total_gain = smoothstep(ctx.transport_env) * ctx.volume_gain;
                     for (slot, &s) in frame.iter_mut().zip(ctx.last_mixed_frame.iter()) {
                         *slot = T::from_sample(sanitize_sample(s * total_gain));
                     }
                     if ctx.transport_env == 0.0 {
-                        ctx.last_frames[0].fill(0.0);
-                        ctx.last_frames[1].fill(0.0);
-                        ctx.last_mixed_frame.fill(0.0);
-                        ctx.eq.reset_state();
+                        ctx.reset_fade_state(true, active_deck);
                     }
-                    f_idx += 1;
                 }
             }
         }
@@ -5512,6 +5443,7 @@ impl NativeAudioEngine {
         self.inner.set_quality(quality);
     }
 
+    #[cfg(test)]
     pub fn crossfade_seconds(&self) -> u8 {
         self.inner.crossfade_seconds()
     }
@@ -5544,8 +5476,521 @@ const _: fn() = || {
 };
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn equal_power_gains(t: f32) -> (f32, f32) {
+        super::equal_power_gains(t)
+    }
+
+    pub(crate) fn run_equal_power_stepper(
+        total_frames: u64,
+        sample_positions: &[u64],
+    ) -> Vec<(u64, (f32, f32))> {
+        let mut stepper = EqualPowerStepper::start(total_frames);
+        let mut out = Vec::new();
+        let mut wanted = sample_positions.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut next_idx = 0usize;
+        let max_pos = wanted.last().copied().unwrap_or(0).min(total_frames);
+        for pos in 0..=max_pos {
+            let g = stepper.next_gains(pos, total_frames);
+            if next_idx < wanted.len() && wanted[next_idx] == pos {
+                out.push((pos, g));
+                next_idx += 1;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn effective_crossfade_ms(
+        crossfade_seconds: u8,
+        duration_a_ms: u64,
+        duration_b_ms: Option<u64>,
+    ) -> u64 {
+        super::effective_crossfade_ms(crossfade_seconds, duration_a_ms, duration_b_ms)
+    }
+
+    pub(crate) fn sanitize_sample(sample: f32) -> f32 {
+        super::sanitize_sample(sample)
+    }
+
+    pub(crate) fn soft_clamp_sample(sample: f32) -> f32 {
+        super::soft_clamp_sample(sample)
+    }
+
+    pub(crate) fn step_toward(current: f32, target: f32, max_step: f32) -> f32 {
+        super::step_toward(current, target, max_step)
+    }
+
+    pub(crate) fn is_valid_decoded_spec(channels: usize, rate: u32) -> bool {
+        super::is_valid_decoded_spec(channels, rate)
+    }
+
+    pub(crate) fn aligned_ring_capacity(out_rate: u32, out_channels: usize) -> usize {
+        super::aligned_ring_capacity(out_rate, out_channels)
+    }
+
+    pub(crate) fn read_slice_pair(
+        first: &[f32],
+        second: &[f32],
+        offset: usize,
+        dst: &mut [f32],
+    ) {
+        super::read_slice_pair(first, second, offset, dst);
+    }
+
+    pub(crate) fn push_frames_aligned(
+        capacity: usize,
+        samples: &[f32],
+        channels: usize,
+    ) -> (usize, Vec<f32>) {
+        let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(capacity);
+        let pushed = super::push_frames(&mut prod, samples, channels);
+        let mut drained = Vec::with_capacity(pushed);
+        while let Ok(v) = cons.pop() {
+            drained.push(v);
+        }
+        (pushed, drained)
+    }
+
+    pub(crate) fn resample_chunks(
+        in_rate: u32,
+        out_rate: u32,
+        channels: usize,
+        chunks: &[Vec<f32>],
+    ) -> Vec<f32> {
+        let mut resampler = LinearResampler::new(in_rate, out_rate, channels);
+        let mut out = Vec::new();
+        for c in chunks {
+            resampler.process(c, &mut out);
+        }
+        out
+    }
+
+    pub(crate) fn map_channels_parity(
+        in_channels: usize,
+        out_channels: usize,
+        frames: usize,
+        interleaved: &[f32],
+    ) -> (Vec<f32>, Vec<f32>) {
+        use symphonia::core::audio::{Channels, SignalSpec};
+        let mut out_interleaved = Vec::new();
+        super::map_channels(interleaved, in_channels, out_channels, &mut out_interleaved);
+        let ch_mask = match in_channels {
+            1 => Channels::FRONT_LEFT,
+            2 => Channels::FRONT_LEFT | Channels::FRONT_RIGHT,
+            4 => {
+                Channels::FRONT_LEFT
+                    | Channels::FRONT_RIGHT
+                    | Channels::REAR_LEFT
+                    | Channels::REAR_RIGHT
+            }
+            _ => {
+                Channels::FRONT_LEFT
+                    | Channels::FRONT_RIGHT
+                    | Channels::FRONT_CENTRE
+                    | Channels::LFE1
+                    | Channels::REAR_LEFT
+                    | Channels::REAR_RIGHT
+            }
+        };
+        let mut planar = AudioBuffer::<f32>::new(frames as u64, SignalSpec::new(48_000, ch_mask));
+        planar.render_reserved(Some(frames));
+        for c in 0..in_channels {
+            let dst = planar.chan_mut(c);
+            for (f, s) in dst.iter_mut().enumerate().take(frames) {
+                *s = interleaved[f * in_channels + c];
+            }
+        }
+        let mut out_planar = Vec::new();
+        super::map_planar_f32_channels(&planar, in_channels, out_channels, &mut out_planar);
+        (out_interleaved, out_planar)
+    }
+
+    pub(crate) fn calc_time_to_ms(seconds: u64, frac: f64) -> u64 {
+        super::calc_time_to_ms(symphonia::core::units::Time::new(seconds, frac))
+    }
+
+    /// Exercises B33 (L/R alignment across underruns/flushes), B34 (NaN/Inf sanitization +
+    /// generation barrier), and AD-01/AD-05/AD-09 callback invariants directly on `render_audio_callback`.
+    pub(crate) fn run_callback_tagged_lr_and_adversarial(
+        rate: u32,
+        blocks: &[Vec<f32>],
+        flush_after_block: Option<usize>,
+    ) -> Result<Vec<f32>, String> {
+        let channels = 2usize;
+        let cap = aligned_ring_capacity(rate, channels);
+        let (handle, shared, mut ctx, gain_step, env_step) =
+            tests::test_callback_rig(rate, channels, cap, 1.0, 1.0);
+        let cancel = AtomicBool::new(false);
+        if !handle.acquire_for_generation(1, &cancel, || true) {
+            return Err("failed to acquire gen 1".into());
+        }
+        shared.mode.store(MODE_PLAYING, Ordering::Release);
+        let mut all_out = Vec::new();
+        let mut render_buf = vec![0.0f32; 256];
+        for (idx, blk) in blocks.iter().enumerate() {
+            let _ = handle.try_push_for_generation(0, 1, blk, channels);
+            render_audio_callback(&mut ctx, &mut render_buf, gain_step, env_step);
+            all_out.extend_from_slice(&render_buf);
+            if flush_after_block == Some(idx) {
+                handle.request_flush();
+                // Old generation MUST NOT commit samples after flush!
+                if handle.try_push_for_generation(0, 1, &[0.5, -0.5], channels).is_some() {
+                    return Err("stale generation pushed samples after flush".into());
+                }
+                render_audio_callback(&mut ctx, &mut render_buf, gain_step, env_step);
+                all_out.extend_from_slice(&render_buf);
+            }
+        }
+        Ok(all_out)
+    }
+
+    /// Exercises AD-09: `flush_and_hold_silent` clears `xfade_active` and never returns `true`
+    /// while rings are non-empty.
+    pub(crate) fn test_ad09_silent_clears_xfade_and_respects_empty_rings() -> Result<(), String> {
+        let (handle, shared, mut ctx, gain_step, env_step) =
+            tests::test_callback_rig(48_000, 2, aligned_ring_capacity(48_000, 2), 1.0, 1.0);
+        let cancel = AtomicBool::new(false);
+        if !handle.acquire_for_generation(1, &cancel, || true) {
+            return Err("acquire failed".into());
+        }
+        shared.mode.store(MODE_PLAYING, Ordering::Release);
+        let _ = handle.try_push_for_generation(0, 1, &[0.25, -0.25, 0.25, -0.25], 2);
+        // Without a live callback draining the ring, flush_and_hold_silent must NOT falsely succeed.
+        let flushed = handle.flush_and_hold_silent(0, 1, &cancel);
+        if flushed {
+            return Err("flush_and_hold_silent returned true while rings still held unread frames".into());
+        }
+        // Now drain via callback and verify MODE_SILENT defensively clears ctx.xfade_active.
+        ctx.xfade_active = true;
+        shared.mode.store(MODE_SILENT, Ordering::Release);
+        let mut buf = vec![0.0f32; 64];
+        render_audio_callback(&mut ctx, &mut buf, gain_step, env_step);
+        if ctx.xfade_active {
+            return Err("MODE_SILENT failed to clear ctx.xfade_active".into());
+        }
+        Ok(())
+    }
+
+    /// Exercises B10 (position freeze across PC <-> AirPlay), B09 (non-deadlocking disconnect),
+    /// B29 (AirPlay volume/mute memory), B36 (Ended->seek->play & set_quality), and AD-10 (seek clamp).
+    pub(crate) fn test_position_freeze_formula(
+        base_ms: u64,
+        played_frames: u64,
+        rate: u32,
+        latency_ms: u32,
+        duration_ms: u64,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<(u64, u64), String> {
+        let engine = tests::test_engine(rt);
+        let shared = Arc::new(OutputSharedState::new_with_dsp(
+            rate,
+            2,
+            aligned_ring_capacity(rate, 2),
+            Arc::clone(&engine.inner.volume),
+            Arc::clone(&engine.inner.muted),
+            Arc::clone(&engine.inner.normalize),
+            Arc::clone(&engine.inner.eq_gains_bits),
+            Arc::clone(&engine.inner.eq_generation),
+        ));
+        shared
+            .output_latency_ms
+            .store(latency_ms, Ordering::Release);
+        let (prod_a, _ca) = rtrb::RingBuffer::<f32>::new(shared.ring_capacity);
+        let (prod_b, _cb) = rtrb::RingBuffer::<f32>::new(shared.ring_capacity);
+        shared.mode.store(MODE_PLAYING, Ordering::Release);
+        shared.decks[0].owner_generation.store(1, Ordering::Release);
+        shared.decks[0]
+            .played_frames
+            .store(played_frames, Ordering::Release);
+        *lock_unpoison(&engine.inner.output.active) = Some(Arc::new(OutputHandle {
+            producers: [Mutex::new(prod_a), Mutex::new(prod_b)],
+            shared: Arc::clone(&shared),
+        }));
+        let worker = WorkerHandle::new(1, base_ms, 0);
+        worker.attach_output(&shared, 0);
+        worker.ready.store(true, Ordering::Release);
+        {
+            let mut g = lock_unpoison(&engine.inner.state);
+            g.gen_alloc = 1;
+            g.generation = 1;
+            g.start_ms = base_ms;
+            g.worker = Some(worker);
+            g.player.video_id = Some("dQw4w9WgXcQ".to_string());
+            g.player.status = PlayerStatus::Playing;
+            g.player.duration_ms = duration_ms;
+            g.player.position_ms = base_ms;
+        }
+        let _pull = engine.inner.on_airplay_session_ready(100, 40);
+        let got = lock_unpoison(&engine.inner.state).start_ms;
+        let elapsed_ms = ((played_frames as u128 * 1000) / rate as u128) as u64;
+        let heard_ms = elapsed_ms.saturating_sub(u64::from(latency_ms));
+        let expected = base_ms.saturating_add(heard_ms).min(duration_ms);
+        Ok((got, expected))
+    }
+
+    pub(crate) fn test_seek_after_ended_quality_and_ad10(
+        seek_ms: u64,
+        duration_ms: u64,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<(), String> {
+        let engine = tests::test_engine(rt);
+        // AD-10: seek with huge u64 (incl. > i64::MAX) clamps cleanly to i64::MAX without negative sentinel.
+        {
+            let mut g = lock_unpoison(&engine.inner.state);
+            g.player.video_id = Some("dQw4w9WgXcQ".to_string());
+            g.player.status = PlayerStatus::Ended;
+            g.player.duration_ms = duration_ms;
+            g.player.position_ms = duration_ms;
+        }
+        engine.seek(seek_ms);
+        let st = engine.state();
+        if st.position_ms > i64::MAX as u64 {
+            return Err(format!("AD-10: position_ms exceeded i64::MAX: {}", st.position_ms));
+        }
+        if duration_ms > 0 && st.position_ms > duration_ms {
+            return Err(format!("seek exceeded duration: {} > {duration_ms}", st.position_ms));
+        }
+        // B36: Ended -> seek transitions to Paused at target, and set_quality(same) keeps generation.
+        if st.status != PlayerStatus::Paused {
+            return Err(format!("B36: Ended->seek expected Paused, got {:?}", st.status));
+        }
+        let gen_before = lock_unpoison(&engine.inner.state).generation;
+        let cur_q = engine.quality();
+        engine.set_quality(cur_q);
+        let gen_after = lock_unpoison(&engine.inner.state).generation;
+        if gen_before != gen_after {
+            return Err("B36: set_quality(same) bumped generation".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn test_b29_airplay_volume_memory(
+        pc_vol: u8,
+        ap_init: u8,
+        ap_raise: u8,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<(), String> {
+        let engine = tests::test_engine(rt);
+        engine.set_volume(pc_vol);
+        engine.set_muted(false);
+        let _pull = engine.inner.on_airplay_session_ready(100, ap_init);
+        if engine.state().volume != ap_init.min(100) {
+            return Err("AirPlay init volume not applied".into());
+        }
+        engine.set_muted(true);
+        // Receiver reporting 0 (-144 dB) while muted MUST NOT clobber remembered volume.
+        engine.inner.apply_airplay_device_volume(0);
+        if !engine.state().muted || engine.state().volume != ap_init.min(100) {
+            return Err("B29: muted poll clobbered remembered AirPlay volume".into());
+        }
+        if ap_raise > 0 {
+            let clamped = ap_raise.min(100);
+            engine.inner.apply_airplay_device_volume(clamped);
+            if engine.state().muted || engine.state().volume != clamped {
+                return Err("B29: external raise failed to unmute & sync".into());
+            }
+        }
+        engine.inner.on_airplay_session_disconnected(false);
+        if engine.state().volume != pc_vol.min(100) || engine.state().muted {
+            return Err("B29: disconnect failed to restore saved local PC volume".into());
+        }
+        Ok(())
+    }
+
+    /// B09, AD-07, AD-08: Verifies concurrent `airplay_disconnect` / `set_volume` / `set_muted`
+    /// never deadlocks within bounded timeout and leaves `!is_airplay_mode()` + `Disconnected`,
+    /// and verifies `fail_generation` clears `Loading` cleanly so subsequent `play()` is never wedged.
+    pub(crate) fn test_b09_ad07_ad08_disconnect_and_loading_recovery(
+        vol: u8,
+        muted: bool,
+        rt: &tokio::runtime::Handle,
+    ) -> Result<(), String> {
+        let engine = Arc::new(tests::test_engine(rt));
+        engine.attach_airplay(None, Arc::new(|_| {}));
+        let _pull = engine.inner.on_airplay_session_ready(100, vol.min(100));
+        if let Some(ap) = lock_unpoison(&engine.inner.airplay).clone() {
+            ap.force_connected_for_test();
+        }
+        {
+            let mut g = lock_unpoison(&engine.inner.state);
+            g.player.video_id = Some("dQw4w9WgXcQ".to_string());
+            g.player.status = PlayerStatus::Playing;
+            g.player.duration_ms = 213_000;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let e1 = Arc::clone(&engine);
+        let e2 = Arc::clone(&engine);
+        let t1 = std::thread::spawn(move || {
+            e1.set_volume(vol);
+            e1.set_muted(muted);
+            e1.airplay_disconnect();
+            let _ = tx.send(());
+        });
+        let t2 = std::thread::spawn(move || {
+            e2.set_volume(vol.wrapping_add(10) % 101);
+            let _ = e2.airplay_state();
+        });
+        if rx.recv_timeout(Duration::from_secs(2)).is_err() {
+            return Err("B09/AD-07: concurrent airplay_disconnect deadlocked!".into());
+        }
+        let _ = t1.join();
+        let _ = t2.join();
+        if engine.inner.output.is_airplay_mode() {
+            return Err("B09: output remained in AirPlay mode after disconnect".into());
+        }
+        if engine.airplay_state().status != AirPlayStatus::Disconnected {
+            return Err("B09: AirPlay status not Disconnected after disconnect".into());
+        }
+
+        // AD-08: fail_generation on a Loading worker transitions out of Loading cleanly
+        let gen = {
+            let mut g = lock_unpoison(&engine.inner.state);
+            let next_g = g.alloc_generation();
+            g.generation = next_g;
+            g.worker = Some(WorkerHandle::new(next_g, 0, 0));
+            g.player.status = PlayerStatus::Loading;
+            next_g
+        };
+        engine.inner.fail_generation(gen, "simulated acquire failure".into());
+        if engine.state().status == PlayerStatus::Loading {
+            return Err("AD-08: engine remained wedged in Loading after fail_generation".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_engine_with_state(
+        rt: &tokio::runtime::Handle,
+    ) -> (NativeAudioEngine, Arc<Mutex<Vec<PlayerState>>>) {
+        let emitted = Arc::new(Mutex::new(Vec::<PlayerState>::new()));
+        let emitted_cb = Arc::clone(&emitted);
+        let engine = NativeAudioEngine::new(
+            reqwest::Client::new(),
+            rt.clone(),
+            AudioEngineCallbacks {
+                read_cookie: Arc::new(String::new),
+                on_state: Arc::new(move |st| emitted_cb.lock().unwrap().push(st)),
+                on_key: Arc::new(|_| {}),
+                on_crossfaded: Arc::new(|_| {}),
+            },
+        );
+        (engine, emitted)
+    }
+
+    pub(super) fn test_engine(rt: &tokio::runtime::Handle) -> NativeAudioEngine {
+        test_engine_with_state(rt).0
+    }
+
+    pub(super) fn test_callback_rig(
+        out_rate: u32,
+        channels: usize,
+        ring_capacity: usize,
+        init_vol: f32,
+        init_env: f32,
+    ) -> (Arc<OutputHandle>, Arc<OutputSharedState>, AudioCallbackContext, f32, f32) {
+        let (prod_a, cons_a) = RingBuffer::<f32>::new(ring_capacity);
+        let (prod_b, cons_b) = RingBuffer::<f32>::new(ring_capacity);
+        let shared = Arc::new(OutputSharedState::new(
+            out_rate,
+            channels,
+            ring_capacity,
+            Arc::new(AtomicU8::new(100)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let handle = Arc::new(OutputHandle {
+            producers: [Mutex::new(prod_a), Mutex::new(prod_b)],
+            shared: Arc::clone(&shared),
+        });
+        let ctx = AudioCallbackContext::new([cons_a, cons_b], Arc::clone(&shared), init_vol, init_env);
+        let gain_step = 1.0 / (out_rate as f32 * (GAIN_RAMP_MS / 1000.0));
+        let env_step = 1.0 / (out_rate as f32 * (FADE_RAMP_MS / 1000.0));
+        (handle, shared, ctx, gain_step, env_step)
+    }
+
+    #[test]
+    fn b2_equal_power_stepper_matches_sin_cos_over_4s_with_zero_drift() {
+        let total = 48_000u64 * 4;
+        let mut stepper = EqualPowerStepper::start(total);
+        let mut max_err = 0.0f32;
+        for pos in 0..total {
+            let (ga, gb) = stepper.next_gains(pos, total);
+            let (ref_a, ref_b) = equal_power_gains(pos as f32 / total as f32);
+            max_err = max_err.max((ga - ref_a).abs()).max((gb - ref_b).abs());
+            assert!((ga * ga + gb * gb - 1.0).abs() < 1e-5);
+        }
+        assert!(max_err < 1e-5, "EqualPowerStepper drifted by {max_err}");
+        assert_eq!(stepper.current(total, total), (0.0, 1.0));
+    }
+
+    #[test]
+    fn ad08_ad09_ad10_ad11_invariants_hold() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = test_engine(rt.handle());
+
+        // AD-10: Huge seek > i64::MAX clamps to i64::MAX (non-negative AtomicI64) instead of wrapping negative.
+        engine.load("dQw4w9WgXcQ".to_string(), false);
+        let w = WorkerHandle::new(1, 0, 0);
+        w.ready.store(true, Ordering::Release);
+        {
+            let mut g = lock_unpoison(&engine.inner.state);
+            g.generation = 1;
+            g.worker = Some(Arc::clone(&w));
+            g.player.duration_ms = 0;
+        }
+        engine.seek(10_000_000_000_000_000_000);
+        let stored = w.seek_request_ms.load(Ordering::Acquire);
+        assert_eq!(stored, i64::MAX);
+        assert!(stored >= 0);
+
+        // AD-11: calc_time_to_ms saturates cleanly without overflow panic on huge Time.
+        assert_eq!(calc_time_to_ms(Time::new(u64::MAX, 0.9)), u64::MAX);
+        assert_eq!(calc_time_to_ms(Time::new(12, 0.345)), 12_345);
+
+        // AD-09: flush_and_hold_silent MUST return false (never switch to MODE_SILENT) if callback never drains ring!
+        let (handle, shared, mut ctx, _, _) =
+            test_callback_rig(48_000, 2, aligned_ring_capacity(48_000, 2), 1.0, 1.0);
+        let cancel = AtomicBool::new(false);
+        assert!(handle.acquire_for_generation(1, &cancel, || true));
+        assert_eq!(handle.try_push_for_generation(0, 1, &[0.5, -0.5, 0.5, -0.5], 2), Some(4));
+        shared.xfade_state.store(XFADE_ACTIVE, Ordering::Release);
+        ctx.xfade_active = true;
+        // Without running audio callback to drain, flush_and_hold_silent must return false (not poison MODE_SILENT).
+        assert!(
+            !handle.flush_and_hold_silent(0, 1, &cancel),
+            "flush_and_hold_silent must fail when rings were not drained"
+        );
+        assert_ne!(shared.mode.load(Ordering::Acquire), MODE_SILENT);
+
+        // AD-08: When acquire_for_generation fails while still current (e.g. AirPlay handle stuck in
+        // MODE_FLUSHING with no consumer pulling), open_and_acquire_output calls fail_generation -> Error
+        // (and sets worker.finished = true) so Engine NEVER deadlocks permanently in Loading!
+        let _pull = engine.inner.output.activate_airplay_sink(100);
+        engine.inner.output.request_flush();
+        let w2 = WorkerHandle::new(2, 0, 0);
+        {
+            let mut g = lock_unpoison(&engine.inner.state);
+            g.generation = 2;
+            g.worker = Some(Arc::clone(&w2));
+            g.player.status = PlayerStatus::Loading;
+        }
+        assert!(engine
+            .inner
+            .open_and_acquire_output(2, &w2.cancel, "ad08 test")
+            .is_none());
+        assert_eq!(engine.state().status, PlayerStatus::Error);
+        assert!(w2.finished.load(Ordering::Acquire));
+    }
 
     #[test]
     fn resampler_passthrough_preserves_samples_exactly() {
@@ -5921,19 +6366,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let emitted = Arc::new(Mutex::new(Vec::<PlayerState>::new()));
-        let emitted_cb = Arc::clone(&emitted);
-
-        let engine = NativeAudioEngine::new(
-            reqwest::Client::new(),
-            rt.handle().clone(),
-            AudioEngineCallbacks {
-                read_cookie: Arc::new(String::new),
-                on_state: Arc::new(move |st| emitted_cb.lock().unwrap().push(st)),
-                on_key: Arc::new(|_| {}),
-                on_crossfaded: Arc::new(|_| {}),
-            },
-        );
+        let (engine, emitted) = test_engine_with_state(rt.handle());
 
         assert_eq!(engine.state().status, PlayerStatus::Idle);
 
@@ -6204,23 +6637,8 @@ mod tests {
     fn generation_barrier_prevents_old_and_new_track_interleaving() {
         let channels = 2usize;
         let out_rate = 48_000u32;
-        let env_step = 1.0 / (out_rate as f32 * (FADE_RAMP_MS / 1000.0));
-        let ring_capacity = aligned_ring_capacity(out_rate, channels);
-        let (prod_a, cons_a) = RingBuffer::<f32>::new(ring_capacity);
-        let (prod_b, cons_b) = RingBuffer::<f32>::new(ring_capacity);
-        let shared = Arc::new(OutputSharedState::new(
-            out_rate,
-            channels,
-            ring_capacity,
-            Arc::new(AtomicU8::new(100)),
-            Arc::new(AtomicBool::new(false)),
-        ));
-        let handle = Arc::new(OutputHandle {
-            producers: [Mutex::new(prod_a), Mutex::new(prod_b)],
-            shared: Arc::clone(&shared),
-        });
-        let mut ctx =
-            AudioCallbackContext::new([cons_a, cons_b], Arc::clone(&shared), 1.0, 0.0);
+        let (handle, shared, mut ctx, _, env_step) =
+            test_callback_rig(out_rate, channels, aligned_ring_capacity(out_rate, channels), 1.0, 0.0);
         let cancel = AtomicBool::new(false);
 
         // Track A (gen 1): positive constant +0.6.
@@ -6313,19 +6731,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let emitted = Arc::new(Mutex::new(Vec::<PlayerState>::new()));
-        let emitted_cb = Arc::clone(&emitted);
-
-        let engine = NativeAudioEngine::new(
-            reqwest::Client::new(),
-            rt.handle().clone(),
-            AudioEngineCallbacks {
-                read_cookie: Arc::new(String::new),
-                on_state: Arc::new(move |st| emitted_cb.lock().unwrap().push(st)),
-                on_key: Arc::new(|_| {}),
-                on_crossfaded: Arc::new(|_| {}),
-            },
-        );
+        let (engine, emitted) = test_engine_with_state(rt.handle());
         engine.load("dQw4w9WgXcQ".to_string(), false);
         {
             let mut guard = engine.inner.state.lock().unwrap();
@@ -6479,7 +6885,7 @@ mod tests {
             assert!(!resolved.url.is_empty());
             assert!(resolved.duration_ms > 30_000, "expected duration > 30s");
 
-            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel)
+            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel, None)
                 .unwrap_or_else(|e| panic!("open_and_probe_stream failed for {video_id}: {e:?}"));
 
             let (pkts0, frames0, rate0, ch0, peak0) = decode_packets_for_test(&mut opened, 80);
@@ -6529,7 +6935,7 @@ mod tests {
             .expect("yt-dlp fallback resolution must succeed for I0_ZXHzKysc");
         assert_eq!(ytdlp_resolved.source, ResolveSource::YtDlp);
         let mut ytdlp_opened =
-            open_and_probe_stream(&ytdlp_resolved, &http, rt.handle(), &cancel)
+            open_and_probe_stream(&ytdlp_resolved, &http, rt.handle(), &cancel, None)
                 .expect("yt-dlp stream must open and probe cleanly");
         let (ypkts, yframes, yrate, ych, ypeak) = decode_packets_for_test(&mut ytdlp_opened, 40);
         println!(
@@ -6714,7 +7120,7 @@ mod tests {
                 saw_aac_141 = true;
             }
 
-            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel)
+            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel, None)
                 .unwrap_or_else(|e| panic!("open_and_probe_stream failed for {video_id}: {e:?}"));
 
             let (pkts0, frames0, rate0, ch0, peak0) = decode_packets_for_test(&mut opened, 60);
@@ -6778,16 +7184,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let engine = NativeAudioEngine::new(
-            reqwest::Client::new(),
-            rt.handle().clone(),
-            AudioEngineCallbacks {
-                read_cookie: Arc::new(String::new),
-                on_state: Arc::new(|_| {}),
-                on_key: Arc::new(|_| {}),
-                on_crossfaded: Arc::new(|_| {}),
-            },
-        );
+        let engine = test_engine(rt.handle());
         assert_eq!(engine.quality(), AudioQuality::High);
 
         // Changing quality while Idle simply stores the new tier.
@@ -6900,7 +7297,7 @@ mod tests {
                 }
             }
 
-            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel)
+            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel, None)
                 .unwrap_or_else(|e| panic!("open/probe failed for {quality:?}: {e:?}"));
             let (pkts, frames, rate, ch, peak) = decode_packets_for_test(&mut opened, 50);
             println!(
@@ -6955,24 +7352,13 @@ mod tests {
 
         let out_rate = 48_000u32;
         let out_channels = 2usize;
-        let ring_capacity = aligned_ring_capacity(out_rate, out_channels);
-        let (prod_a, cons_a) = RingBuffer::<f32>::new(ring_capacity);
-        let (prod_b, cons_b) = RingBuffer::<f32>::new(ring_capacity);
-        let shared = Arc::new(OutputSharedState::new(
+        let (handle, shared, mut ctx, gain_step, env_step) = test_callback_rig(
             out_rate,
             out_channels,
-            ring_capacity,
-            Arc::new(AtomicU8::new(100)),
-            Arc::new(AtomicBool::new(false)),
-        ));
-        let handle = Arc::new(OutputHandle {
-            producers: [Mutex::new(prod_a), Mutex::new(prod_b)],
-            shared: Arc::clone(&shared),
-        });
-        let mut ctx =
-            AudioCallbackContext::new([cons_a, cons_b], Arc::clone(&shared), 1.0, 0.0);
-        let gain_step = 1.0 / (out_rate as f32 * (GAIN_RAMP_MS / 1000.0));
-        let env_step = 1.0 / (out_rate as f32 * (FADE_RAMP_MS / 1000.0));
+            aligned_ring_capacity(out_rate, out_channels),
+            1.0,
+            0.0,
+        );
 
         let mut all_pcm: Vec<f32> = Vec::new();
         let mut switch_frames: Vec<usize> = Vec::new();
@@ -6988,7 +7374,7 @@ mod tests {
                     &cancel,
                 ))
                 .unwrap_or_else(|e| panic!("resolve failed for {label}: {e:?}"));
-            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel)
+            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel, None)
                 .unwrap_or_else(|e| panic!("open/probe failed for {label}: {e:?}"));
 
             // Seek straight into a loud chorus (~60s) with Opus SeekPreRoll so every switch
@@ -7230,24 +7616,13 @@ mod tests {
     fn callback_equal_power_crossfade_mixes_promotes_and_handles_pause_early_eof_and_flush() {
         let channels = 2usize;
         let out_rate = 48_000u32;
-        let env_step = 1.0 / (out_rate as f32 * (FADE_RAMP_MS / 1000.0)); // 480 frames = 10 ms
-        let gain_step = 1.0 / (out_rate as f32 * (GAIN_RAMP_MS / 1000.0));
-        let ring_capacity = aligned_ring_capacity(out_rate, channels);
-        let (prod_a, cons_a) = RingBuffer::<f32>::new(ring_capacity);
-        let (prod_b, cons_b) = RingBuffer::<f32>::new(ring_capacity);
-        let shared = Arc::new(OutputSharedState::new(
+        let (handle, shared, mut ctx, gain_step, env_step) = test_callback_rig(
             out_rate,
             channels,
-            ring_capacity,
-            Arc::new(AtomicU8::new(100)),
-            Arc::new(AtomicBool::new(false)),
-        ));
-        let handle = Arc::new(OutputHandle {
-            producers: [Mutex::new(prod_a), Mutex::new(prod_b)],
-            shared: Arc::clone(&shared),
-        });
-        let mut ctx =
-            AudioCallbackContext::new([cons_a, cons_b], Arc::clone(&shared), 1.0, 1.0);
+            aligned_ring_capacity(out_rate, channels),
+            1.0,
+            1.0,
+        );
         let cancel = AtomicBool::new(false);
 
         // 1. Steady Deck 0 (+0.6) crossfading into Deck 1 (-0.6) over 2400 frames (50 ms),
@@ -7395,16 +7770,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let engine = NativeAudioEngine::new(
-            reqwest::Client::new(),
-            rt.handle().clone(),
-            AudioEngineCallbacks {
-                read_cookie: Arc::new(String::new),
-                on_state: Arc::new(|_| {}),
-                on_key: Arc::new(|_| {}),
-                on_crossfaded: Arc::new(|_| {}),
-            },
-        );
+        let engine = test_engine(rt.handle());
 
         assert_eq!(engine.crossfade_seconds(), DEFAULT_CROSSFADE_SECONDS);
         engine.set_crossfade(8);
@@ -7504,24 +7870,13 @@ mod tests {
         // 1. Real-PCM dual-deck equal-power crossfade waveform verification (1.0s overlap at 48 kHz stereo).
         let out_rate = 48_000u32;
         let out_channels = 2usize;
-        let ring_capacity = aligned_ring_capacity(out_rate, out_channels);
-        let (prod_a, cons_a) = RingBuffer::<f32>::new(ring_capacity);
-        let (prod_b, cons_b) = RingBuffer::<f32>::new(ring_capacity);
-        let shared = Arc::new(OutputSharedState::new(
+        let (handle, shared, mut ctx, gain_step, env_step) = test_callback_rig(
             out_rate,
             out_channels,
-            ring_capacity,
-            Arc::new(AtomicU8::new(100)),
-            Arc::new(AtomicBool::new(false)),
-        ));
-        let handle = Arc::new(OutputHandle {
-            producers: [Mutex::new(prod_a), Mutex::new(prod_b)],
-            shared: Arc::clone(&shared),
-        });
-        let mut ctx =
-            AudioCallbackContext::new([cons_a, cons_b], Arc::clone(&shared), 1.0, 0.0);
-        let gain_step = 1.0 / (out_rate as f32 * (GAIN_RAMP_MS / 1000.0));
-        let env_step = 1.0 / (out_rate as f32 * (FADE_RAMP_MS / 1000.0));
+            aligned_ring_capacity(out_rate, out_channels),
+            1.0,
+            0.0,
+        );
 
         let decode_segment = |vid: &str, seek_ms: u64, target_frames: usize| -> (ResolvedAudio, Vec<f32>) {
             let resolved = rt
@@ -7533,7 +7888,7 @@ mod tests {
                     &cancel,
                 ))
                 .unwrap_or_else(|e| panic!("resolve failed for {vid}: {e:?}"));
-            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel)
+            let mut opened = open_and_probe_stream(&resolved, &http, rt.handle(), &cancel, None)
                 .unwrap_or_else(|e| panic!("open/probe failed for {vid}: {e:?}"));
             let _ = seek_with_preroll(
                 opened.format.as_mut(),
@@ -7817,16 +8172,7 @@ mod tests {
     #[test]
     fn airplay_volume_sync_preserves_local_volume_and_handles_mute_and_external_raise() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let engine = NativeAudioEngine::new(
-            reqwest::Client::new(),
-            rt.handle().clone(),
-            AudioEngineCallbacks {
-                read_cookie: Arc::new(String::new),
-                on_state: Arc::new(|_| {}),
-                on_key: Arc::new(|_| {}),
-                on_crossfaded: Arc::new(|_| {}),
-            },
-        );
+        let engine = test_engine(rt.handle());
 
         // User had PC speakers at 82%, unmuted.
         engine.set_volume(82);
@@ -7862,16 +8208,7 @@ mod tests {
     #[test]
     fn airplay_output_switch_preserves_live_playback_position_in_both_directions() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let engine = NativeAudioEngine::new(
-            reqwest::Client::new(),
-            rt.handle().clone(),
-            AudioEngineCallbacks {
-                read_cookie: Arc::new(String::new),
-                on_state: Arc::new(|_| {}),
-                on_key: Arc::new(|_| {}),
-                on_crossfaded: Arc::new(|_| {}),
-            },
-        );
+        let engine = test_engine(rt.handle());
 
         // Simulate an active track playing on local 48 kHz WASAPI at 65.000s (started from 0:00).
         let pc_shared = Arc::new(OutputSharedState::new_with_dsp(
@@ -7961,16 +8298,7 @@ mod tests {
     #[test]
     fn airplay_disconnect_while_playing_never_deadlocks_and_emits_disconnected() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let engine = Arc::new(NativeAudioEngine::new(
-            reqwest::Client::new(),
-            rt.handle().clone(),
-            AudioEngineCallbacks {
-                read_cookie: Arc::new(String::new),
-                on_state: Arc::new(|_| {}),
-                on_key: Arc::new(|_| {}),
-                on_crossfaded: Arc::new(|_| {}),
-            },
-        ));
+        let engine = Arc::new(test_engine(rt.handle()));
 
         let seen_statuses = Arc::new(Mutex::new(Vec::<AirPlayStatus>::new()));
         let seen_c = Arc::clone(&seen_statuses);

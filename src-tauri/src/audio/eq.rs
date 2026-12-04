@@ -1,11 +1,11 @@
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
 pub const EQ_BAND_COUNT: usize = 5;
-const EQ_FREQUENCIES: [f32; EQ_BAND_COUNT] = [60.0, 230.0, 910.0, 3600.0, 14000.0];
+const EQ_FREQUENCIES: [f64; EQ_BAND_COUNT] = [60.0, 230.0, 910.0, 3600.0, 14000.0];
 const EQ_MIN_DB: f32 = -12.0;
 const EQ_MAX_DB: f32 = 12.0;
 
-const FLAT_EPSILON_DB: f32 = 0.05;
+const FLAT_EPSILON_DB: f64 = 0.05;
 const MAX_LOUDNESS_ATTENUATION_DB: f32 = 18.0;
 
 /// Computes linear playback gain from YouTube's `playerConfig.audioConfig.loudnessDb`.
@@ -36,11 +36,11 @@ pub fn clamp_eq_band_db(db: f32) -> f32 {
 
 #[derive(Debug, Clone, Copy)]
 struct BiquadCoeffs {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
     bypass: bool,
 }
 
@@ -54,16 +54,16 @@ impl BiquadCoeffs {
         bypass: true,
     };
 
-    /// RBJ Audio EQ Cookbook low-shelf filter (S = 1.0).
-    fn low_shelf(sample_rate: f32, freq: f32, gain_db: f32) -> Self {
+    /// RBJ Audio EQ Cookbook low-shelf filter (S = 1.0), computed in `f64` to eliminate
+    /// catastrophic cancellation and unstable poles at high sample rates (192–768 kHz).
+    fn low_shelf(sample_rate: f64, freq: f64, gain_db: f64) -> Self {
         if gain_db.abs() < FLAT_EPSILON_DB || freq <= 0.0 || freq >= sample_rate * 0.45 {
             return Self::IDENTITY;
         }
-        let a = 10.0_f32.powf(gain_db / 40.0);
+        let a = 10.0_f64.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * freq / sample_rate;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / 2.0 * 2.0_f32.sqrt();
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / 2.0 * std::f64::consts::SQRT_2;
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
@@ -76,15 +76,14 @@ impl BiquadCoeffs {
         Self::normalize(b0, b1, b2, a0, a1, a2)
     }
 
-    /// RBJ Audio EQ Cookbook peaking EQ filter (Q = 1.1).
-    fn peaking(sample_rate: f32, freq: f32, gain_db: f32, q: f32) -> Self {
+    /// RBJ Audio EQ Cookbook peaking EQ filter (Q = 1.1), computed in `f64`.
+    fn peaking(sample_rate: f64, freq: f64, gain_db: f64, q: f64) -> Self {
         if gain_db.abs() < FLAT_EPSILON_DB || freq <= 0.0 || freq >= sample_rate * 0.45 {
             return Self::IDENTITY;
         }
-        let a = 10.0_f32.powf(gain_db / 40.0);
+        let a = 10.0_f64.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * freq / sample_rate;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
+        let (sin_w0, cos_w0) = w0.sin_cos();
         let alpha = sin_w0 / (2.0 * q);
 
         let b0 = 1.0 + alpha * a;
@@ -97,16 +96,15 @@ impl BiquadCoeffs {
         Self::normalize(b0, b1, b2, a0, a1, a2)
     }
 
-    /// RBJ Audio EQ Cookbook high-shelf filter (S = 1.0).
-    fn high_shelf(sample_rate: f32, freq: f32, gain_db: f32) -> Self {
+    /// RBJ Audio EQ Cookbook high-shelf filter (S = 1.0), computed in `f64`.
+    fn high_shelf(sample_rate: f64, freq: f64, gain_db: f64) -> Self {
         if gain_db.abs() < FLAT_EPSILON_DB || freq <= 0.0 || freq >= sample_rate * 0.45 {
             return Self::IDENTITY;
         }
-        let a = 10.0_f32.powf(gain_db / 40.0);
+        let a = 10.0_f64.powf(gain_db / 40.0);
         let w0 = 2.0 * PI * freq / sample_rate;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / 2.0 * 2.0_f32.sqrt();
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / 2.0 * std::f64::consts::SQRT_2;
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
 
         let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
@@ -119,7 +117,7 @@ impl BiquadCoeffs {
         Self::normalize(b0, b1, b2, a0, a1, a2)
     }
 
-    fn normalize(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Self {
+    fn normalize(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
         if !a0.is_finite() || a0.abs() < 1e-12 {
             return Self::IDENTITY;
         }
@@ -132,12 +130,16 @@ impl BiquadCoeffs {
             a2: a2 * inv,
             bypass: false,
         };
-        if c.b0.is_finite()
+        // Verify finiteness AND Jury stability criterion (|a2| < 1, 1 + a1 + a2 > 0, 1 - a1 + a2 > 0)
+        // so all poles strictly satisfy |z| < 1 even at extreme sample rates.
+        let finite = c.b0.is_finite()
             && c.b1.is_finite()
             && c.b2.is_finite()
             && c.a1.is_finite()
-            && c.a2.is_finite()
-        {
+            && c.a2.is_finite();
+        let jury_stable =
+            c.a2.abs() < 1.0 && (1.0 + c.a1 + c.a2) > 1e-12 && (1.0 - c.a1 + c.a2) > 1e-12;
+        if finite && jury_stable {
             c
         } else {
             Self::IDENTITY
@@ -145,24 +147,42 @@ impl BiquadCoeffs {
     }
 }
 
+/// Executes one Direct Form II Transposed biquad step in `f64`, flushing subnormals and
+/// guaranteeing neither `y` nor the stored delay state `[z1, z2]` ever becomes non-finite
+/// or overflows `f32` range.
+#[inline(always)]
+fn step_biquad(x: f64, c: &BiquadCoeffs, s: &mut [f64; 2]) -> f64 {
+    let y = c.b0 * x + s[0];
+    let z1 = c.b1 * x - c.a1 * y + s[1];
+    let z2 = c.b2 * x - c.a2 * y;
+    if y.is_finite() && z1.is_finite() && z2.is_finite() && (y as f32).is_finite() {
+        s[0] = if z1.abs() < 1e-24 { 0.0 } else { z1 };
+        s[1] = if z2.abs() < 1e-24 { 0.0 } else { z2 };
+        y
+    } else {
+        *s = [0.0, 0.0];
+        0.0
+    }
+}
+
 /// Real-time safe 5-band graphic equalizer (zero allocations in `process_frame` / `process_interleaved`).
 pub(crate) struct GraphicEq {
-    sample_rate: f32,
+    sample_rate: f64,
     channels: usize,
     active: bool,
     coeffs: [BiquadCoeffs; EQ_BAND_COUNT],
     active_bands: [usize; EQ_BAND_COUNT],
     active_coeffs: [BiquadCoeffs; EQ_BAND_COUNT],
     active_len: usize,
-    // Per-channel Direct Form II Transposed delay elements `[z1, z2]` per band.
-    state: Vec<[[f32; 2]; EQ_BAND_COUNT]>,
+    // Per-channel Direct Form II Transposed delay elements `[z1, z2]` per band in `f64`.
+    state: Vec<[[f64; 2]; EQ_BAND_COUNT]>,
 }
 
 impl GraphicEq {
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         let channels = channels.max(1);
         Self {
-            sample_rate: sample_rate.max(1) as f32,
+            sample_rate: sample_rate.max(1) as f64,
             channels,
             active: false,
             coeffs: [BiquadCoeffs::IDENTITY; EQ_BAND_COUNT],
@@ -174,7 +194,7 @@ impl GraphicEq {
     }
 
     pub fn set_gains(&mut self, gains_db: [f32; EQ_BAND_COUNT]) {
-        let clamped = gains_db.map(clamp_eq_band_db);
+        let clamped = gains_db.map(|g| f64::from(clamp_eq_band_db(g)));
         let sr = self.sample_rate;
         self.coeffs[0] = BiquadCoeffs::low_shelf(sr, EQ_FREQUENCIES[0], clamped[0]);
         self.coeffs[1] = BiquadCoeffs::peaking(sr, EQ_FREQUENCIES[1], clamped[1], 1.1);
@@ -183,7 +203,12 @@ impl GraphicEq {
         self.coeffs[4] = BiquadCoeffs::high_shelf(sr, EQ_FREQUENCIES[4], clamped[4]);
         let mut active_len = 0;
         for (idx, c) in self.coeffs.iter().enumerate() {
-            if !c.bypass {
+            if c.bypass {
+                // Clear delay state of any bypassed band so re-enabling it later cannot emit a stale transient.
+                for ch_state in &mut self.state {
+                    ch_state[idx] = [0.0; 2];
+                }
+            } else {
                 self.active_bands[active_len] = idx;
                 self.active_coeffs[active_len] = *c;
                 active_len += 1;
@@ -191,9 +216,6 @@ impl GraphicEq {
         }
         self.active_len = active_len;
         self.active = active_len > 0;
-        if !self.active {
-            self.reset_state();
-        }
     }
 
     #[inline]
@@ -215,33 +237,13 @@ impl GraphicEq {
         let n = frame.len().min(self.channels);
         let active_len = self.active_len;
         for (c, sample) in frame.iter_mut().enumerate().take(n) {
-            let mut x = *sample;
+            let mut x = f64::from(*sample);
             let ch_state = &mut self.state[c];
             for i in 0..active_len {
                 let band = self.active_bands[i];
-                let coeff = self.active_coeffs[i];
-                let s = &mut ch_state[band];
-                let y = coeff.b0 * x + s[0];
-                let mut z1 = coeff.b1 * x - coeff.a1 * y + s[1];
-                let mut z2 = coeff.b2 * x - coeff.a2 * y;
-                // Flush subnormals to zero to avoid CPU spikes on quiet tails.
-                if z1.abs() < 1e-24 {
-                    z1 = 0.0;
-                }
-                if z2.abs() < 1e-24 {
-                    z2 = 0.0;
-                }
-                if !y.is_finite() {
-                    s[0] = 0.0;
-                    s[1] = 0.0;
-                    x = 0.0;
-                } else {
-                    s[0] = z1;
-                    s[1] = z2;
-                    x = y;
-                }
+                x = step_biquad(x, &self.active_coeffs[i], &mut ch_state[band]);
             }
-            *sample = x;
+            *sample = x as f32;
         }
     }
 
@@ -257,8 +259,8 @@ impl GraphicEq {
         let ac = &self.active_coeffs[..len];
         match self.channels {
             2 => {
-                let mut st_l = [[0.0f32; 2]; EQ_BAND_COUNT];
-                let mut st_r = [[0.0f32; 2]; EQ_BAND_COUNT];
+                let mut st_l = [[0.0f64; 2]; EQ_BAND_COUNT];
+                let mut st_r = [[0.0f64; 2]; EQ_BAND_COUNT];
                 for i in 0..len {
                     let b = self.active_bands[i];
                     st_l[i] = self.state[0][b];
@@ -266,51 +268,14 @@ impl GraphicEq {
                 }
 
                 for frame in samples.as_chunks_mut::<2>().0 {
-                    let mut xl = frame[0];
-                    let mut xr = frame[1];
+                    let mut xl = f64::from(frame[0]);
+                    let mut xr = f64::from(frame[1]);
                     for (i, c) in ac.iter().enumerate() {
-                        let yl = c.b0 * xl + st_l[i][0];
-                        let yr = c.b0 * xr + st_r[i][0];
-                        let z1l = c.b1 * xl - c.a1 * yl + st_l[i][1];
-                        let z2l = c.b2 * xl - c.a2 * yl;
-                        let z1r = c.b1 * xr - c.a1 * yr + st_r[i][1];
-                        let z2r = c.b2 * xr - c.a2 * yr;
-                        if yl.is_finite() & yr.is_finite() {
-                            st_l[i] = [
-                                if z1l.abs() < 1e-24 { 0.0 } else { z1l },
-                                if z2l.abs() < 1e-24 { 0.0 } else { z2l },
-                            ];
-                            st_r[i] = [
-                                if z1r.abs() < 1e-24 { 0.0 } else { z1r },
-                                if z2r.abs() < 1e-24 { 0.0 } else { z2r },
-                            ];
-                            xl = yl;
-                            xr = yr;
-                        } else {
-                            if !yl.is_finite() {
-                                st_l[i] = [0.0, 0.0];
-                                xl = 0.0;
-                            } else {
-                                st_l[i] = [
-                                    if z1l.abs() < 1e-24 { 0.0 } else { z1l },
-                                    if z2l.abs() < 1e-24 { 0.0 } else { z2l },
-                                ];
-                                xl = yl;
-                            }
-                            if !yr.is_finite() {
-                                st_r[i] = [0.0, 0.0];
-                                xr = 0.0;
-                            } else {
-                                st_r[i] = [
-                                    if z1r.abs() < 1e-24 { 0.0 } else { z1r },
-                                    if z2r.abs() < 1e-24 { 0.0 } else { z2r },
-                                ];
-                                xr = yr;
-                            }
-                        }
+                        xl = step_biquad(xl, c, &mut st_l[i]);
+                        xr = step_biquad(xr, c, &mut st_r[i]);
                     }
-                    frame[0] = xl;
-                    frame[1] = xr;
+                    frame[0] = xl as f32;
+                    frame[1] = xr as f32;
                 }
 
                 for i in 0..len {
@@ -320,29 +285,17 @@ impl GraphicEq {
                 }
             }
             1 => {
-                let mut st = [[0.0f32; 2]; EQ_BAND_COUNT];
+                let mut st = [[0.0f64; 2]; EQ_BAND_COUNT];
                 for (slot, &b) in st.iter_mut().zip(&self.active_bands[..len]) {
                     *slot = self.state[0][b];
                 }
 
                 for sample in samples.iter_mut() {
-                    let mut x = *sample;
+                    let mut x = f64::from(*sample);
                     for (i, c) in ac.iter().enumerate() {
-                        let y = c.b0 * x + st[i][0];
-                        let z1 = c.b1 * x - c.a1 * y + st[i][1];
-                        let z2 = c.b2 * x - c.a2 * y;
-                        if !y.is_finite() {
-                            st[i] = [0.0, 0.0];
-                            x = 0.0;
-                        } else {
-                            st[i] = [
-                                if z1.abs() < 1e-24 { 0.0 } else { z1 },
-                                if z2.abs() < 1e-24 { 0.0 } else { z2 },
-                            ];
-                            x = y;
-                        }
+                        x = step_biquad(x, c, &mut st[i]);
                     }
-                    *sample = x;
+                    *sample = x as f32;
                 }
 
                 for (&slot, &b) in st.iter().zip(&self.active_bands[..len]) {
@@ -359,6 +312,34 @@ impl GraphicEq {
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    /// Returns `(b0, b1, b2, a1, a2, bypass)` for each of the 5 RBJ biquad bands at `(sample_rate, gains)`.
+    pub(crate) fn compute_all_band_coeffs(
+        sample_rate: u32,
+        gains: [f32; EQ_BAND_COUNT],
+    ) -> [(f64, f64, f64, f64, f64, bool); EQ_BAND_COUNT] {
+        let mut eq = GraphicEq::new(sample_rate, 2);
+        eq.set_gains(gains);
+        std::array::from_fn(|i| {
+            let c = eq.coeffs[i];
+            (c.b0, c.b1, c.b2, c.a1, c.a2, c.bypass)
+        })
+    }
+
+    pub(crate) fn eq_state_all_finite(eq: &GraphicEq) -> bool {
+        eq.state
+            .iter()
+            .all(|ch| ch.iter().all(|s| s[0].is_finite() && s[1].is_finite()))
+    }
+
+    pub(crate) fn eq_band_state_is_zero(eq: &GraphicEq, band: usize) -> bool {
+        eq.state.iter().all(|ch| ch[band] == [0.0, 0.0])
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -369,7 +350,7 @@ mod tests {
         let mut sum_sq = 0.0_f64;
         for i in 0..total {
             let t = i as f32 / sample_rate as f32;
-            let mut frame = [(2.0 * PI * freq * t).sin() * 0.25; 2];
+            let mut frame = [(2.0 * std::f32::consts::PI * freq * t).sin() * 0.25; 2];
             eq.process_frame(&mut frame);
             assert!(frame[0].is_finite() && frame[1].is_finite());
             if i >= skip {
@@ -448,7 +429,7 @@ mod tests {
                         } else if i > 400 {
                             1e-26
                         } else {
-                            (2.0 * PI * (120.0 + c as f32 * 310.0) * t).sin() * 0.4
+                            (2.0 * std::f32::consts::PI * (120.0 + c as f32 * 310.0) * t).sin() * 0.4
                         };
                         input.push(s);
                     }
@@ -471,5 +452,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ad02_f64_biquad_is_accurate_and_stable_through_384khz_and_768khz() {
+        for &sr in &[8_000u32, 22_050, 32_000, 44_100, 48_000, 192_000, 384_000, 768_000] {
+            for step in -24..=24 {
+                let db = step as f64 * 0.5;
+                for (idx, &freq) in EQ_FREQUENCIES.iter().enumerate() {
+                    let c = match idx {
+                        0 => BiquadCoeffs::low_shelf(sr as f64, freq, db),
+                        4 => BiquadCoeffs::high_shelf(sr as f64, freq, db),
+                        _ => BiquadCoeffs::peaking(sr as f64, freq, db, 1.1),
+                    };
+                    if !c.bypass {
+                        // Jury stability criterion guarantees both poles satisfy |z| < 1.
+                        assert!(c.a2.abs() < 1.0, "unstable a2 at sr={sr} band={idx} db={db}");
+                        assert!(1.0 + c.a1 + c.a2 > 0.0, "unstable z=+1 at sr={sr} band={idx} db={db}");
+                        assert!(1.0 - c.a1 + c.a2 > 0.0, "unstable z=-1 at sr={sr} band={idx} db={db}");
+                    }
+                }
+            }
+        }
+        // AD-02 exact counterexample: 384 kHz, 60 Hz, -6 dB had -7.064 dB DC error in f32!
+        let c384 = BiquadCoeffs::low_shelf(384_000.0, 60.0, -6.0);
+        let dc_gain = (c384.b0 + c384.b1 + c384.b2) / (1.0 + c384.a1 + c384.a2);
+        let dc_db = 20.0 * dc_gain.log10();
+        assert!((dc_db - (-6.0)).abs() < 1e-4, "expected -6.0 dB DC gain at 384kHz, got {dc_db}");
+
+        // AD-02 exact counterexample: 768 kHz, 60 Hz, +0.35 dB exploded to 1e6 in f32!
+        let mut eq768 = GraphicEq::new(768_000, 1);
+        eq768.set_gains([0.35, 0.0, 0.0, 0.0, 0.0]);
+        let mut imp = [1.0f32];
+        eq768.process_frame(&mut imp);
+        let mut max_abs = imp[0].abs();
+        for _ in 0..10_000 {
+            let mut z = [0.0f32];
+            eq768.process_frame(&mut z);
+            assert!(z[0].is_finite());
+            max_abs = max_abs.max(z[0].abs());
+        }
+        assert!(max_abs < 2.0, "768kHz impulse must remain bounded, got {max_abs}");
+    }
+
+    #[test]
+    fn ad03_bypass_clears_band_state_and_extreme_input_never_stores_nonfinite() {
+        // 1. Disabling Band 0 while Band 1 stays active must zero Band 0's delay state.
+        let mut eq = GraphicEq::new(48_000, 1);
+        eq.set_gains([12.0, 6.0, 0.0, 0.0, 0.0]);
+        for _ in 0..32 {
+            let mut f = [0.5f32];
+            eq.process_frame(&mut f);
+        }
+        eq.set_gains([0.0, 6.0, 0.0, 0.0, 0.0]);
+        assert!(eq.is_active());
+        assert_eq!(eq.state[0][0], [0.0, 0.0]);
+        // Re-enable Band 0 (with Band 1 flat) and feed silence -> exact 0.0 (no stale transient!).
+        eq.set_gains([12.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut silence = [0.0f32];
+        eq.process_frame(&mut silence);
+        assert_eq!(silence[0], 0.0, "re-enabled band must not emit stale transient");
+
+        // 2. Extreme f32 input near f32::MAX must never store NaN/Inf in state or emit non-finite.
+        let mut eq2 = GraphicEq::new(48_000, 1);
+        eq2.set_gains([12.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut huge = [2.5e38_f32];
+        eq2.process_frame(&mut huge);
+        assert!(huge[0].is_finite());
+        assert!(eq2.state[0][0][0].is_finite() && eq2.state[0][0][1].is_finite());
     }
 }

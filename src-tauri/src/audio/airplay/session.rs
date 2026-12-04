@@ -10,11 +10,11 @@ use tokio::sync::{watch, Notify};
 
 use super::dacp::DacpServer;
 use super::discovery::DiscoveredSpeaker;
-use super::log_airplay;
 use super::pairing::{Pairing, PairingError};
 use super::ptp::{clock_id_from_device_id, PtpClock};
 use super::rtsp::{decode_binary_plist_bounded, encode_plist, Message, Rtsp, Wire};
 use super::transport::{AirPlayTransport, PcmPullFn, AIRPLAY_SAMPLE_RATE, RTP_FRAMES};
+use super::{log_airplay, ZeroizingKey, ZeroizingVec};
 
 const MAX_RECEIVER_LATENCY_FRAMES: i64 = 441_000; // 10 seconds @ 44.1 kHz
 
@@ -45,6 +45,34 @@ pub enum AirPlayRemoteCommand {
     Stop,
     Next,
     Previous,
+}
+
+impl AirPlayRemoteCommand {
+    pub(super) fn from_name(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("play") || s.eq_ignore_ascii_case("playresume") {
+            Some(Self::Play)
+        } else if s.eq_ignore_ascii_case("pause") {
+            Some(Self::Pause)
+        } else if s.eq_ignore_ascii_case("playpause") || s.eq_ignore_ascii_case("toggleplaypause") {
+            Some(Self::PlayPause)
+        } else if s.eq_ignore_ascii_case("stop") {
+            Some(Self::Stop)
+        } else if s.eq_ignore_ascii_case("next")
+            || s.eq_ignore_ascii_case("nextitem")
+            || s.eq_ignore_ascii_case("nexttrack")
+        {
+            Some(Self::Next)
+        } else if s.eq_ignore_ascii_case("previous")
+            || s.eq_ignore_ascii_case("prev")
+            || s.eq_ignore_ascii_case("previtem")
+            || s.eq_ignore_ascii_case("previoustrack")
+        {
+            Some(Self::Previous)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -176,30 +204,7 @@ fn parse_command_value(val: &Value) -> Option<AirPlayRemoteCommand> {
             if let Ok(code) = trimmed.parse::<i64>() {
                 return map_command_code(code);
             }
-            if trimmed.eq_ignore_ascii_case("play") || trimmed.eq_ignore_ascii_case("playresume") {
-                Some(AirPlayRemoteCommand::Play)
-            } else if trimmed.eq_ignore_ascii_case("pause") {
-                Some(AirPlayRemoteCommand::Pause)
-            } else if trimmed.eq_ignore_ascii_case("playpause")
-                || trimmed.eq_ignore_ascii_case("toggleplaypause")
-            {
-                Some(AirPlayRemoteCommand::PlayPause)
-            } else if trimmed.eq_ignore_ascii_case("stop") {
-                Some(AirPlayRemoteCommand::Stop)
-            } else if trimmed.eq_ignore_ascii_case("next")
-                || trimmed.eq_ignore_ascii_case("nextitem")
-                || trimmed.eq_ignore_ascii_case("nexttrack")
-            {
-                Some(AirPlayRemoteCommand::Next)
-            } else if trimmed.eq_ignore_ascii_case("previous")
-                || trimmed.eq_ignore_ascii_case("prev")
-                || trimmed.eq_ignore_ascii_case("previtem")
-                || trimmed.eq_ignore_ascii_case("previoustrack")
-            {
-                Some(AirPlayRemoteCommand::Previous)
-            } else {
-                None
-            }
+            AirPlayRemoteCommand::from_name(trimmed)
         }
         _ => None,
     }
@@ -327,20 +332,80 @@ impl SessionControl {
     }
 }
 
+fn zeroize_shk_in_value(val: &mut Value) {
+    if let Value::Dictionary(ref mut root) = val {
+        if let Some(Value::Array(arr)) = root.get_mut("streams") {
+            if let Some(Value::Dictionary(d)) = arr.first_mut() {
+                if let Some(Value::Data(shk)) = d.get_mut("shk") {
+                    zeroize_bytes(shk);
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard for the audio SETUP plist dictionary that zeroizes `streams[0]["shk"]` on all paths.
+struct ShkPlistGuard(Value);
+
+impl Drop for ShkPlistGuard {
+    fn drop(&mut self) {
+        zeroize_shk_in_value(&mut self.0);
+    }
+}
+
+/// Races a handshake/RTSP future against `stop_rx` so cancelled sessions terminate immediately.
+async fn cancellable<F, T, E>(
+    stop_rx: &mut watch::Receiver<bool>,
+    fut: F,
+) -> Result<Option<T>, SessionError>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    SessionError: From<E>,
+{
+    if *stop_rx.borrow() {
+        return Ok(None);
+    }
+    tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|&stopped| stopped) => Ok(None),
+        res = fut => res.map(Some).map_err(SessionError::from),
+    }
+}
+
+fn clear_control_if_generation(
+    control_slot: &Arc<Mutex<Option<(u64, SessionControl)>>>,
+    generation: u64,
+) {
+    let mut slot = lock_unpoison(control_slot);
+    if slot.as_ref().is_some_and(|(g, _)| *g == generation) {
+        *slot = None;
+    }
+}
+
 pub async fn run_session(
     speaker: DiscoveredSpeaker,
     device_id: String,
     requested_latency_ms: u32,
     hooks: SessionHooks,
     mut stop_rx: watch::Receiver<bool>,
-    control_slot: Arc<Mutex<Option<SessionControl>>>,
+    generation: u64,
+    control_slot: Arc<Mutex<Option<(u64, SessionControl)>>>,
 ) -> Result<(), SessionError> {
     let startup_timeout = Duration::from_secs(20);
-    let wire = Wire::connect(speaker.address, speaker.port, startup_timeout).await?;
+    let Some(wire) = cancellable(
+        &mut stop_rx,
+        Wire::connect(speaker.address, speaker.port, startup_timeout),
+    )
+    .await?
+    else {
+        return Ok(());
+    };
     let rtsp = Arc::new(Rtsp::new(wire));
 
     let mut pairing = Pairing::new();
-    pairing.run(&rtsp).await?;
+    if cancellable(&mut stop_rx, pairing.run(&rtsp)).await?.is_none() {
+        return Ok(());
+    }
     rtsp.encrypt(
         pairing.derive_key("Control-Salt", "Control-Write-Encryption-Key")?,
         pairing.derive_key("Control-Salt", "Control-Read-Encryption-Key")?,
@@ -355,6 +420,9 @@ pub async fn run_session(
     }));
     let media_notify = Arc::new(Notify::new());
 
+    if *stop_rx.borrow() {
+        return Ok(());
+    }
     // Start DACP (`_dacp._tcp`) control server before Base SETUP so the receiver can
     // discover `iTunes_Ctrl_<DACP-ID>` for instant volume pushes and remote commands.
     let dacp = {
@@ -437,16 +505,64 @@ pub async fn run_session(
         );
     }
 
-    let base_resp = rtsp
-        .plist("SETUP", None, &Value::Dictionary(setup), true)
-        .await?;
+    let base_res = cancellable(
+        &mut stop_rx,
+        rtsp.plist("SETUP", None, &Value::Dictionary(setup), true),
+    )
+    .await;
+    let base_resp = match base_res {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            if let Some(clock) = ptp.take() {
+                clock.stop();
+            }
+            if let Some(server) = dacp {
+                server.stop().await;
+            }
+            return Ok(());
+        }
+        Err(err) => {
+            if let Some(clock) = ptp.take() {
+                clock.stop();
+            }
+            if let Some(server) = dacp {
+                server.stop().await;
+            }
+            return Err(err);
+        }
+    };
     let base_val = decode_binary_plist_bounded(&base_resp.body)?;
     let base_dict = base_val
         .as_dictionary()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid base SETUP plist"))?;
     let event_port = plist_port(base_dict, "eventPort")?;
 
-    let mut events_wire = Wire::connect(speaker.address, event_port, startup_timeout).await?;
+    let events_wire_res = cancellable(
+        &mut stop_rx,
+        Wire::connect(speaker.address, event_port, startup_timeout),
+    )
+    .await;
+    let mut events_wire = match events_wire_res {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            if let Some(clock) = ptp.take() {
+                clock.stop();
+            }
+            if let Some(server) = dacp {
+                server.stop().await;
+            }
+            return Ok(());
+        }
+        Err(err) => {
+            if let Some(clock) = ptp.take() {
+                clock.stop();
+            }
+            if let Some(server) = dacp {
+                server.stop().await;
+            }
+            return Err(err);
+        }
+    };
     events_wire.encrypt(
         pairing.derive_key("Events-Salt", "Events-Read-Encryption-Key")?,
         pairing.derive_key("Events-Salt", "Events-Write-Encryption-Key")?,
@@ -485,13 +601,28 @@ pub async fn run_session(
         };
 
         if let Some(ref clock) = ptp {
-            clock.settle(Duration::from_secs(2)).await;
-            rtsp.send("RECORD", None, None, None, &[], true).await?;
+            if *stop_rx.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = stop_rx.wait_for(|&stopped| stopped) => {
+                    clock.stop();
+                    return Ok(());
+                }
+                _ = clock.settle(Duration::from_secs(2)) => {}
+            }
+            if cancellable(&mut stop_rx, rtsp.send("RECORD", None, None, None, &[], true))
+                .await?
+                .is_none()
+            {
+                return Ok(());
+            }
             recorded = true;
         }
 
-        let mut audio_key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut audio_key);
+        let mut audio_key = ZeroizingKey([0u8; 32]);
+        rand::thread_rng().fill_bytes(&mut *audio_key);
 
         let mut stream_req = Dictionary::new();
         stream_req.insert("audioFormat".into(), Value::Integer(0x800i64.into()));
@@ -510,7 +641,6 @@ pub async fn run_session(
             "latencyMax".into(),
             Value::Integer((88_200u32.max(requested_frames) as i64).into()),
         );
-        stream_req.insert("shk".into(), Value::Data(audio_key.to_vec()));
         stream_req.insert("spf".into(), Value::Integer((RTP_FRAMES as i64).into()));
         stream_req.insert(
             "sr".into(),
@@ -522,63 +652,43 @@ pub async fn run_session(
             "streamConnectionID".into(),
             Value::Integer((rtsp.session_id() as i64).into()),
         );
+        stream_req.insert("shk".into(), Value::Data(audio_key.to_vec()));
 
         let mut streams_wrapper = Dictionary::new();
         streams_wrapper.insert(
             "streams".into(),
             Value::Array(vec![Value::Dictionary(stream_req)]),
         );
-        let mut encoded_setup = encode_plist(&Value::Dictionary(streams_wrapper.clone()))?;
-        // Zeroize the heap copy of `shk` inside `streams_wrapper` immediately after encoding.
-        if let Some(Value::Array(arr)) = streams_wrapper.get_mut("streams") {
-            if let Some(Value::Dictionary(d)) = arr.first_mut() {
-                if let Some(Value::Data(shk)) = d.get_mut("shk") {
-                    zeroize_bytes(shk);
-                }
-            }
-        }
-        let stream_resp_res = rtsp
-            .send(
+        let setup_root = ShkPlistGuard(Value::Dictionary(streams_wrapper));
+        let encoded_setup = ZeroizingVec(encode_plist(&setup_root.0)?);
+        drop(setup_root);
+        let Some(stream_resp) = cancellable(
+            &mut stop_rx,
+            rtsp.send(
                 "SETUP",
                 None,
                 Some(&encoded_setup),
                 Some("application/x-apple-binary-plist"),
                 &[],
                 true,
-            )
-            .await;
-        zeroize_bytes(&mut encoded_setup);
-        let stream_resp = match stream_resp_res {
-            Ok(resp) => resp,
-            Err(err) => {
-                zeroize_bytes(&mut audio_key);
-                return Err(err.into());
-            }
+            ),
+        )
+        .await?
+        else {
+            return Ok(());
         };
-        let stream_val = match decode_binary_plist_bounded(&stream_resp.body) {
-            Ok(v) => v,
-            Err(err) => {
-                zeroize_bytes(&mut audio_key);
-                return Err(err.into());
-            }
-        };
-        let stream_dict = match stream_val
+        drop(encoded_setup);
+
+        let stream_val = decode_binary_plist_bounded(&stream_resp.body)?;
+        let stream_dict = stream_val
             .as_dictionary()
             .and_then(|d| d.get("streams"))
             .and_then(Value::as_array)
             .and_then(|arr| arr.first())
             .and_then(Value::as_dictionary)
-        {
-            Some(dict) => dict,
-            None => {
-                zeroize_bytes(&mut audio_key);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid audio SETUP response",
-                )
-                .into());
-            }
-        };
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid audio SETUP response")
+            })?;
 
         let (lead_frames, floor, ceiling) = clamp_receiver_lead_frames(
             lead_frames_init,
@@ -593,65 +703,69 @@ pub async fn run_session(
             dacp.as_ref().map(DacpServer::port)
         ));
 
-        let data_port = match plist_port(stream_dict, "dataPort") {
-            Ok(p) => p,
-            Err(err) => {
-                zeroize_bytes(&mut audio_key);
-                return Err(err.into());
-            }
-        };
-        let ctrl_port = match plist_port(stream_dict, "controlPort") {
-            Ok(p) => p,
-            Err(err) => {
-                zeroize_bytes(&mut audio_key);
-                return Err(err.into());
-            }
-        };
+        let data_port = plist_port(stream_dict, "dataPort")?;
+        let ctrl_port = plist_port(stream_dict, "controlPort")?;
         let ssrc = if ptp.is_some() { 0 } else { rtsp.session_id() };
-        let cfg_res = transport.configure(
+        transport.configure(
             data_port,
             ctrl_port,
             audio_key,
             lead_frames,
             ssrc,
             ptp.clone(),
-        );
-        zeroize_bytes(&mut audio_key);
-        cfg_res?;
+        )?;
 
         if let Some(ref clock) = ptp {
             let peers = Value::Array(vec![
                 peer_dict(&peer_id, clock.clock_id(), &local_ip),
                 peer_dict(&uuid_v4_upper(), 0, &speaker.address.to_string()),
             ]);
-            rtsp.plist("SETPEERSX", None, &peers, true).await?;
+            if cancellable(&mut stop_rx, rtsp.plist("SETPEERSX", None, &peers, true))
+                .await?
+                .is_none()
+            {
+                return Ok(());
+            }
         } else {
-            rtsp.send("RECORD", None, None, None, &[], true).await?;
+            if cancellable(&mut stop_rx, rtsp.send("RECORD", None, None, None, &[], true))
+                .await?
+                .is_none()
+            {
+                return Ok(());
+            }
             recorded = true;
         }
 
         let session_hdr = rtsp.session_id().to_string();
         let rtp_info = format!("seq={};rtptime={}", transport.sequence(), transport.timestamp());
-        rtsp.send(
-            "FLUSH",
-            None,
-            None,
-            None,
-            &[
-                ("Session", &session_hdr),
-                ("RTP-Info", &rtp_info),
-                ("Range", "npt=0-"),
-            ],
-            true,
+        if cancellable(
+            &mut stop_rx,
+            rtsp.send(
+                "FLUSH",
+                None,
+                None,
+                None,
+                &[
+                    ("Session", &session_hdr),
+                    ("RTP-Info", &rtp_info),
+                    ("Range", "npt=0-"),
+                ],
+                true,
+            ),
         )
-        .await?;
+        .await?
+        .is_none()
+        {
+            return Ok(());
+        }
 
         // Read HomePod's current volume FIRST so connecting never blasts an unexpected volume level!
-        let initial_volume = match query_receiver_volume(&rtsp).await {
-            Ok(Some(pct)) => pct,
+        let initial_volume = match cancellable(&mut stop_rx, query_receiver_volume(&rtsp)).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(Some(pct))) => pct,
             _ => {
                 let fallback = 25u8;
-                let _ = write_receiver_volume(&rtsp, fallback).await;
+                let _ = cancellable(&mut stop_rx, write_receiver_volume(&rtsp, fallback)).await;
                 fallback
             }
         };
@@ -663,10 +777,19 @@ pub async fn run_session(
         }
 
         let (volume_tx, mut volume_rx) = watch::channel::<Option<u8>>(None);
-        *lock_unpoison(&control_slot) = Some(SessionControl {
-            volume_tx,
-            media_notify: Arc::clone(&media_notify),
-        });
+        {
+            let mut slot = lock_unpoison(&control_slot);
+            if *stop_rx.borrow() || slot.as_ref().is_some_and(|(g, _)| *g > generation) {
+                return Ok(());
+            }
+            *slot = Some((
+                generation,
+                SessionControl {
+                    volume_tx,
+                    media_notify: Arc::clone(&media_notify),
+                },
+            ));
+        }
 
         let pull_pcm = (hooks.on_connected)(lead_ms, timing_label, initial_volume);
         transport.start(pull_pcm)?;
@@ -705,12 +828,14 @@ pub async fn run_session(
                                 vs.revision = vs.revision.wrapping_add(1);
                                 vs.in_flight_writes += 1;
                             }
-                            let res = write_receiver_volume(&rtsp, pct).await;
+                            let res = cancellable(&mut stop_rx, write_receiver_volume(&rtsp, pct)).await;
                             {
                                 let mut vs = lock_unpoison(&vol_state);
                                 vs.in_flight_writes = vs.in_flight_writes.saturating_sub(1);
                             }
-                            res?;
+                            if res?.is_none() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -747,7 +872,10 @@ pub async fn run_session(
                         }
                     };
                     if let Some(rev) = poll_rev {
-                        if let Some(pct) = query_receiver_volume(&rtsp).await? {
+                        let Some(vol_opt) = cancellable(&mut stop_rx, query_receiver_volume(&rtsp)).await? else {
+                            break;
+                        };
+                        if let Some(pct) = vol_opt {
                             let changed = {
                                 let mut vs = lock_unpoison(&vol_state);
                                 if vs.revision == rev && vs.receiver_volume != Some(pct) {
@@ -765,7 +893,15 @@ pub async fn run_session(
                     }
 
                     if tick.is_multiple_of(8) {
-                        rtsp.send("POST", Some("/feedback"), None, None, &[], true).await?;
+                        if cancellable(
+                            &mut stop_rx,
+                            rtsp.send("POST", Some("/feedback"), None, None, &[], true),
+                        )
+                        .await?
+                        .is_none()
+                        {
+                            break;
+                        }
                         let snap = (hooks.read_now_playing)();
                         if np_sync.should_push_periodic(&snap, now) {
                             let _ = send_now_playing(&rtsp, &snap, &mut np_sync, false).await;
@@ -779,8 +915,8 @@ pub async fn run_session(
     }
     .await;
 
-    // Clean teardown regardless of how session ended
-    *lock_unpoison(&control_slot) = None;
+    // Clean teardown regardless of how session ended — only clear our own generation's control slot.
+    clear_control_if_generation(&control_slot, generation);
     event_stop.store(true, Ordering::Release);
     transport.stop();
     // Release PTP sockets (UDP 319/320) immediately after audio stops and BEFORE network
@@ -791,20 +927,13 @@ pub async fn run_session(
     }
 
     if recorded {
-        let mut clear = Dictionary::new();
-        clear.insert("type".into(), Value::String("clearNowPlaying".into()));
-        clear.insert("params".into(), Value::Dictionary(Dictionary::new()));
-        let _ = rtsp
-            .send_with_timeout(
-                "POST",
-                Some("/command"),
-                encode_plist(&Value::Dictionary(clear)).ok().as_deref(),
-                Some("application/x-apple-binary-plist"),
-                &[],
-                false,
-                Duration::from_secs(2),
-            )
-            .await;
+        let _ = send_mr_command(
+            &rtsp,
+            "clearNowPlaying",
+            Dictionary::new(),
+            Some(Duration::from_secs(2)),
+        )
+        .await;
         let session_hdr = rtsp.session_id().to_string();
         let _ = rtsp
             .send_with_timeout(
@@ -935,6 +1064,33 @@ async fn write_receiver_volume(rtsp: &Rtsp, percent: u8) -> io::Result<()> {
     Ok(())
 }
 
+async fn send_mr_command(
+    rtsp: &Rtsp,
+    cmd_type: &str,
+    params: Dictionary,
+    timeout: Option<Duration>,
+) -> io::Result<Message> {
+    let mut body = Dictionary::new();
+    body.insert("type".into(), Value::String(cmd_type.into()));
+    body.insert("params".into(), Value::Dictionary(params));
+    let val = Value::Dictionary(body);
+    if let Some(t) = timeout {
+        let encoded = encode_plist(&val)?;
+        rtsp.send_with_timeout(
+            "POST",
+            Some("/command"),
+            Some(&encoded),
+            Some("application/x-apple-binary-plist"),
+            &[],
+            false,
+            t,
+        )
+        .await
+    } else {
+        rtsp.plist("POST", Some("/command"), &val, false).await
+    }
+}
+
 async fn send_mr_client(rtsp: &Rtsp) -> io::Result<()> {
     let client_data = encode_mr_client(
         std::process::id(),
@@ -943,15 +1099,7 @@ async fn send_mr_client(rtsp: &Rtsp) -> io::Result<()> {
     );
     let mut params = Dictionary::new();
     params.insert("mrNowPlayingClient".into(), Value::Data(client_data));
-    let mut body = Dictionary::new();
-    body.insert(
-        "type".into(),
-        Value::String("updateMRNowPlayingClient".into()),
-    );
-    body.insert("params".into(), Value::Dictionary(params));
-    let reply = rtsp
-        .plist("POST", Some("/command"), &Value::Dictionary(body), false)
-        .await?;
+    let reply = send_mr_command(rtsp, "updateMRNowPlayingClient", params, None).await?;
     log_airplay(&format!(
         "MediaRemote updateMRNowPlayingClient -> {}",
         reply.status()
@@ -975,15 +1123,7 @@ async fn send_mr_supported_commands(rtsp: &Rtsp, mask: u8) -> io::Result<u16> {
         "mrSupportedCommandsFromSender".into(),
         Value::Array(commands),
     );
-    let mut body = Dictionary::new();
-    body.insert(
-        "type".into(),
-        Value::String("updateMRSupportedCommands".into()),
-    );
-    body.insert("params".into(), Value::Dictionary(params));
-    let reply = rtsp
-        .plist("POST", Some("/command"), &Value::Dictionary(body), false)
-        .await?;
+    let reply = send_mr_command(rtsp, "updateMRSupportedCommands", params, None).await?;
     log_airplay(&format!(
         "MediaRemote updateMRSupportedCommands(mask={mask:#08b}) -> {}",
         reply.status()
@@ -1122,15 +1262,7 @@ async fn send_now_playing(
     inner_params.insert("mergePolicy".into(), Value::String("replace".into()));
     inner_params.insert("params".into(), Value::Dictionary(info));
 
-    let mut np_body = Dictionary::new();
-    np_body.insert(
-        "type".into(),
-        Value::String("updateMRNowPlayingInfo".into()),
-    );
-    np_body.insert("params".into(), Value::Dictionary(inner_params));
-    let np_reply = rtsp
-        .plist("POST", Some("/command"), &Value::Dictionary(np_body), false)
-        .await?;
+    let np_reply = send_mr_command(rtsp, "updateMRNowPlayingInfo", inner_params, None).await?;
 
     let state_status = if log_statuses || sync_state.last_sent_playing != Some(snap.playing) {
         let mut state_params = Dictionary::new();
@@ -1138,20 +1270,8 @@ async fn send_now_playing(
             "mrPlaybackState".into(),
             Value::Integer((if snap.playing { 1i64 } else { 2i64 }).into()),
         );
-        let mut state_body = Dictionary::new();
-        state_body.insert(
-            "type".into(),
-            Value::String("updateMRPlaybackState".into()),
-        );
-        state_body.insert("params".into(), Value::Dictionary(state_params));
-        let state_reply = rtsp
-            .plist(
-                "POST",
-                Some("/command"),
-                &Value::Dictionary(state_body),
-                false,
-            )
-            .await?;
+        let state_reply =
+            send_mr_command(rtsp, "updateMRPlaybackState", state_params, None).await?;
         if state_reply.status() == 200 {
             sync_state.last_sent_playing = Some(snap.playing);
         }
@@ -1171,6 +1291,100 @@ async fn send_now_playing(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn clamp_receiver_lead_frames(
+        lead_frames_init: u32,
+        latency_min: Option<i64>,
+        latency_max: Option<i64>,
+    ) -> (u32, u32, u32) {
+        super::clamp_receiver_lead_frames(lead_frames_init, latency_min, latency_max)
+    }
+
+    pub(crate) fn volume_percent_from_db(db: f64) -> u8 {
+        super::volume_percent_from_db(db)
+    }
+
+    pub(crate) fn db_from_volume_percent(percent: u8) -> f64 {
+        super::db_from_volume_percent(percent)
+    }
+
+    pub(crate) fn parse_volume_db(text: &str) -> Option<f64> {
+        super::parse_volume_db(text)
+    }
+
+    pub(crate) fn plist_port(dict: &Dictionary, key: &str) -> io::Result<u16> {
+        super::plist_port(dict, key)
+    }
+
+    pub(crate) fn parse_remote_command(dict: &Dictionary) -> Option<AirPlayRemoteCommand> {
+        super::parse_remote_command(dict)
+    }
+
+    pub(crate) fn should_push_periodic(
+        prev: &AirPlayNowPlaying,
+        next: &AirPlayNowPlaying,
+        elapsed: Duration,
+    ) -> bool {
+        let now = Instant::now();
+        let sync = NowPlayingSyncState {
+            last_supported_mask: None,
+            last_sent_playing: None,
+            last_track_id: None,
+            last_pushed: Some((now - elapsed, prev.clone())),
+        };
+        sync.should_push_periodic(next, now)
+    }
+
+    /// AP-03: Verifies `ShkPlistGuard` zeroizes `streams[0]["shk"]` in place on Drop without cloning.
+    pub(crate) fn test_shk_plist_guard_zeroizes_on_drop(secret: [u8; 32]) -> Result<(), String> {
+        let mut stream_dict = Dictionary::new();
+        stream_dict.insert("shk".into(), Value::Data(secret.to_vec()));
+        let mut root = Dictionary::new();
+        root.insert("streams".into(), Value::Array(vec![Value::Dictionary(stream_dict)]));
+        let mut guard = ShkPlistGuard(Value::Dictionary(root));
+        // Inspect backing Vec bytes directly before and after calling zeroize_shk_in_value (exact Drop body)
+        zeroize_shk_in_value(&mut guard.0);
+        let after = guard
+            .0
+            .as_dictionary()
+            .and_then(|d| d.get("streams"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_dictionary)
+            .and_then(|d| d.get("shk"))
+            .and_then(Value::as_data)
+            .ok_or("missing shk after zeroize")?;
+        if after != [0u8; 32] {
+            return Err("AP-03: ShkPlistGuard did not zeroize shk bytes".into());
+        }
+        Ok(())
+    }
+
+    /// AP-18: Verifies generation-tagged `clear_control_if_generation` never wipes a newer generation's control.
+    pub(crate) fn test_ap18_generation_control_slot(gen_old: u64, gen_new: u64) -> Result<(), String> {
+        let slot: Arc<Mutex<Option<(u64, SessionControl)>>> = Arc::new(Mutex::new(None));
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        let ctrl = SessionControl {
+            volume_tx: tx,
+            media_notify: Arc::new(tokio::sync::Notify::new()),
+        };
+        *lock_unpoison(&slot) = Some((gen_new, ctrl));
+        clear_control_if_generation(&slot, gen_old);
+        let still_there = lock_unpoison(&slot).as_ref().map(|(g, _)| *g);
+        if gen_old != gen_new && still_there != Some(gen_new) {
+            return Err(format!("AP-18: stale gen {gen_old} cleared active gen {gen_new}"));
+        }
+        clear_control_if_generation(&slot, gen_new);
+        if lock_unpoison(&slot).is_some() {
+            return Err(format!("AP-18: matching gen {gen_new} failed to clear slot"));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1411,5 +1625,102 @@ mod tests {
 
         let (lead4, floor4, ceiling4) = clamp_receiver_lead_frames(4_410, Some(-100), None);
         assert_eq!((lead4, floor4, ceiling4), (4_410, 0, 88_200));
+    }
+
+    #[test]
+    fn ap03_shk_plist_guard_zeroizes_shk_without_clone() {
+        let mut req = Dictionary::new();
+        req.insert("shk".into(), Value::Data(vec![0x5Au8; 32]));
+        let mut wrapper = Dictionary::new();
+        wrapper.insert("streams".into(), Value::Array(vec![Value::Dictionary(req)]));
+        let mut guard = ShkPlistGuard(Value::Dictionary(wrapper));
+        let encoded = ZeroizingVec(encode_plist(&guard.0).unwrap());
+        assert!(!encoded.is_empty());
+        zeroize_shk_in_value(&mut guard.0);
+        let shk = guard
+            .0
+            .as_dictionary()
+            .unwrap()
+            .get("streams")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .as_dictionary()
+            .unwrap()
+            .get("shk")
+            .unwrap()
+            .as_data()
+            .unwrap();
+        assert_eq!(shk, &[0u8; 32]);
+        drop(guard);
+        drop(encoded);
+    }
+
+    #[tokio::test]
+    async fn ap18_generation_tagged_control_slot_and_prompt_handshake_cancel() {
+        use tokio::net::TcpListener;
+
+        // 1. Stale Gen 1 teardown must NEVER wipe Gen 2's SessionControl.
+        let (tx2, _rx2) = watch::channel::<Option<u8>>(None);
+        let slot = Arc::new(Mutex::new(Some((
+            2u64,
+            SessionControl {
+                volume_tx: tx2,
+                media_notify: Arc::new(Notify::new()),
+            },
+        ))));
+        clear_control_if_generation(&slot, 1);
+        assert!(
+            lock_unpoison(&slot).as_ref().is_some_and(|(g, _)| *g == 2),
+            "Gen 1 teardown must not clear Gen 2 SessionControl"
+        );
+        clear_control_if_generation(&slot, 2);
+        assert!(lock_unpoison(&slot).is_none());
+
+        // 2. Cancelled session exits immediately even while peer hangs during handshake RTSP wait.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _accept = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            // Intentionally hold socket open without replying to /pair-pin-start.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let speaker = DiscoveredSpeaker {
+            id: "hang.local".to_string(),
+            name: "Hang".to_string(),
+            address: addr.ip(),
+            port: addr.port(),
+            model: None,
+            device_kind: super::super::AirPlayDeviceKind::Speaker,
+        };
+        let hooks = SessionHooks {
+            on_connected: Arc::new(|_, _, _| Box::new(|out: &mut [f32]| out.fill(0.0))),
+            on_volume_from_device: Arc::new(|_| {}),
+            on_remote_command: Arc::new(|_| {}),
+            read_now_playing: Arc::new(AirPlayNowPlaying::default),
+        };
+        let slot_c = Arc::clone(&slot);
+        let task = tokio::spawn(async move {
+            run_session(
+                speaker,
+                "02:00:00:00:00:01".to_string(),
+                100,
+                hooks,
+                stop_rx,
+                3,
+                slot_c,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = stop_tx.send(true);
+        let res = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("cancelled handshake must terminate promptly, not wait 6s-20s")
+            .unwrap();
+        assert!(res.is_ok());
     }
 }

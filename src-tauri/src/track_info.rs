@@ -61,9 +61,53 @@ struct BasicInfo {
     duration_sec: u64,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerBasicPayload<'a> {
+    #[serde(borrow)]
+    video_details: Option<PlayerBasicDetails<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerBasicDetails<'a> {
+    #[serde(borrow, default)]
+    video_id: Cow<'a, str>,
+    #[serde(borrow)]
+    short_description: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    length_seconds: Option<u64>,
+}
+
+fn deserialize_opt_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    struct LenVisitor;
+    impl serde::de::Visitor<'_> for LenVisitor {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("u64 or numeric string")
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.parse::<u64>().ok())
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+    d.deserialize_any(LenVisitor)
+}
+
 async fn fetch_basic_info(yt: &InnerTube, video_id: &str) -> AppResult<BasicInfo> {
-    let data = yt
-        .execute(
+    let bytes = yt
+        .execute_bytes(
             ClientKind::Web,
             "/player",
             json!({
@@ -74,29 +118,19 @@ async fn fetch_basic_info(yt: &InnerTube, video_id: &str) -> AppResult<BasicInfo
         )
         .await?;
 
-    let details = data.get("videoDetails");
-    let id = details
-        .and_then(|d| d.get("videoId"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let short_description = details
-        .and_then(|d| d.get("shortDescription"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let duration_sec = details
-        .and_then(|d| d.get("lengthSeconds"))
-        .and_then(|v| {
-            v.as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .or_else(|| v.as_u64())
-        })
-        .unwrap_or(0);
+    let payload: PlayerBasicPayload<'_> = serde_json::from_slice(&bytes)?;
+    let Some(details) = payload.video_details else {
+        return Ok(BasicInfo {
+            video_id: String::new(),
+            short_description: None,
+            duration_sec: 0,
+        });
+    };
 
     Ok(BasicInfo {
-        video_id: id,
-        short_description,
-        duration_sec,
+        video_id: details.video_id.into_owned(),
+        short_description: details.short_description.map(Cow::into_owned),
+        duration_sec: details.length_seconds.unwrap_or(0),
     })
 }
 
@@ -314,6 +348,31 @@ fn add_credit(credits: &mut Vec<Credit>, role: &str, name: &str) {
             role: role.to_string(),
             names: vec![name.to_string()],
         });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn parse_player_basic_bytes(
+        bytes: &[u8],
+    ) -> serde_json::Result<(String, Option<String>, u64)> {
+        let payload: PlayerBasicPayload<'_> = serde_json::from_slice(bytes)?;
+        let Some(details) = payload.video_details else {
+            return Ok((String::new(), None, 0));
+        };
+        Ok((
+            details.video_id.into_owned(),
+            details.short_description.map(Cow::into_owned),
+            details.length_seconds.unwrap_or(0),
+        ))
+    }
+    pub(crate) fn artist_id_of(run: &Value) -> Option<String> {
+        super::artist_id_of(run)
+    }
+    pub(crate) fn album_id_of(run: &Value) -> Option<String> {
+        super::album_id_of(run)
     }
 }
 

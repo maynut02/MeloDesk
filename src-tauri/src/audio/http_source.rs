@@ -1,4 +1,7 @@
-use crate::audio::{is_allowed_stream_url, lock_unpoison};
+use crate::audio::{
+    is_allowed_stream_url, lock_unpoison, parse_probe_headers, read_response_into_bounded,
+    wait_atomic_cancel, StreamBodyError,
+};
 use reqwest::header::{HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
 use std::collections::HashMap;
@@ -7,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 
 pub(crate) const CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
 const MAX_CACHED_CHUNKS: usize = 32; // 8 MiB max RAM per active stream
@@ -72,6 +75,33 @@ pub fn parse_content_range(header: &str) -> Option<ContentRangeInfo> {
         end: Some(end),
         total,
     })
+}
+
+/// Validates a 206 Partial Content `Content-Range` span against the requested `[req_start..=req_end]`
+/// range and returns `(cr_span, min_expected_len)` so truncated bodies (including `bytes 0-N/*` with
+/// unknown total) can never poison the chunk cache or `total_len`.
+pub(crate) fn validate_206_range_span(
+    cr_info: ContentRangeInfo,
+    req_start: u64,
+    req_end: u64,
+    known_total: Option<u64>,
+    max_chunk: usize,
+) -> Option<(usize, usize)> {
+    let cr_end = cr_info.end?;
+    if cr_info.start != req_start {
+        return None;
+    }
+    let cr_span = cr_end
+        .checked_sub(cr_info.start)
+        .and_then(|d| d.checked_add(1))
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&span| span > 0 && span <= max_chunk)?;
+    let effective_total = cr_info.total.or(known_total);
+    let expected_from_total = effective_total
+        .filter(|&t| t > req_start)
+        .map(|total| (req_end.min(total - 1) - req_start + 1) as usize);
+    let min_expected = expected_from_total.map_or(cr_span, |e| e.max(cr_span));
+    Some((cr_span, min_expected))
 }
 
 /// Computes `(start, end)` inclusive byte bounds for `chunk_index` using checked arithmetic,
@@ -195,14 +225,15 @@ struct SharedSource {
     headers: Vec<(HeaderName, HeaderValue)>,
     http: reqwest::Client,
     cancel: Arc<AtomicBool>,
+    cancel_rx: Option<watch::Receiver<bool>>,
     dropped: AtomicBool,
-    cancel_notify: Notify,
+    dropped_tx: watch::Sender<bool>,
     total_len: AtomicU64,
     cache: Mutex<ChunkCache>,
 }
 
 /// Ensures every in-flight chunk entry is unconditionally removed and waiters are woken
-/// on success, error, cancellation, or task drop.
+/// on success, error, cancellation, or task drop (even if `cache` mutex was previously poisoned).
 struct InFlightGuard {
     shared: Arc<SharedSource>,
     chunk_index: u64,
@@ -220,9 +251,9 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
-            if let Ok(mut guard) = self.shared.cache.lock() {
-                guard.in_flight.remove(&self.chunk_index);
-            }
+            lock_unpoison(&self.shared.cache)
+                .in_flight
+                .remove(&self.chunk_index);
             let _ = tx.send(true);
         }
     }
@@ -232,6 +263,25 @@ impl SharedSource {
     #[inline]
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed) || self.dropped.load(Ordering::Acquire)
+    }
+
+    async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut drop_rx = self.dropped_tx.subscribe();
+        if let Some(ref rx) = self.cancel_rx {
+            let mut cancel_rx = rx.clone();
+            tokio::select! {
+                _ = drop_rx.wait_for(|&d| d) => {}
+                _ = cancel_rx.wait_for(|&c| c) => {}
+            }
+        } else {
+            tokio::select! {
+                _ = drop_rx.wait_for(|&d| d) => {}
+                _ = wait_atomic_cancel(&self.cancel) => {}
+            }
+        }
     }
 
     #[inline]
@@ -348,7 +398,7 @@ impl SharedSource {
             }
 
             let resp_res = race_with_cancel(req.send(), self).await;
-            let mut resp = match resp_res {
+            let resp = match resp_res {
                 None => return Err(SourceOpenError::Cancelled),
                 Some(Ok(r)) => r,
                 Some(Err(err)) => {
@@ -407,31 +457,25 @@ impl SharedSource {
                     .unwrap_or(0)
                     .min(CHUNK_SIZE);
                 let mut raw = Vec::with_capacity(init_cap);
-                let mut stream_err: Option<SourceOpenError> = None;
-                loop {
-                    if self.is_cancelled() {
-                        return Err(SourceOpenError::Cancelled);
+                match read_response_into_bounded(
+                    resp,
+                    &mut raw,
+                    MAX_FULL_BODY_BYTES,
+                    self.wait_cancelled(),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(StreamBodyError::Cancelled) => return Err(SourceOpenError::Cancelled),
+                    Err(StreamBodyError::TooLarge) => {
+                        return Err(SourceOpenError::Network(format!(
+                            "200 OK response exceeded {MAX_FULL_BODY_BYTES} byte limit"
+                        )));
                     }
-                    match race_with_cancel(resp.chunk(), self).await {
-                        None => return Err(SourceOpenError::Cancelled),
-                        Some(Ok(Some(piece))) => {
-                            if raw.len().saturating_add(piece.len()) > MAX_FULL_BODY_BYTES {
-                                return Err(SourceOpenError::Network(format!(
-                                    "200 OK response exceeded {MAX_FULL_BODY_BYTES} byte limit"
-                                )));
-                            }
-                            raw.extend_from_slice(&piece);
-                        }
-                        Some(Ok(None)) => break,
-                        Some(Err(err)) => {
-                            stream_err = Some(SourceOpenError::Network(err.to_string()));
-                            break;
-                        }
+                    Err(StreamBodyError::Network(err)) => {
+                        last_err = SourceOpenError::Network(err.to_string());
+                        continue;
                     }
-                }
-                if let Some(err) = stream_err {
-                    last_err = err;
-                    continue;
                 }
                 let full_len = declared_len.unwrap_or(raw.len() as u64);
                 self.set_total_len(full_len);
@@ -482,12 +526,14 @@ impl SharedSource {
                 ));
                 continue;
             };
-            if cr_info.end.is_none() || cr_info.start != start {
+            let Some((cr_span, min_expected)) =
+                validate_206_range_span(cr_info, start, end, known_total, CHUNK_SIZE)
+            else {
                 return Err(SourceOpenError::Network(format!(
                     "mismatched 206 Content-Range start {} (expected {start})",
                     cr_info.start
                 )));
-            }
+            };
             if resp.content_length().is_some_and(|n| n > CHUNK_SIZE as u64) {
                 return Err(SourceOpenError::Network(format!(
                     "oversized 206 Content-Length for chunk {chunk_index}"
@@ -496,55 +542,37 @@ impl SharedSource {
             let discovered_total = cr_info.total;
 
             // Stream 206 Partial Content frames directly into a single exact-sized Vec<u8>,
-            // aborting immediately if received bytes exceed `CHUNK_SIZE`.
-            let effective_total = discovered_total.or(known_total);
-            let expected_len = effective_total
-                .filter(|&t| t > start)
-                .map(|total| (end.min(total - 1) - start + 1) as usize);
+            // hoisting cancel once across the full body read and aborting immediately if > CHUNK_SIZE.
             let cap_hint = resp
                 .content_length()
                 .map(|n| n as usize)
-                .or(expected_len)
-                .unwrap_or(CHUNK_SIZE)
+                .unwrap_or(cr_span)
                 .min(CHUNK_SIZE);
             let mut body_buf = Vec::with_capacity(cap_hint);
-            let mut stream_err: Option<SourceOpenError> = None;
-            loop {
-                if self.is_cancelled() {
-                    return Err(SourceOpenError::Cancelled);
+            match read_response_into_bounded(resp, &mut body_buf, CHUNK_SIZE, self.wait_cancelled())
+                .await
+            {
+                Ok(()) => {}
+                Err(StreamBodyError::Cancelled) => return Err(SourceOpenError::Cancelled),
+                Err(StreamBodyError::TooLarge) => {
+                    return Err(SourceOpenError::Network(format!(
+                        "oversized 206 chunk {chunk_index}: exceeded {CHUNK_SIZE} bytes"
+                    )));
                 }
-                match race_with_cancel(resp.chunk(), self).await {
-                    None => return Err(SourceOpenError::Cancelled),
-                    Some(Ok(Some(piece))) => {
-                        if body_buf.len().saturating_add(piece.len()) > CHUNK_SIZE {
-                            return Err(SourceOpenError::Network(format!(
-                                "oversized 206 chunk {chunk_index}: exceeded {CHUNK_SIZE} bytes"
-                            )));
-                        }
-                        body_buf.extend_from_slice(&piece);
-                    }
-                    Some(Ok(None)) => break,
-                    Some(Err(err)) => {
-                        stream_err = Some(SourceOpenError::Network(err.to_string()));
-                        break;
-                    }
-                }
-            }
-            if let Some(err) = stream_err {
-                last_err = err;
-                continue;
-            }
-
-            // Verify 206 Partial Content returned the full expected range before caching,
-            // so a truncated CDN response cannot cause premature EOF in Symphonia.
-            if let Some(expected_len) = expected_len {
-                if body_buf.len() < expected_len {
-                    last_err = SourceOpenError::Network(format!(
-                        "truncated 206 chunk {chunk_index}: got {} of {expected_len} bytes",
-                        body_buf.len()
-                    ));
+                Err(StreamBodyError::Network(err)) => {
+                    last_err = SourceOpenError::Network(err.to_string());
                     continue;
                 }
+            }
+
+            // Verify 206 Partial Content returned the exact declared Content-Range span (and full
+            // expected range) before caching, preventing premature EOF or total_len cache poisoning.
+            if body_buf.len() != cr_span || body_buf.len() < min_expected {
+                last_err = SourceOpenError::Network(format!(
+                    "truncated 206 chunk {chunk_index}: got {} bytes (range span {cr_span}, expected >= {min_expected})",
+                    body_buf.len()
+                ));
+                continue;
             }
 
             let resolved_total = discovered_total.or_else(|| {
@@ -617,17 +645,11 @@ impl SharedSource {
 }
 
 async fn sleep_cancellable(total: Duration, shared: &SharedSource) -> bool {
-    let step = Duration::from_millis(40);
-    let mut elapsed = Duration::ZERO;
-    while elapsed < total {
-        if shared.is_cancelled() {
-            return false;
-        }
-        let next = (total - elapsed).min(step);
-        tokio::time::sleep(next).await;
-        elapsed += next;
+    tokio::select! {
+        biased;
+        _ = shared.wait_cancelled() => false,
+        _ = tokio::time::sleep(total) => !shared.is_cancelled(),
     }
-    !shared.is_cancelled()
 }
 
 async fn race_with_cancel<F, T>(fut: F, shared: &SharedSource) -> Option<T>
@@ -637,33 +659,10 @@ where
     if shared.is_cancelled() {
         return None;
     }
-    tokio::pin!(fut);
-    let notified = shared.cancel_notify.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if shared.is_cancelled() {
-        return None;
-    }
-    let period = Duration::from_millis(50);
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            biased;
-            res = &mut fut => return Some(res),
-            _ = &mut notified => {
-                if shared.is_cancelled() {
-                    return None;
-                }
-                notified.set(shared.cancel_notify.notified());
-                notified.as_mut().enable();
-            }
-            _ = interval.tick() => {
-                if shared.is_cancelled() {
-                    return None;
-                }
-            }
-        }
+    tokio::select! {
+        biased;
+        res = fut => Some(res),
+        _ = shared.wait_cancelled() => None,
     }
 }
 
@@ -678,7 +677,7 @@ pub struct HttpRangeMediaSource {
 impl HttpRangeMediaSource {
     /// Opens an HTTP range-backed media source and prefetches chunk 0 immediately
     /// so we verify accessibility (e.g. catch HTTP 403) and discover exact `byte_len`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn open(
         url: String,
         headers: Vec<(String, String)>,
@@ -687,11 +686,12 @@ impl HttpRangeMediaSource {
         runtime: tokio::runtime::Handle,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, SourceOpenError> {
-        Self::open_with_initial_chunk(url, headers, known_len, None, http, runtime, cancel)
+        Self::open_with_initial_chunk(url, headers, known_len, None, http, runtime, cancel, None)
     }
 
     /// Opens an HTTP range-backed media source, optionally seeded with an already-verified
     /// Chunk 0 fetched during stream resolution to avoid an extra sequential CDN round-trip.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_with_initial_chunk(
         url: String,
         headers: Vec<(String, String)>,
@@ -700,6 +700,7 @@ impl HttpRangeMediaSource {
         http: reqwest::Client,
         runtime: tokio::runtime::Handle,
         cancel: Arc<AtomicBool>,
+        cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<Self, SourceOpenError> {
         if !is_allowed_stream_url(&url) {
             return Err(SourceOpenError::Network("disallowed stream URL".to_string()));
@@ -712,9 +713,11 @@ impl HttpRangeMediaSource {
             http,
             runtime,
             cancel,
+            cancel_rx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_with_initial_chunk_unchecked(
         url: String,
         headers: Vec<(String, String)>,
@@ -723,42 +726,33 @@ impl HttpRangeMediaSource {
         http: reqwest::Client,
         runtime: tokio::runtime::Handle,
         cancel: Arc<AtomicBool>,
+        cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<Self, SourceOpenError> {
-        let mut parsed_headers = Vec::with_capacity(headers.len());
-        for (k, v) in headers {
-            if k.eq_ignore_ascii_case("range") || k.eq_ignore_ascii_case("accept-encoding") {
-                continue;
-            }
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(&v),
-            ) {
-                parsed_headers.push((name, val));
-            }
-        }
-
+        let parsed_headers = parse_probe_headers(&headers);
         let init_len = known_len.filter(|&n| n > 0 && n != UNKNOWN_TOTAL_LEN);
+        let (dropped_tx, _) = watch::channel(false);
         let shared = Arc::new(SharedSource {
             url,
             headers: parsed_headers,
             http,
             cancel,
+            cancel_rx,
             dropped: AtomicBool::new(false),
-            cancel_notify: Notify::new(),
+            dropped_tx,
             total_len: AtomicU64::new(init_len.unwrap_or(UNKNOWN_TOTAL_LEN)),
             cache: Mutex::new(ChunkCache::new(init_len, MAX_CACHED_CHUNKS)),
         });
 
-        // Seed Chunk 0 directly when pre-warmed by the resolver (zero network wait!),
-        // otherwise probe and warm Chunk 0 synchronously on the caller's dedicated decoder thread.
-        let chunk0 = if let Some(prewarmed) = initial_chunk.filter(|c| !c.is_empty()) {
+        // Seed Chunk 0 directly ONLY when pre-warmed with either a full CHUNK_SIZE block or
+        // the exact full stream length (AD-12: never cache a partial non-final Chunk 0).
+        let valid_prewarm = initial_chunk.filter(|c| {
+            !c.is_empty()
+                && c.len() <= CHUNK_SIZE
+                && (c.len() == CHUNK_SIZE || init_len.is_some_and(|t| c.len() as u64 == t))
+        });
+        let chunk0 = if let Some(prewarmed) = valid_prewarm {
             if shared.is_cancelled() {
                 return Err(SourceOpenError::Cancelled);
-            }
-            if init_len.is_none() && prewarmed.len() < CHUNK_SIZE {
-                let len = prewarmed.len() as u64;
-                shared.set_total_len(len);
-                lock_unpoison(&shared.cache).total_len = Some(len);
             }
             lock_unpoison(&shared.cache).insert_arc(0, prewarmed)
         } else {
@@ -805,10 +799,8 @@ impl Drop for HttpRangeMediaSource {
     fn drop(&mut self) {
         self.current_chunk = None;
         self.shared.dropped.store(true, Ordering::Release);
-        self.shared.cancel_notify.notify_waiters();
-        if let Ok(mut guard) = self.shared.cache.lock() {
-            guard.chunks.clear();
-        }
+        let _ = self.shared.dropped_tx.send(true);
+        lock_unpoison(&self.shared.cache).chunks.clear();
     }
 }
 
@@ -914,6 +906,165 @@ const _: fn() = || {
 };
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) const CHUNK_SIZE: usize = super::CHUNK_SIZE;
+
+    pub(crate) fn chunk_byte_bounds(
+        chunk_index: u64,
+        known_total: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        super::chunk_byte_bounds(chunk_index, known_total)
+    }
+
+    pub(crate) fn format_range_header(start: u64, end: u64) -> String {
+        super::format_range_header(start, end)
+            .to_str()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    pub(crate) fn parse_content_range(header: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
+        let info = super::parse_content_range(header)?;
+        Some((info.start, info.end, info.total))
+    }
+
+    pub(crate) fn validate_206_range_span(
+        start: u64,
+        end: Option<u64>,
+        total: Option<u64>,
+        req_start: u64,
+        req_end: u64,
+        known_total: Option<u64>,
+        max_chunk: usize,
+    ) -> Option<(usize, usize)> {
+        super::validate_206_range_span(
+            ContentRangeInfo { start, end, total },
+            req_start,
+            req_end,
+            known_total,
+            max_chunk,
+        )
+    }
+
+    pub(crate) struct TestLruCache(ChunkCache);
+
+    impl TestLruCache {
+        pub(crate) fn new(max_chunks: usize) -> Self {
+            Self(ChunkCache::new(None, max_chunks))
+        }
+        pub(crate) fn insert(&mut self, idx: u64, data: Vec<u8>) {
+            self.0.insert(idx, data);
+        }
+        pub(crate) fn get(&mut self, idx: u64) -> Option<Arc<Vec<u8>>> {
+            self.0.get(idx)
+        }
+        pub(crate) fn len(&self) -> usize {
+            self.0.chunks.len()
+        }
+    }
+
+    /// Exercises AD-12 (short Chunk 0 rejected -> falls back to HTTP and receives immediate 403,
+    /// whereas exact-length Chunk 0 is accepted without hitting HTTP).
+    pub(crate) fn open_short_chunk0_rejected(
+        forbidden_url: &str,
+        initial_len: usize,
+        total_len: u64,
+        rt: tokio::runtime::Handle,
+    ) -> bool {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let short_res = HttpRangeMediaSource::open_with_initial_chunk_unchecked(
+            forbidden_url.to_string(),
+            Vec::new(),
+            Some(total_len),
+            Some(Arc::new(vec![0u8; initial_len])),
+            http.clone(),
+            rt.clone(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        if !matches!(short_res, Err(SourceOpenError::Forbidden(403))) {
+            return false;
+        }
+        // Conversely, an exact-length full Chunk 0 MUST be accepted directly (no HTTP 403 hit).
+        let exact_len = (total_len as usize).min(CHUNK_SIZE);
+        let ok_res = HttpRangeMediaSource::open_with_initial_chunk_unchecked(
+            forbidden_url.to_string(),
+            Vec::new(),
+            Some(total_len),
+            Some(Arc::new(vec![0u8; exact_len])),
+            http,
+            rt,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        ok_res.is_ok()
+    }
+
+    pub(crate) fn test_poisoned_inflight_guard_recovery(chunk_idx: u64) -> Result<(), String> {
+        let shared = Arc::new(SharedSource {
+            url: "http://127.0.0.1:9/poison".to_string(),
+            headers: Vec::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_rx: None,
+            dropped: AtomicBool::new(false),
+            dropped_tx: tokio::sync::watch::channel(false).0,
+            total_len: AtomicU64::new(1024),
+            cache: Mutex::new(ChunkCache::new(Some(1024), 4)),
+        });
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let (tx_map, _) = tokio::sync::watch::channel(false);
+        lock_unpoison(&shared.cache)
+            .in_flight
+            .insert(chunk_idx, tx_map);
+        let s_clone = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _g = s_clone.cache.lock().unwrap();
+            panic!("intentional poison for AD-15");
+        })
+        .join();
+        assert!(shared.cache.is_poisoned());
+        {
+            let _guard = InFlightGuard {
+                shared: Arc::clone(&shared),
+                chunk_index: chunk_idx,
+                tx: Some(tx),
+            };
+        }
+        if lock_unpoison(&shared.cache).in_flight.contains_key(&chunk_idx) {
+            return Err("InFlightGuard::drop failed to remove entry after cache poison".into());
+        }
+        if !*rx.borrow_and_update() {
+            return Err("InFlightGuard::drop failed to notify watch waiter".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn test_seek_bounds(
+        total_len: u64,
+        seek_from: std::io::SeekFrom,
+        rt: tokio::runtime::Handle,
+    ) -> std::io::Result<u64> {
+        use std::io::Seek;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut src = HttpRangeMediaSource::open_with_initial_chunk_unchecked(
+            "https://rr1.googlevideo.com/videoplayback".to_string(),
+            Vec::new(),
+            Some(total_len),
+            Some(Arc::new(vec![0u8; (total_len as usize).min(CHUNK_SIZE)])),
+            http,
+            rt,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .map_err(|_| std::io::Error::other("open failed"))?;
+        src.seek(seek_from)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -967,66 +1118,19 @@ mod tests {
 
     #[test]
     fn inflight_dedup_prevents_duplicate_chunk_gets_and_drop_clears_cache() {
-        use std::io::Write as _;
-        use std::net::TcpListener;
+        use crate::audio::test_support::{MockRangeAction, MockRangeServer};
         use std::sync::atomic::AtomicUsize;
 
         let total_size = CHUNK_SIZE * 2 + 1234;
         let payload: Arc<Vec<u8>> = Arc::new((0..total_size).map(|i| (i % 251) as u8).collect());
         let chunk1_hits = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let payload_srv = Arc::clone(&payload);
         let hits_srv = Arc::clone(&chunk1_hits);
-        let stop_srv = Arc::clone(&stop);
-        let srv_handle = std::thread::spawn(move || {
-            while !stop_srv.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let data = Arc::clone(&payload_srv);
-                        let hits = Arc::clone(&hits_srv);
-                        std::thread::spawn(move || {
-                            let mut req_buf = [0u8; 2048];
-                            let n = stream.read(&mut req_buf).unwrap_or(0);
-                            let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                            let mut start = 0usize;
-                            let mut end = data.len() - 1;
-                            for line in req_str.lines() {
-                                if let Some(val) = line
-                                    .strip_prefix("range: bytes=")
-                                    .or_else(|| line.strip_prefix("Range: bytes="))
-                                {
-                                    if let Some((s, e)) = val.trim().split_once('-') {
-                                        start = s.parse().unwrap_or(0);
-                                        end = e.parse().unwrap_or(data.len() - 1).min(data.len() - 1);
-                                    }
-                                }
-                            }
-                            if start == CHUNK_SIZE {
-                                hits.fetch_add(1, Ordering::SeqCst);
-                                std::thread::sleep(Duration::from_millis(45));
-                            }
-                            let slice = &data[start..=end];
-                            let header = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                data.len(),
-                                slice.len()
-                            );
-                            let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(slice);
-                            let _ = stream.flush();
-                        });
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
+        let srv = MockRangeServer::spawn(Arc::clone(&payload), move |start, _| {
+            if start == CHUNK_SIZE {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(45));
             }
+            MockRangeAction::Serve206
         });
 
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1036,16 +1140,18 @@ mod tests {
             .unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let url = format!("http://{addr}/stream");
+        let url = srv.url();
 
         // 1. Concurrent fetches for chunk 1 must deduplicate to exactly 1 HTTP GET.
+        let (dropped_tx, _) = watch::channel(false);
         let shared = Arc::new(SharedSource {
             url: url.clone(),
             headers: Vec::new(),
             http: http.clone(),
             cancel: Arc::clone(&cancel),
+            cancel_rx: None,
             dropped: AtomicBool::new(false),
-            cancel_notify: Notify::new(),
+            dropped_tx,
             total_len: AtomicU64::new(UNKNOWN_TOTAL_LEN),
             cache: Mutex::new(ChunkCache::new(None, MAX_CACHED_CHUNKS)),
         });
@@ -1071,6 +1177,7 @@ mod tests {
             http,
             rt.handle().clone(),
             cancel,
+            None,
         )
         .expect("open source");
         assert_eq!(src.byte_len(), Some(total_size as u64));
@@ -1101,77 +1208,26 @@ mod tests {
             shared_ref.cache.lock().unwrap().chunks.is_empty(),
             "Drop must release cached chunks immediately"
         );
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = srv_handle.join();
     }
 
     #[test]
     fn open_with_initial_chunk_serves_chunk0_without_refetching() {
-        use std::io::Write as _;
-        use std::net::TcpListener;
+        use crate::audio::test_support::{MockRangeAction, MockRangeServer};
         use std::sync::atomic::AtomicUsize;
 
         let total_size = CHUNK_SIZE + 2048;
         let payload: Arc<Vec<u8>> = Arc::new((0..total_size).map(|i| (i % 239) as u8).collect());
         let chunk0_hits = Arc::new(AtomicUsize::new(0));
         let chunk1_hits = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let payload_srv = Arc::clone(&payload);
         let c0_srv = Arc::clone(&chunk0_hits);
         let c1_srv = Arc::clone(&chunk1_hits);
-        let stop_srv = Arc::clone(&stop);
-        let srv_handle = std::thread::spawn(move || {
-            while !stop_srv.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let data = Arc::clone(&payload_srv);
-                        let c0 = Arc::clone(&c0_srv);
-                        let c1 = Arc::clone(&c1_srv);
-                        std::thread::spawn(move || {
-                            let mut req_buf = [0u8; 2048];
-                            let n = stream.read(&mut req_buf).unwrap_or(0);
-                            let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                            let mut start = 0usize;
-                            let mut end = data.len() - 1;
-                            for line in req_str.lines() {
-                                if let Some(val) = line
-                                    .strip_prefix("range: bytes=")
-                                    .or_else(|| line.strip_prefix("Range: bytes="))
-                                {
-                                    if let Some((s, e)) = val.trim().split_once('-') {
-                                        start = s.parse().unwrap_or(0);
-                                        end = e.parse().unwrap_or(data.len() - 1).min(data.len() - 1);
-                                    }
-                                }
-                            }
-                            if start == 0 {
-                                c0.fetch_add(1, Ordering::SeqCst);
-                            } else if start == CHUNK_SIZE {
-                                c1.fetch_add(1, Ordering::SeqCst);
-                            }
-                            let slice = &data[start..=end];
-                            let header = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                data.len(),
-                                slice.len()
-                            );
-                            let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(slice);
-                            let _ = stream.flush();
-                        });
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
+        let srv = MockRangeServer::spawn(Arc::clone(&payload), move |start, _| {
+            if start == 0 {
+                c0_srv.fetch_add(1, Ordering::SeqCst);
+            } else if start == CHUNK_SIZE {
+                c1_srv.fetch_add(1, Ordering::SeqCst);
             }
+            MockRangeAction::Serve206
         });
 
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1184,13 +1240,14 @@ mod tests {
         let prewarmed = Arc::new(payload[..CHUNK_SIZE].to_vec());
 
         let mut src = HttpRangeMediaSource::open_with_initial_chunk_unchecked(
-            format!("http://{addr}/stream"),
+            srv.url(),
             Vec::new(),
             Some(total_size as u64),
             Some(prewarmed),
             http,
             rt.handle().clone(),
             cancel,
+            None,
         )
         .expect("open prewarmed source");
 
@@ -1210,10 +1267,100 @@ mod tests {
             "pre-warmed Chunk 0 must be served from cache with ZERO HTTP GETs"
         );
         assert_eq!(chunk1_hits.load(Ordering::SeqCst), 1);
+    }
 
+    #[test]
+    fn ad12_ad14_ad15_short_chunk0_star_truncation_and_poisoned_inflight_guard() {
+        use crate::audio::test_support::{MockRangeAction, MockRangeServer};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // AD-12: Short prewarmed Chunk 0 (1000B) when total is 500_000B must be discarded and refetched full.
+        let total_size = CHUNK_SIZE + 50_000;
+        let payload: Arc<Vec<u8>> = Arc::new((0..total_size).map(|i| (i % 199) as u8).collect());
+        let srv = MockRangeServer::spawn(Arc::clone(&payload), |_, _| MockRangeAction::Serve206);
+        let mut src = HttpRangeMediaSource::open_with_initial_chunk_unchecked(
+            srv.url(),
+            Vec::new(),
+            Some(total_size as u64),
+            Some(Arc::new(payload[..1000].to_vec())),
+            http.clone(),
+            rt.handle().clone(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .expect("open with short initial chunk must refetch full chunk 0");
+        let mut read_back = Vec::new();
+        src.read_to_end(&mut read_back).expect("full read");
+        assert_eq!(read_back.len(), total_size, "must not hit premature EOF at 1000 bytes");
+        assert_eq!(read_back, *payload);
         drop(src);
-        stop.store(true, Ordering::Relaxed);
-        let _ = srv_handle.join();
+        drop(srv);
+
+        // AD-14: 206 with `Content-Range: bytes 0-262143/*` and truncated 10B body must be rejected (never cached/poisoned).
+        let trunc_srv = MockRangeServer::spawn(Arc::new(vec![0u8; 16]), |_, _| {
+            let mut raw = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/*\r\nConnection: close\r\n\r\n",
+                CHUNK_SIZE - 1
+            )
+            .into_bytes();
+            raw.extend_from_slice(&[0x42u8; 10]);
+            MockRangeAction::CustomResponse(raw)
+        });
+        let trunc_res = HttpRangeMediaSource::open_with_initial_chunk_unchecked(
+            trunc_srv.url(),
+            Vec::new(),
+            None,
+            None,
+            http.clone(),
+            rt.handle().clone(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        assert!(
+            matches!(trunc_res, Err(SourceOpenError::Network(ref m)) if m.contains("truncated")),
+            "truncated bytes 0-N/* 206 must fail closed, got {:?}",
+            trunc_res.err()
+        );
+        drop(trunc_srv);
+
+        // AD-15: InFlightGuard::drop must remove in_flight entry even after cache Mutex is poisoned.
+        let (dropped_tx, _) = watch::channel(false);
+        let shared = Arc::new(SharedSource {
+            url: "http://127.0.0.1:9/unused".to_string(),
+            headers: Vec::new(),
+            http,
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_rx: None,
+            dropped: AtomicBool::new(false),
+            dropped_tx,
+            total_len: AtomicU64::new(UNKNOWN_TOTAL_LEN),
+            cache: Mutex::new(ChunkCache::new(None, 4)),
+        });
+        let (tx, _rx) = watch::channel(false);
+        lock_unpoison(&shared.cache).in_flight.insert(7, tx.clone());
+        let guard = InFlightGuard {
+            shared: Arc::clone(&shared),
+            chunk_index: 7,
+            tx: Some(tx),
+        };
+        let shared_poison = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _g = shared_poison.cache.lock().unwrap();
+            panic!("intentional poison for AD-15 test");
+        })
+        .join();
+        assert!(shared.cache.is_poisoned());
+        drop(guard);
+        assert!(
+            !lock_unpoison(&shared.cache).in_flight.contains_key(&7),
+            "InFlightGuard::drop must clear in_flight even when cache Mutex is poisoned"
+        );
     }
 
     #[test]
@@ -1292,6 +1439,7 @@ mod tests {
             http.clone(),
             rt.handle().clone(),
             Arc::new(AtomicBool::new(false)),
+            None,
         );
         assert!(
             matches!(oversized_res, Err(SourceOpenError::Network(ref m)) if m.contains("oversized")),
@@ -1306,6 +1454,7 @@ mod tests {
             http.clone(),
             rt.handle().clone(),
             Arc::new(AtomicBool::new(false)),
+            None,
         );
         assert!(
             matches!(mismatched_res, Err(SourceOpenError::Network(ref m)) if m.contains("mismatched")),
@@ -1322,6 +1471,7 @@ mod tests {
             http,
             rt.handle().clone(),
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
         assert_eq!(

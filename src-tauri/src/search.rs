@@ -75,26 +75,31 @@ impl SearchService {
 
         let existing = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.session_id != sid {
-                guard.map.clear();
-                guard.order.clear();
-                guard.session_id = sid;
-            }
-            // Prune expired sessions in a single O(N) pass.
-            let SessionsMap { map, order, .. } = &mut *guard;
-            order.retain(|k| {
-                let expired = map
-                    .get(k)
-                    .and_then(|s| s.try_lock().ok())
-                    .is_some_and(|s| s.created_at.elapsed() > SESSION_TTL);
-                if expired {
-                    map.remove(k);
-                    false
-                } else {
-                    true
+            if sid < guard.session_id {
+                // Stale request from an older account session: never regress or wipe newer session (BE-02).
+                None
+            } else {
+                if sid > guard.session_id {
+                    guard.map.clear();
+                    guard.order.clear();
+                    guard.session_id = sid;
                 }
-            });
-            guard.map.get(query).cloned()
+                // Prune expired sessions in a single O(N) pass.
+                let SessionsMap { map, order, .. } = &mut *guard;
+                order.retain(|k| {
+                    let expired = map
+                        .get(k)
+                        .and_then(|s| s.try_lock().ok())
+                        .is_some_and(|s| s.created_at.elapsed() > SESSION_TTL);
+                    if expired {
+                        map.remove(k);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                guard.map.get(query).cloned()
+            }
         };
 
         let session = match existing {
@@ -124,7 +129,7 @@ impl SearchService {
             }
         };
 
-        let end = (offset + limit).min(MAX_RESULTS);
+        let end = offset.saturating_add(limit).min(MAX_RESULTS);
         let mut sess = session.lock().await;
         for _ in 0..MAX_PAGES_PER_REQUEST {
             if sess.hits.len() >= end {
@@ -149,9 +154,12 @@ impl SearchService {
             }
         }
 
-        let start = offset.min(sess.hits.len());
-        let stop = end.min(sess.hits.len());
-        let has_more = end < MAX_RESULTS && (sess.hits.len() > end || sess.continuation.is_some());
+        let (start, stop, has_more) = compute_page_bounds(
+            sess.hits.len(),
+            offset,
+            limit,
+            sess.continuation.is_some(),
+        );
         Ok(SearchPage {
             hits: sess.hits[start..stop].to_vec(),
             has_more,
@@ -273,6 +281,19 @@ impl SearchService {
             }
         }
     }
+}
+
+fn compute_page_bounds(
+    hits_len: usize,
+    offset: usize,
+    limit: usize,
+    has_continuation: bool,
+) -> (usize, usize, bool) {
+    let end = offset.saturating_add(limit).min(MAX_RESULTS);
+    let stop = end.min(hits_len);
+    let start = offset.min(stop);
+    let has_more = end < MAX_RESULTS && (hits_len > end || has_continuation);
+    (start, stop, has_more)
 }
 
 fn parse_ytmusic_search_page(data: &Value) -> (Vec<Track>, Option<String>) {
@@ -433,6 +454,20 @@ fn parse_yt_video_search_page(data: &Value, art_tracks_only: bool) -> (Vec<Track
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    pub(crate) const MAX_RESULTS: usize = super::MAX_RESULTS;
+
+    pub(crate) fn compute_page_bounds(
+        hits_len: usize,
+        offset: usize,
+        limit: usize,
+        has_continuation: bool,
+    ) -> (usize, usize, bool) {
+        super::compute_page_bounds(hits_len, offset, limit, has_continuation)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -488,5 +523,21 @@ mod tests {
             art_track_artist(snippet, "Other Title", "Fallback Artist"),
             "Fallback Artist"
         );
+    }
+
+    #[test]
+    fn compute_page_bounds_never_inverts_or_overflows_slice_range() {
+        // BE-14: offset > MAX_RESULTS with hits_len > MAX_RESULTS previously panicked (`201..200`).
+        let (s, e, more) = compute_page_bounds(205, 201, 10, true);
+        assert!(s <= e && e <= 205);
+        assert_eq!((s, e, more), (200, 200, false));
+
+        // Overflowing offset + limit saturates safely.
+        let (s2, e2, more2) = compute_page_bounds(50, usize::MAX, 20, true);
+        assert_eq!((s2, e2, more2), (50, 50, false));
+
+        // Normal pagination.
+        assert_eq!(compute_page_bounds(25, 10, 8, false), (10, 18, true));
+        assert_eq!(compute_page_bounds(15, 10, 8, false), (10, 15, false));
     }
 }

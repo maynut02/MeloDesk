@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -142,10 +141,14 @@ async fn run_dacp_loop(
         let (stream, peer) = match accepted {
             Ok(pair) => pair,
             Err(err) => {
-                if !*stop_rx.borrow() {
-                    log_airplay(&format!("DACP accept error: {err}"));
+                if *stop_rx.borrow() {
+                    break;
                 }
-                break;
+                log_airplay(&format!("DACP accept error (retrying): {err}"));
+                tokio::select! {
+                    _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                }
             }
         };
 
@@ -190,7 +193,13 @@ async fn handle_dacp_connection(
     let request = wire.read_message_with_limit(0).await?;
     let mut parts = request.first_line.split(' ');
     let valid_line = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(method), Some(target), Some(_proto), None) => Some((method, target)),
+        (Some(method), Some(target), Some(proto), None)
+            if proto.starts_with("HTTP/1.")
+                && proto.len() == 8
+                && proto.as_bytes()[7].is_ascii_digit() =>
+        {
+            Some((method, target))
+        }
         _ => None,
     };
     let token_ok = request
@@ -222,7 +231,7 @@ async fn handle_dacp_connection(
                 } else {
                     404
                 }
-            } else if let Some(cmd) = parse_dacp_command(action) {
+            } else if let Some(cmd) = AirPlayRemoteCommand::from_name(action) {
                 log_airplay(&format!("DACP command -> {cmd:?}"));
                 on_command(cmd);
                 200
@@ -244,32 +253,10 @@ async fn handle_dacp_connection(
     Ok(())
 }
 
-fn parse_dacp_command(action: &str) -> Option<AirPlayRemoteCommand> {
-    if action.eq_ignore_ascii_case("play") || action.eq_ignore_ascii_case("playresume") {
-        Some(AirPlayRemoteCommand::Play)
-    } else if action.eq_ignore_ascii_case("pause") {
-        Some(AirPlayRemoteCommand::Pause)
-    } else if action.eq_ignore_ascii_case("playpause") {
-        Some(AirPlayRemoteCommand::PlayPause)
-    } else if action.eq_ignore_ascii_case("stop") {
-        Some(AirPlayRemoteCommand::Stop)
-    } else if action.eq_ignore_ascii_case("nextitem") {
-        Some(AirPlayRemoteCommand::Next)
-    } else if action.eq_ignore_ascii_case("previtem") {
-        Some(AirPlayRemoteCommand::Previous)
-    } else {
-        None
-    }
-}
-
 fn parse_dacp_volume(query: &str) -> Option<f64> {
-    for pair in query.split('&') {
-        let Some((key, raw_val)) = pair.split_once('=') else {
-            continue;
-        };
+    for (key, val) in url::form_urlencoded::parse(query.as_bytes()) {
         if key == "dmcp.device-volume" {
-            let decoded = percent_decode(raw_val);
-            if let Ok(db) = decoded.parse::<f64>() {
+            if let Ok(db) = val.parse::<f64>() {
                 if db.is_finite() {
                     return Some(db);
                 }
@@ -279,63 +266,17 @@ fn parse_dacp_volume(query: &str) -> Option<f64> {
     None
 }
 
-fn percent_decode(input: &str) -> Cow<'_, str> {
-    let bytes = input.as_bytes();
-    if !bytes.contains(&b'%') {
-        return Cow::Borrowed(input);
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(windows)]
 mod win_dnssd_reg {
+    use super::super::discovery::win_dnssd::{
+        CallbackWait, DnsServiceFreeInstance, DnsServiceInstance, DNS_QUERY_REQUEST_VERSION1,
+        DNS_REQUEST_PENDING,
+    };
     use super::super::to_wide;
-    use crate::audio::{lock_unpoison, wait_timeout_unpoison};
-    use std::cell::UnsafeCell;
     use std::ffi::c_void;
     use std::net::Ipv4Addr;
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::time::{Duration, Instant};
-
-    const DNS_REQUEST_PENDING: u32 = 9506;
-    const DNS_QUERY_REQUEST_VERSION1: u32 = 1;
-
-    #[repr(C)]
-    struct DnsServiceInstance {
-        instance_name: *mut u16,
-        host_name: *mut u16,
-        ip4_address: *mut u32,
-        ip6_address: *mut c_void,
-        port: u16,
-        priority: u16,
-        weight: u16,
-        property_count: u32,
-        keys: *mut *mut u16,
-        values: *mut *mut u16,
-        interface_index: u32,
-    }
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[repr(C)]
     struct DnsServiceRegisterRequest {
@@ -362,8 +303,6 @@ mod win_dnssd_reg {
             keys: *const *const u16,
             values: *const *const u16,
         ) -> *mut DnsServiceInstance;
-
-        fn DnsServiceFreeInstance(instance: *mut DnsServiceInstance);
 
         fn DnsServiceRegister(
             request: *const DnsServiceRegisterRequest,
@@ -398,42 +337,6 @@ mod win_dnssd_reg {
         "melodesk.local".to_string()
     }
 
-    struct CallbackWait {
-        cancel: UnsafeCell<usize>,
-        done: Mutex<(bool, u32)>,
-        cv: Condvar,
-    }
-
-    // SAFETY: `cancel` is only accessed on the registering/deregistering thread via Win32
-    // `DnsServiceRegister`/`DnsServiceRegisterCancel`, while `Arc<CallbackWait>` keeps it alive
-    // on the heap even if a timeout leaves Windows RPC still in-flight until the callback runs.
-    unsafe impl Sync for CallbackWait {}
-
-    impl CallbackWait {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                cancel: UnsafeCell::new(0),
-                done: Mutex::new((false, 0)),
-                cv: Condvar::new(),
-            })
-        }
-
-        fn cancel_ptr(&self) -> *mut usize {
-            self.cancel.get()
-        }
-
-        fn wait_timeout(&self, timeout: Duration) -> Option<u32> {
-            let mut guard = lock_unpoison(&self.done);
-            let deadline = Instant::now() + timeout;
-            while !guard.0 {
-                let rem = deadline.checked_duration_since(Instant::now())?;
-                let (next, _) = wait_timeout_unpoison(&self.cv, guard, rem);
-                guard = next;
-            }
-            Some(guard.1)
-        }
-    }
-
     extern "system" fn register_complete(
         status: u32,
         context: *mut c_void,
@@ -445,11 +348,8 @@ mod win_dnssd_reg {
         if context.is_null() {
             return;
         }
-        let wait = unsafe { Arc::from_raw(context.cast::<CallbackWait>()) };
-        let mut guard = lock_unpoison(&wait.done);
-        guard.0 = true;
-        guard.1 = status;
-        wait.cv.notify_all();
+        let wait = unsafe { Arc::from_raw(context.cast::<CallbackWait<u32>>()) };
+        wait.complete(status);
     }
 
     pub(super) struct DacpRegistration {
@@ -497,7 +397,7 @@ mod win_dnssd_reg {
                 return Err("DnsServiceConstructInstance returned null".to_string());
             }
 
-            let wait = CallbackWait::new();
+            let wait = CallbackWait::<u32>::new();
             let raw_ctx = Arc::into_raw(Arc::clone(&wait));
             let cancel_ptr = wait.cancel_ptr();
             let req = DnsServiceRegisterRequest {
@@ -543,7 +443,7 @@ mod win_dnssd_reg {
             if self.instance.is_null() {
                 return;
             }
-            let wait = CallbackWait::new();
+            let wait = CallbackWait::<u32>::new();
             let raw_ctx = Arc::into_raw(Arc::clone(&wait));
             let req = DnsServiceRegisterRequest {
                 version: DNS_QUERY_REQUEST_VERSION1,
@@ -571,6 +471,19 @@ mod win_dnssd_reg {
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn parse_dacp_volume(query: &str) -> Option<f64> {
+        super::parse_dacp_volume(query)
+    }
+
+    pub(crate) fn parse_remote_action(action: &str) -> Option<AirPlayRemoteCommand> {
+        AirPlayRemoteCommand::from_name(action)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
@@ -580,22 +493,31 @@ mod tests {
 
     #[test]
     fn parses_dacp_commands_and_volume() {
-        assert_eq!(parse_dacp_command("play"), Some(AirPlayRemoteCommand::Play));
-        assert_eq!(parse_dacp_command("pause"), Some(AirPlayRemoteCommand::Pause));
         assert_eq!(
-            parse_dacp_command("playpause"),
+            AirPlayRemoteCommand::from_name("play"),
+            Some(AirPlayRemoteCommand::Play)
+        );
+        assert_eq!(
+            AirPlayRemoteCommand::from_name("pause"),
+            Some(AirPlayRemoteCommand::Pause)
+        );
+        assert_eq!(
+            AirPlayRemoteCommand::from_name("playpause"),
             Some(AirPlayRemoteCommand::PlayPause)
         );
-        assert_eq!(parse_dacp_command("stop"), Some(AirPlayRemoteCommand::Stop));
         assert_eq!(
-            parse_dacp_command("nextitem"),
+            AirPlayRemoteCommand::from_name("stop"),
+            Some(AirPlayRemoteCommand::Stop)
+        );
+        assert_eq!(
+            AirPlayRemoteCommand::from_name("nextitem"),
             Some(AirPlayRemoteCommand::Next)
         );
         assert_eq!(
-            parse_dacp_command("previtem"),
+            AirPlayRemoteCommand::from_name("previtem"),
             Some(AirPlayRemoteCommand::Previous)
         );
-        assert_eq!(parse_dacp_command("unknown"), None);
+        assert_eq!(AirPlayRemoteCommand::from_name("unknown"), None);
 
         assert_eq!(
             parse_dacp_volume("dmcp.device-volume=-18.50"),
@@ -606,6 +528,28 @@ mod tests {
             Some(-24.15)
         );
         assert_eq!(parse_dacp_volume("other=123"), None);
+    }
+
+    async fn start_test_dacp_server() -> (
+        DacpServer,
+        Arc<Mutex<Vec<AirPlayRemoteCommand>>>,
+        Arc<Mutex<Vec<f64>>>,
+    ) {
+        let cmds = Arc::new(Mutex::new(Vec::<AirPlayRemoteCommand>::new()));
+        let vols = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let cmds_c = Arc::clone(&cmds);
+        let vols_c = Arc::clone(&vols);
+        let server = DacpServer::start(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "AABBCCDDEEFF0011".to_string(),
+            "987654321".to_string(),
+            Arc::new(move |c| cmds_c.lock().unwrap().push(c)),
+            Arc::new(move |db| vols_c.lock().unwrap().push(db)),
+        )
+        .await
+        .unwrap();
+        (server, cmds, vols)
     }
 
     async fn send_raw_http(port: u16, req: &str) -> String {
@@ -620,21 +564,7 @@ mod tests {
 
     #[tokio::test]
     async fn dacp_server_dispatches_commands_volume_and_enforces_active_remote() {
-        let cmds = Arc::new(Mutex::new(Vec::<AirPlayRemoteCommand>::new()));
-        let vols = Arc::new(Mutex::new(Vec::<f64>::new()));
-        let cmds_c = Arc::clone(&cmds);
-        let vols_c = Arc::clone(&vols);
-
-        let server = DacpServer::start(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "AABBCCDDEEFF0011".to_string(),
-            "987654321".to_string(),
-            Arc::new(move |c| cmds_c.lock().unwrap().push(c)),
-            Arc::new(move |db| vols_c.lock().unwrap().push(db)),
-        )
-        .await
-        .unwrap();
+        let (server, cmds, vols) = start_test_dacp_server().await;
         let port = server.port();
 
         // Missing or wrong Active-Remote -> 403 Forbidden
@@ -688,19 +618,7 @@ mod tests {
 
     #[tokio::test]
     async fn dacp_rejects_nonzero_body_and_handles_concurrent_stalled_peer() {
-        let cmds = Arc::new(Mutex::new(Vec::<AirPlayRemoteCommand>::new()));
-        let cmds_c = Arc::clone(&cmds);
-
-        let server = DacpServer::start(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            "AABBCCDDEEFF0011".to_string(),
-            "987654321".to_string(),
-            Arc::new(move |c| cmds_c.lock().unwrap().push(c)),
-            Arc::new(|_| {}),
-        )
-        .await
-        .unwrap();
+        let (server, cmds, _vols) = start_test_dacp_server().await;
         let port = server.port();
 
         // Hold an idle/stalled connection open — must NOT block a concurrent valid DACP request.
@@ -736,6 +654,51 @@ mod tests {
 
         server.stop().await;
         assert_eq!(*cmds.lock().unwrap(), vec![AirPlayRemoteCommand::Pause]);
+    }
+
+    #[tokio::test]
+    async fn ap23_dacp_validates_http_version_and_strict_content_length() {
+        let (server, cmds, _vols) = start_test_dacp_server().await;
+        let port = server.port();
+
+        // Invalid HTTP versions -> 403 Forbidden, command not dispatched.
+        for bad_proto in ["HTTP/2.0", "RTSP/1.0", "HTTP/1.x", "BOGUS"] {
+            let resp = send_raw_http(
+                port,
+                &format!("GET /ctrl-int/1/play {bad_proto}\r\nActive-Remote: 987654321\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403") || resp.starts_with("RTSP/1.0 403"),
+                "proto={bad_proto} got {resp:?}"
+            );
+        }
+
+        // AP-09 strict Content-Length inherited by DACP: `-0` and obs-ws before colon rejected.
+        for bad_hdr in ["Content-Length: -0", "Content-Length : 0"] {
+            let resp = send_raw_http(
+                port,
+                &format!(
+                    "GET /ctrl-int/1/play HTTP/1.1\r\nActive-Remote: 987654321\r\n{bad_hdr}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(
+                resp.is_empty(),
+                "bad header {bad_hdr} must close before dispatch, got {resp:?}"
+            );
+        }
+
+        // Valid HTTP/1.0 works cleanly.
+        let ok = send_raw_http(
+            port,
+            "GET /ctrl-int/1/stop HTTP/1.0\r\nActive-Remote: 987654321\r\n\r\n",
+        )
+        .await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "got {ok:?}");
+
+        server.stop().await;
+        assert_eq!(*cmds.lock().unwrap(), vec![AirPlayRemoteCommand::Stop]);
     }
 
     #[cfg(windows)]

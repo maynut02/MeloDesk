@@ -1,6 +1,6 @@
 use crate::db::Database;
 use crate::error::AppResult;
-use crate::lyrics::{carry_translations, shift_lyrics_in_place, PREVIEW_LINES};
+use crate::lyrics::{carry_translations, try_shift_lyrics_in_place, ShiftError, PREVIEW_LINES};
 use crate::models::{now_iso_string, LyricLine, LyricsHistoryEntry, LyricsSource};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -34,19 +34,49 @@ pub enum ShiftLyricsResult {
     Missing,
     Unsynced,
     Early,
+    Overflow,
 }
 
 fn parse_lines(json: &str) -> AppResult<Vec<LyricLine>> {
     Ok(serde_json::from_str(json)?)
 }
 
-fn archive_current(tx: &rusqlite::Transaction<'_>, video_id: &str) -> AppResult<()> {
+pub(crate) fn compute_history_summary(lines: &[LyricLine]) -> AppResult<(i64, i64, String)> {
+    let line_count = lines.len() as i64;
+    let translated_count = lines
+        .iter()
+        .filter(|l| l.translation.as_deref().is_some_and(|t| !t.is_empty()))
+        .count() as i64;
+    let preview_json = serde_json::to_string(&lines[..lines.len().min(PREVIEW_LINES)])?;
+    Ok((line_count, translated_count, preview_json))
+}
+
+fn archive_with_summary(
+    tx: &rusqlite::Transaction<'_>,
+    video_id: &str,
+    summary: (i64, i64, String),
+) -> AppResult<()> {
+    let (line_count, translated_count, preview_json) = summary;
     let mut stmt = tx.prepare_cached(
-        "insert into lyrics_history (video_id, source, lrclib_id, synced, lines, saved_at)
-         select video_id, source, lrclib_id, synced, lines, updated_at from lyrics where video_id = ?1",
+        "insert into lyrics_history
+            (video_id, source, lrclib_id, synced, lines, saved_at, line_count, translated_count, preview_json)
+         select video_id, source, lrclib_id, synced, lines, updated_at, ?2, ?3, ?4
+         from lyrics where video_id = ?1",
     )?;
-    stmt.execute(params![video_id])?;
+    stmt.execute(params![video_id, line_count, translated_count, preview_json])?;
     Ok(())
+}
+
+fn archive_current(tx: &rusqlite::Transaction<'_>, video_id: &str) -> AppResult<()> {
+    let existing: Option<String> = {
+        let mut stmt = tx.prepare_cached("select lines from lyrics where video_id = ?1")?;
+        stmt.query_row(params![video_id], |r| r.get(0)).optional()?
+    };
+    let Some(lines_json) = existing else {
+        return Ok(());
+    };
+    let lines = parse_lines(&lines_json)?;
+    archive_with_summary(tx, video_id, compute_history_summary(&lines)?)
 }
 
 fn put_lyrics(
@@ -129,7 +159,7 @@ pub fn list_videos_with_lyrics(db: &Database, limit: usize) -> AppResult<Vec<Str
         let mut stmt = conn.prepare_cached(
             "select video_id from lyrics order by updated_at desc, video_id limit ?1",
         )?;
-        let mut rows = stmt.query(params![limit as i64])?;
+        let mut rows = stmt.query(params![limit.min(i64::MAX as usize) as i64])?;
         let mut ids = Vec::with_capacity(limit.min(200));
         while let Some(row) = rows.next()? {
             ids.push(row.get::<_, String>(0)?);
@@ -173,7 +203,7 @@ pub fn save_lyrics(
         if same {
             return Ok(0);
         }
-        archive_current(tx, video_id)?;
+        archive_with_summary(tx, video_id, compute_history_summary(&before)?)?;
         let json = serde_json::to_string(&carried_lines)?;
         put_lyrics(tx, video_id, source, lrclib_id, synced_int, &json)?;
         Ok(carried)
@@ -198,6 +228,7 @@ pub fn save_translations<S: AsRef<str>>(
             return Ok(SaveTranslationsResult::Mismatch);
         }
 
+        let orig_summary = compute_history_summary(&current)?;
         let mut changed = false;
         for (line, raw) in current.iter_mut().zip(translations.iter()) {
             let trimmed = raw.as_ref().trim();
@@ -216,7 +247,7 @@ pub fn save_translations<S: AsRef<str>>(
             return Ok(SaveTranslationsResult::Saved);
         }
 
-        archive_current(tx, video_id)?;
+        archive_with_summary(tx, video_id, orig_summary)?;
         let json = serde_json::to_string(&current)?;
         let mut stmt =
             tx.prepare_cached("update lyrics set lines = ?1, updated_at = ?2 where video_id = ?3")?;
@@ -226,9 +257,21 @@ pub fn save_translations<S: AsRef<str>>(
 }
 
 pub fn read_lyrics_history(db: &Database, video_id: &str) -> AppResult<Vec<LyricsHistoryEntry>> {
-    let raw_rows: Vec<(i64, String, i64, String, String)> = db.with_conn(|conn| {
+    type RawRow = (
+        i64,
+        String,
+        i64,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+    let raw_rows: Vec<RawRow> = db.with_conn(|conn| {
         let mut stmt = conn.prepare_cached(
-            "select id, source, synced, lines, saved_at from lyrics_history
+            "select id, source, synced, saved_at, line_count, translated_count, preview_json,
+                    case when preview_json is null then lines else null end
+             from lyrics_history
              where video_id = ?1 order by id desc limit ?2",
         )?;
         let mut rows = stmt.query(params![video_id, HISTORY_LIMIT])?;
@@ -240,20 +283,43 @@ pub fn read_lyrics_history(db: &Database, video_id: &str) -> AppResult<Vec<Lyric
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
             ));
         }
         Ok(collected)
     })?;
 
     let mut out = Vec::with_capacity(raw_rows.len());
-    for (id, source_str, synced, lines_json, saved_at) in raw_rows {
-        let lines = parse_lines(&lines_json)?;
-        let line_count = lines.len();
-        let translated_count = lines
-            .iter()
-            .filter(|l| l.translation.as_deref().is_some_and(|t| !t.is_empty()))
-            .count();
-        let preview = lines.into_iter().take(PREVIEW_LINES).collect();
+    for (
+        id,
+        source_str,
+        synced,
+        saved_at,
+        line_count,
+        translated_count,
+        preview_json,
+        fallback_lines,
+    ) in raw_rows
+    {
+        let (line_count, translated_count, preview) =
+            if let (Some(lc), Some(tc), Some(pj)) = (line_count, translated_count, preview_json) {
+                (
+                    usize::try_from(lc).unwrap_or(0),
+                    usize::try_from(tc).unwrap_or(0),
+                    parse_lines(&pj)?,
+                )
+            } else {
+                let lines = parse_lines(fallback_lines.as_deref().unwrap_or("[]"))?;
+                let lc = lines.len();
+                let tc = lines
+                    .iter()
+                    .filter(|l| l.translation.as_deref().is_some_and(|t| !t.is_empty()))
+                    .count();
+                let preview = lines.into_iter().take(PREVIEW_LINES).collect();
+                (lc, tc, preview)
+            };
         out.push(LyricsHistoryEntry {
             id,
             source: LyricsSource::from_db(&source_str).unwrap_or(LyricsSource::Manual),
@@ -322,13 +388,16 @@ pub fn shift_saved_lyrics(
             return Ok(ShiftLyricsResult::Unsynced);
         }
         let mut current = parse_lines(&lines_json)?;
-        if !shift_lyrics_in_place(&mut current, delta_ms) {
-            return Ok(ShiftLyricsResult::Early);
+        let orig_summary = compute_history_summary(&current)?;
+        match try_shift_lyrics_in_place(&mut current, delta_ms) {
+            Ok(()) => {}
+            Err(ShiftError::Early | ShiftError::Empty) => return Ok(ShiftLyricsResult::Early),
+            Err(ShiftError::Overflow) => return Ok(ShiftLyricsResult::Overflow),
         }
         if delta_ms == 0 {
             return Ok(ShiftLyricsResult::Shifted);
         }
-        archive_current(tx, video_id)?;
+        archive_with_summary(tx, video_id, orig_summary)?;
         let json = serde_json::to_string(&current)?;
         let mut stmt =
             tx.prepare_cached("update lyrics set lines = ?1, updated_at = ?2 where video_id = ?3")?;
@@ -396,5 +465,19 @@ mod tests {
         assert!(delete_lyrics(&db, vid).unwrap());
         assert!(read_lyrics(&db, vid).unwrap().is_none());
         assert!(!delete_lyrics(&db, vid).unwrap());
+
+        // BE-05: positive overflow returns Overflow (not Early).
+        let huge = vec![LyricLine {
+            start_ms: i64::MAX - 100,
+            end_ms: None,
+            text: "Huge".into(),
+            translation: None,
+            stanza: None,
+        }];
+        save_lyrics(&db, vid, LyricsSource::Manual, None, true, huge).unwrap();
+        assert_eq!(
+            shift_saved_lyrics(&db, vid, 500).unwrap(),
+            ShiftLyricsResult::Overflow
+        );
     }
 }

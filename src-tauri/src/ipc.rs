@@ -8,7 +8,7 @@ use crate::error::{
 };
 use crate::innertube::InnerTube;
 use crate::library;
-use crate::lrclib::{fetch_lrclib_lyrics, search_lrclib};
+use crate::lrclib::fetch_lrclib_lyrics;
 use crate::lyrics::{read_lyrics_text, MAX_SHIFT_MS};
 use crate::lyrics_providers::{
     fetch_netease_lyrics, fetch_qqmusic_lyrics, is_valid_qq_song_mid, search_lyrics_all,
@@ -19,13 +19,12 @@ use crate::lyrics_store::{
 };
 use crate::models::{
     is_browse_params, is_continuation_token, is_feedback_token, is_music_id, is_video_id,
-    AccountStatus, AudioQuality, CollectionKind, EditablePlaylist, HistorySection, LrclibCandidate,
-    LrclibSearch, Lyrics, LyricsCandidate, LyricsHistoryEntry, LyricsProviderFilter,
-    LyricsSearchRequest, LyricsSource, MoveTarget, MusicArtist, MusicBrowse, MusicCollection,
-    MusicHome, MusicLibrary, MusicLyrics, MusicSearch, MusicShelf, PlayerKey, PlayerState,
-    PlaylistPrivacy, SaveLyricsRequest, SaveLyricsResult, SearchSuggestions, Song, SongPreview,
-    SongSearchPage, Track, TrackMenuInfo, MAX_PLAYLIST_DESCRIPTION_LENGTH,
-    MAX_PLAYLIST_NAME_LENGTH, MAX_QUERY_LENGTH,
+    AccountStatus, AudioQuality, CollectionKind, EditablePlaylist, HistorySection, LrclibSearch,
+    Lyrics, LyricsCandidate, LyricsHistoryEntry, LyricsProviderFilter, LyricsSearchRequest,
+    LyricsSource, MoveTarget, MusicArtist, MusicBrowse, MusicCollection, MusicHome, MusicLibrary,
+    MusicSearch, MusicShelf, PlayerKey, PlayerState, PlaylistPrivacy, SaveLyricsRequest,
+    SaveLyricsResult, SearchSuggestions, Song, SongPreview, SongSearchPage, Track, TrackMenuInfo,
+    MAX_PLAYLIST_DESCRIPTION_LENGTH, MAX_PLAYLIST_NAME_LENGTH, MAX_QUERY_LENGTH,
 };
 use crate::music::MusicService;
 use crate::music_lyrics::fetch_music_lyrics;
@@ -69,14 +68,18 @@ fn arg(args: &[Value], index: usize) -> &Value {
     args.get(index).unwrap_or(&Value::Null)
 }
 
+fn read_validated_str<'a>(
+    val: &'a Value,
+    pred: fn(&str) -> bool,
+    err: &'static str,
+) -> AppResult<&'a str> {
+    val.as_str()
+        .filter(|s| pred(s))
+        .ok_or_else(|| AppError::user(err))
+}
+
 fn read_video_id_str(val: &Value) -> AppResult<&str> {
-    let Some(s) = val.as_str() else {
-        return Err(AppError::user("영상 ID가 올바르지 않습니다."));
-    };
-    if !is_video_id(s) {
-        return Err(AppError::user("영상 ID가 올바르지 않습니다."));
-    }
-    Ok(s)
+    read_validated_str(val, is_video_id, "영상 ID가 올바르지 않습니다.")
 }
 
 fn read_video_id(val: &Value) -> AppResult<String> {
@@ -84,33 +87,15 @@ fn read_video_id(val: &Value) -> AppResult<String> {
 }
 
 fn read_music_id_str(val: &Value) -> AppResult<&str> {
-    let Some(s) = val.as_str() else {
-        return Err(AppError::user(BAD_REQUEST));
-    };
-    if !is_music_id(s) {
-        return Err(AppError::user(BAD_REQUEST));
-    }
-    Ok(s)
+    read_validated_str(val, is_music_id, BAD_REQUEST)
 }
 
 fn read_browse_params_str(val: &Value) -> AppResult<&str> {
-    let Some(s) = val.as_str() else {
-        return Err(AppError::user(BAD_REQUEST));
-    };
-    if !is_browse_params(s) {
-        return Err(AppError::user(BAD_REQUEST));
-    }
-    Ok(s)
+    read_validated_str(val, is_browse_params, BAD_REQUEST)
 }
 
 fn read_continuation_token_str(val: &Value) -> AppResult<&str> {
-    let Some(s) = val.as_str() else {
-        return Err(AppError::user(BAD_REQUEST));
-    };
-    if !is_continuation_token(s) {
-        return Err(AppError::user(BAD_REQUEST));
-    }
-    Ok(s)
+    read_validated_str(val, is_continuation_token, BAD_REQUEST)
 }
 
 fn read_query_str(val: &Value) -> AppResult<&str> {
@@ -124,27 +109,41 @@ fn read_query_str(val: &Value) -> AppResult<&str> {
     Ok(text)
 }
 
-fn read_playlist_name_str(val: &Value) -> AppResult<&str> {
+fn read_bounded_str<'a>(val: &'a Value, max_chars: usize, label: &str) -> AppResult<&'a str> {
     let Some(s) = val.as_str() else {
         return Err(AppError::user(BAD_REQUEST));
     };
-    if s.chars().count() > MAX_PLAYLIST_NAME_LENGTH {
+    if s.chars().count() > max_chars {
         return Err(AppError::user(format!(
-            "이름은 {MAX_PLAYLIST_NAME_LENGTH}자까지 입력할 수 있습니다."
+            "{label} {max_chars}자까지 입력할 수 있습니다."
         )));
     }
     Ok(s)
+}
+
+fn read_playlist_name_str(val: &Value) -> AppResult<&str> {
+    read_bounded_str(val, MAX_PLAYLIST_NAME_LENGTH, "이름은")
 }
 
 fn json_as_exact_i64(val: &Value) -> Option<i64> {
     if let Some(n) = val.as_i64() {
         Some(n)
     } else if let Some(f) = val.as_f64() {
-        (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64)
+        // BE-14: `i64::MAX as f64` rounds up to 2^63, so strict `<` prevents 2^63 saturating to i64::MAX.
+        (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64)
             .then_some(f as i64)
     } else {
         None
     }
+}
+
+fn read_volume(val: &Value) -> AppResult<u8> {
+    // BE-14: monotonic round+clamp in [0, 100], rejecting non-finite (never blasting 0.5 -> 100).
+    let v = val
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+    Ok(v.clamp(0.0, 100.0).round() as u8)
 }
 
 fn read_int(val: &Value, fallback: usize, min: usize, max: usize) -> usize {
@@ -267,15 +266,7 @@ fn read_playlist_privacy(val: &Value) -> AppResult<PlaylistPrivacy> {
 }
 
 fn read_playlist_description_str(val: &Value) -> AppResult<&str> {
-    let Some(s) = val.as_str() else {
-        return Err(AppError::user(BAD_REQUEST));
-    };
-    if s.chars().count() > MAX_PLAYLIST_DESCRIPTION_LENGTH {
-        return Err(AppError::user(format!(
-            "설명은 {MAX_PLAYLIST_DESCRIPTION_LENGTH}자까지 입력할 수 있습니다."
-        )));
-    }
-    Ok(s)
+    read_bounded_str(val, MAX_PLAYLIST_DESCRIPTION_LENGTH, "설명은")
 }
 
 fn read_eq_bands(val: &Value) -> AppResult<[f32; EQ_BAND_COUNT]> {
@@ -339,9 +330,7 @@ pub enum IpcData {
     Song(Option<Box<Song>>),
     SongPreview(Option<SongPreview>),
     Tracks(Vec<Track>),
-    LrclibCandidates(Vec<LrclibCandidate>),
     LyricsCandidates(Vec<LyricsCandidate>),
-    MusicLyrics(Option<MusicLyrics>),
     SaveLyricsResult(SaveLyricsResult),
     TranslatedCount {
         #[serde(rename = "translatedCount")]
@@ -454,26 +443,12 @@ async fn dispatch(
                 find_songs_with_lyrics(&state.db, &state.cache, &state.yt, limit).await?;
             Ok(IpcData::Tracks(tracks))
         }
-        "lrclib:search" => {
-            let input = read_lrclib_search(arg(args, 0))?;
-            let found = search_lrclib(state.yt.http(), &input)
-                .await
-                .map_err(|_| AppError::user(LRCLIB_DOWN))?;
-            Ok(IpcData::LrclibCandidates(found))
-        }
         "lyrics:search" => {
             let input = read_lyrics_search(arg(args, 0))?;
             let found = search_lyrics_all(&state.yt, &state.cache, &input)
                 .await
                 .map_err(|_| AppError::user(LYRICS_SEARCH_DOWN))?;
             Ok(IpcData::LyricsCandidates(found))
-        }
-        "lyrics:music" => {
-            let vid = read_video_id_str(arg(args, 0))?;
-            let lyrics = fetch_music_lyrics(&state.yt, &state.cache, vid)
-                .await
-                .map_err(|_| AppError::user(MUSIC_LYRICS_DOWN))?;
-            Ok(IpcData::MusicLyrics(lyrics))
         }
         "lyrics:save" => {
             let vid = read_video_id_str(arg(args, 0))?;
@@ -580,6 +555,9 @@ async fn dispatch(
                 )),
                 ShiftLyricsResult::Early => Err(AppError::user(
                     "첫 줄이 곡의 시작보다 앞서게 됩니다. 덜 당겨 주세요.",
+                )),
+                ShiftLyricsResult::Overflow => Err(AppError::user(
+                    "가사 시간이 허용 범위를 초과합니다. 덜 늦춰 주세요.",
                 )),
             }
         }
@@ -780,7 +758,7 @@ async fn dispatch(
         "library:renamePlaylist" => {
             let id = read_music_id_str(arg(args, 0))?;
             let name = read_playlist_name_str(arg(args, 1))?;
-            library::rename_playlist(&state.music, id, name).await?;
+            library::update_playlist(&state.music, id, Some(name), None, None).await?;
             Ok(IpcData::Null)
         }
         "library:updatePlaylist" => {
@@ -862,16 +840,7 @@ async fn dispatch(
             Ok(IpcData::Null)
         }
         "player:setVolume" => {
-            let v = arg(args, 0)
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
-            let vol = if v.fract() == 0.0 {
-                v.clamp(0.0, 100.0) as u8
-            } else {
-                100
-            };
-            state.player.set_volume(vol);
+            state.player.set_volume(read_volume(arg(args, 0))?);
             Ok(IpcData::Null)
         }
         "player:setMuted" => {
@@ -1163,6 +1132,39 @@ pub async fn mini_set_queue_open(
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn json_as_exact_i64(val: &Value) -> Option<i64> {
+        super::json_as_exact_i64(val)
+    }
+    pub(crate) fn read_volume(val: &Value) -> AppResult<u8> {
+        super::read_volume(val)
+    }
+    pub(crate) fn is_valid_shift_delta(delta: i64) -> bool {
+        super::is_valid_shift_delta(delta)
+    }
+    pub(crate) fn is_valid_lrclib_id(id: i64) -> bool {
+        super::is_valid_lrclib_id(id)
+    }
+    pub(crate) fn read_eq_bands(val: &Value) -> AppResult<[f32; EQ_BAND_COUNT]> {
+        super::read_eq_bands(val)
+    }
+    pub(crate) fn read_crossfade_seconds(val: &Value) -> AppResult<u8> {
+        super::read_crossfade_seconds(val)
+    }
+    pub(crate) fn is_mini_allowed_channel(channel: &str) -> bool {
+        super::is_mini_allowed_channel(channel)
+    }
+    pub(crate) fn is_mini_ready_label(label: &str) -> bool {
+        super::is_mini_ready_label(label)
+    }
+    pub(crate) fn is_mini_queue_ready_label(label: &str) -> bool {
+        super::is_mini_queue_ready_label(label)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -1419,5 +1421,24 @@ mod tests {
         );
         assert_eq!(update_json["value"]["assetSize"], 1024);
         assert_eq!(update_json["value"]["canInstall"], true);
+    }
+
+    #[test]
+    fn json_as_exact_i64_and_read_volume_enforce_be14_bounds() {
+        // BE-14 (1): 2^63 (9223372036854775808) must NOT saturate to i64::MAX.
+        assert_eq!(json_as_exact_i64(&json!(9223372036854775808u64)), None);
+        assert_eq!(json_as_exact_i64(&json!(i64::MAX)), Some(i64::MAX));
+        assert_eq!(json_as_exact_i64(&json!(i64::MIN)), Some(i64::MIN));
+        assert_eq!(json_as_exact_i64(&json!(42.0)), Some(42));
+        assert_eq!(json_as_exact_i64(&json!(42.5)), None);
+
+        // BE-14 (2): fractional volume rounds+clamps cleanly instead of blasting 0.5 -> 100.
+        assert_eq!(read_volume(&json!(0.5)).ok(), Some(1));
+        assert_eq!(read_volume(&json!(0.4)).ok(), Some(0));
+        assert_eq!(read_volume(&json!(50.5)).ok(), Some(51));
+        assert_eq!(read_volume(&json!(-10.0)).ok(), Some(0));
+        assert_eq!(read_volume(&json!(150.0)).ok(), Some(100));
+        assert!(read_volume(&json!("50")).is_err());
+        assert!(read_volume(&Value::Null).is_err());
     }
 }

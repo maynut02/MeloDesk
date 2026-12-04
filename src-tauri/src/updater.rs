@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::Mutex;
 use url::Url;
 
 pub const REPO_URL: &str = "https://github.com/maynut02/MeloDesk";
@@ -136,7 +135,6 @@ impl Drop for InstallFlagGuard {
 #[derive(Clone, Default)]
 pub struct UpdateManager {
     installing: Arc<AtomicBool>,
-    cached: Arc<Mutex<Option<VerifiedCandidate>>>,
 }
 
 impl UpdateManager {
@@ -146,9 +144,7 @@ impl UpdateManager {
 
     pub async fn check_update(&self, client: &reqwest::Client) -> AppResult<UpdateCheckResult> {
         let candidate = fetch_latest_candidate(client, CURRENT_VERSION).await?;
-        let result = candidate.result.clone();
-        *self.cached.lock().await = Some(candidate);
-        Ok(result)
+        Ok(candidate.result)
     }
 
     pub async fn install_update(
@@ -160,13 +156,14 @@ impl UpdateManager {
         let Some(mut guard) = InstallFlagGuard::try_acquire(&self.installing) else {
             return Err(AppError::user("이미 업데이트를 설치하고 있습니다."));
         };
+        let fail = |dl: u64, total: Option<u64>, msg: &str| -> AppError {
+            emit_error_progress(app, dl, total, msg);
+            AppError::user(msg)
+        };
 
         // Always re-fetch and re-verify release metadata before downloading/installing.
         let candidate = match fetch_latest_candidate(client, CURRENT_VERSION).await {
-            Ok(c) => {
-                *self.cached.lock().await = Some(c.clone());
-                c
-            }
+            Ok(c) => c,
             Err(err) => {
                 emit_error_progress(app, 0, None, err.user_message());
                 return Err(err);
@@ -182,46 +179,51 @@ impl UpdateManager {
             candidate.asset_url.clone(),
             candidate.sha256_url.clone(),
         ) else {
-            let msg = "자동 설치에 필요한 릴리스 파일이 준비되지 않았습니다. GitHub 릴리스 페이지에서 직접 다운로드해 주세요.";
-            emit_error_progress(app, 0, None, msg);
-            return Err(AppError::user(msg));
+            return Err(fail(
+                0,
+                None,
+                "자동 설치에 필요한 릴리스 파일이 준비되지 않았습니다. GitHub 릴리스 페이지에서 직접 다운로드해 주세요.",
+            ));
         };
 
-        if !candidate.result.can_install
-            || !is_valid_asset_filename(&asset_name)
-            || !is_valid_download_url(&asset_url)
-            || !is_valid_download_url(&sha256_url)
-        {
-            let msg = "업데이트 파일 경로 검증에 실패했습니다.";
-            emit_error_progress(app, 0, None, msg);
-            return Err(AppError::user(msg));
+        let urls_match = match (
+            parse_download_url_parts(&asset_url),
+            parse_download_url_parts(&sha256_url),
+        ) {
+            (Some((asset_tag, url_asset)), Some((sha_tag, url_sha))) => {
+                asset_tag == sha_tag
+                    && url_asset == asset_name
+                    && url_sha == SHA256SUMS_FILENAME
+            }
+            _ => false,
+        };
+        if !candidate.result.can_install || !is_valid_asset_filename(&asset_name) || !urls_match {
+            return Err(fail(0, None, "업데이트 파일 경로 검증에 실패했습니다."));
         }
 
         // Verify exe directory writability before spending bandwidth.
         let current_exe = std::env::current_exe().map_err(|e| {
-            let msg = "현재 실행 파일 경로를 확인할 수 없습니다.";
-            emit_error_progress(app, 0, None, msg);
             log::error!("current_exe failed: {e}");
-            AppError::user(msg)
+            fail(0, None, "현재 실행 파일 경로를 확인할 수 없습니다.")
         })?;
         let Some(exe_dir) = current_exe.parent() else {
-            let msg = "현재 실행 폴더를 확인할 수 없습니다.";
-            emit_error_progress(app, 0, None, msg);
-            return Err(AppError::user(msg));
+            return Err(fail(0, None, "현재 실행 폴더를 확인할 수 없습니다."));
         };
         if let Err(err) = ensure_dir_writable(exe_dir) {
             log::warn!("exe directory is not writable: {err}");
-            let msg = "현재 폴더에 쓰기 권한이 없어 업데이트를 진행할 수 없습니다. 권한을 확인하거나 GitHub에서 직접 다운로드해 주세요.";
-            emit_error_progress(app, 0, None, msg);
-            return Err(AppError::user(msg));
+            return Err(fail(
+                0,
+                None,
+                "현재 폴더에 쓰기 권한이 없어 업데이트를 진행할 수 없습니다. 권한을 확인하거나 GitHub에서 직접 다운로드해 주세요.",
+            ));
         }
 
-        let updates_dir = resolve_updates_dir();
+        let Some(updates_dir) = resolve_updates_dir() else {
+            return Err(fail(0, None, "업데이트 임시 폴더를 확인할 수 없습니다."));
+        };
         if let Err(err) = fs::create_dir_all(&updates_dir) {
             log::error!("failed to create updates dir {}: {err}", updates_dir.display());
-            let msg = "업데이트 임시 폴더를 만들지 못했습니다.";
-            emit_error_progress(app, 0, None, msg);
-            return Err(AppError::user(msg));
+            return Err(fail(0, None, "업데이트 임시 폴더를 만들지 못했습니다."));
         }
 
         let expected_size = candidate
@@ -284,9 +286,11 @@ impl UpdateManager {
 
         if !constant_time_eq_32(&actual_digest, &expected_digest) {
             let _ = fs::remove_file(&part_path);
-            let msg = "다운로드한 파일의 무결성(SHA-256) 검증에 실패했습니다. 잠시 후 다시 시도해 주세요.";
-            emit_error_progress(app, downloaded_bytes, total_bytes, msg);
-            return Err(AppError::user(msg));
+            return Err(fail(
+                downloaded_bytes,
+                total_bytes,
+                "다운로드한 파일의 무결성(SHA-256) 검증에 실패했습니다. 잠시 후 다시 시도해 주세요.",
+            ));
         }
 
         // 4. Move verified .part file to final .exe inside updates dir.
@@ -294,9 +298,11 @@ impl UpdateManager {
         if let Err(err) = fs::rename(&part_path, &final_path) {
             let _ = fs::remove_file(&part_path);
             log::error!("failed to rename verified update file: {err}");
-            let msg = "업데이트 파일을 준비하는 중 오류가 발생했습니다.";
-            emit_error_progress(app, downloaded_bytes, total_bytes, msg);
-            return Err(AppError::user(msg));
+            return Err(fail(
+                downloaded_bytes,
+                total_bytes,
+                "업데이트 파일을 준비하는 중 오류가 발생했습니다.",
+            ));
         }
 
         emit_progress(
@@ -328,11 +334,7 @@ impl UpdateManager {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(EXIT_DELAY_MS)).await;
             if let Some(st) = app_for_exit.try_state::<AppState>() {
-                st.window_mode.destroy_mini_only(&app_for_exit);
-                st.tray.destroy(&app_for_exit);
-            }
-            if let Some(login) = app_for_exit.get_webview_window("google-login") {
-                let _ = login.destroy();
+                crate::teardown_aux_windows(&app_for_exit, &st.window_mode, &st.tray);
             }
             app_for_exit.exit(0);
         });
@@ -354,8 +356,9 @@ pub fn cleanup_after_update() {
     if let Ok(exe) = std::env::current_exe() {
         cleanup_old_exe_for(&exe);
     }
-    let updates_dir = resolve_updates_dir();
-    cleanup_updates_dir_in(&updates_dir);
+    if let Some(updates_dir) = resolve_updates_dir() {
+        cleanup_updates_dir_in(&updates_dir);
+    }
 }
 
 fn old_exe_path(exe_path: &Path) -> PathBuf {
@@ -393,15 +396,8 @@ fn cleanup_updates_dir_in(dir: &Path) {
     }
 }
 
-fn resolve_updates_dir() -> PathBuf {
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        if !local_app_data.trim().is_empty() {
-            return PathBuf::from(local_app_data)
-                .join("MeloDesk")
-                .join("updates");
-        }
-    }
-    std::env::temp_dir().join("MeloDesk").join("updates")
+fn resolve_updates_dir() -> Option<PathBuf> {
+    crate::audio::app_local_data_dir().map(|dir| dir.join("updates"))
 }
 
 fn ensure_dir_writable(dir: &Path) -> std::io::Result<()> {
@@ -411,6 +407,13 @@ fn ensure_dir_writable(dir: &Path) -> std::io::Result<()> {
     drop(file);
     let _ = fs::remove_file(&probe);
     Ok(())
+}
+
+fn rollback_exe(old_exe: &Path, current_exe: &Path, context: &str) {
+    let _ = fs::remove_file(current_exe);
+    if let Err(rb_err) = fs::rename(old_exe, current_exe) {
+        log::error!("self-update rollback ({context}) failed: {rb_err}");
+    }
 }
 
 fn apply_self_update(current_exe: &Path, verified_exe: &Path) -> AppResult<()> {
@@ -436,10 +439,7 @@ fn apply_self_update(current_exe: &Path, verified_exe: &Path) -> AppResult<()> {
 
     if let Err(err) = replace_result {
         log::error!("failed to place updated exe: {err}");
-        let _ = fs::remove_file(current_exe);
-        if let Err(rb_err) = fs::rename(&old_exe, current_exe) {
-            log::error!("self-update rollback failed: {rb_err}");
-        }
+        rollback_exe(&old_exe, current_exe, "replace");
         return Err(AppError::user(
             "새 실행 파일로 교체하지 못해 이전 버전으로 복원했습니다.",
         ));
@@ -452,10 +452,7 @@ fn apply_self_update(current_exe: &Path, verified_exe: &Path) -> AppResult<()> {
         .spawn()
     {
         log::error!("failed to launch updated exe: {err}");
-        let _ = fs::remove_file(current_exe);
-        if let Err(rb_err) = fs::rename(&old_exe, current_exe) {
-            log::error!("self-update rollback after spawn failure failed: {rb_err}");
-        }
+        rollback_exe(&old_exe, current_exe, "spawn");
         return Err(AppError::user(
             "새 버전을 실행하지 못해 이전 버전으로 복원했습니다.",
         ));
@@ -570,8 +567,9 @@ fn build_candidate_from_release(
         .filter(|u| u.starts_with(REPO_URL))
         .unwrap_or_else(|| RELEASES_URL.to_string());
 
-    let matched_asset = select_release_asset(&release.assets);
-    let sha256_asset = select_sha256_asset(&release.assets);
+    let expected_tag = release.tag_name.trim();
+    let matched_asset = select_release_asset(&release.assets, expected_tag);
+    let sha256_asset = select_sha256_asset(&release.assets, expected_tag);
 
     let can_install = has_update && matched_asset.is_some() && sha256_asset.is_some();
 
@@ -602,18 +600,33 @@ fn build_candidate_from_release(
     }
 }
 
-fn select_release_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+fn select_bound_asset<'a>(
+    assets: &'a [GitHubAsset],
+    expected_tag: &str,
+    expected_name: &str,
+) -> Option<&'a GitHubAsset> {
+    if expected_tag.is_empty() || !is_valid_asset_filename(expected_name) {
+        return None;
+    }
     assets.iter().find(|a| {
-        a.name == RELEASE_ASSET_NAME
-            && is_valid_asset_filename(&a.name)
-            && is_valid_download_url(&a.browser_download_url)
+        a.name == expected_name
+            && parse_download_url_parts(&a.browser_download_url)
+                == Some((expected_tag, expected_name))
     })
 }
 
-fn select_sha256_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
-    assets.iter().find(|a| {
-        a.name == SHA256SUMS_FILENAME && is_valid_download_url(&a.browser_download_url)
-    })
+fn select_release_asset<'a>(
+    assets: &'a [GitHubAsset],
+    expected_tag: &str,
+) -> Option<&'a GitHubAsset> {
+    select_bound_asset(assets, expected_tag, RELEASE_ASSET_NAME)
+}
+
+fn select_sha256_asset<'a>(
+    assets: &'a [GitHubAsset],
+    expected_tag: &str,
+) -> Option<&'a GitHubAsset> {
+    select_bound_asset(assets, expected_tag, SHA256SUMS_FILENAME)
 }
 
 async fn fetch_expected_sha256(
@@ -789,42 +802,52 @@ pub(crate) fn is_valid_asset_filename(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-pub(crate) fn is_valid_download_url(raw: &str) -> bool {
-    if !raw.starts_with(DOWNLOAD_PREFIX) || raw.bytes().any(|b| b.is_ascii_control()) {
-        return false;
+/// Parses and strictly validates `https://github.com/maynut02/MeloDesk/releases/download/<tag>/<filename>`,
+/// rejecting raw backslashes, percent-encoding, traversal, and URL-normalization discrepancies (BE-10).
+fn parse_download_url_parts(raw: &str) -> Option<(&str, &str)> {
+    if !raw.starts_with(DOWNLOAD_PREFIX)
+        || raw.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'\\' | b'%' | b'?' | b'#')
+        })
+    {
+        return None;
     }
-    let Ok(url) = Url::parse(raw) else {
-        return false;
+    let rest = raw.strip_prefix(DOWNLOAD_PREFIX)?;
+    let mut parts = rest.split('/');
+    let (Some(tag), Some(filename), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
     };
+    if tag.is_empty()
+        || tag.len() > 128
+        || tag == "."
+        || tag == ".."
+        || tag.contains("..")
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        || !is_valid_asset_filename(filename)
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
+        || url.host_str() != Some("github.com")
+        || url.as_str() != raw
     {
-        return false;
+        return None;
     }
-    if url.host_str() != Some("github.com") {
-        return false;
-    }
-    let path = url.path();
-    let Some(rest) = path.strip_prefix("/maynut02/MeloDesk/releases/download/") else {
-        return false;
-    };
-    let lower_path = path.to_ascii_lowercase();
-    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
-        return false;
-    }
-    // Must contain `<tag>/<filename>` with non-empty segments and no traversal.
-    let mut parts = rest.split('/');
-    let (Some(tag), Some(filename), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    if tag.is_empty() || tag == "." || tag == ".." || tag.contains("..") {
-        return false;
-    }
-    is_valid_asset_filename(filename)
+    Some((tag, filename))
+}
+
+pub(crate) fn is_valid_download_url(raw: &str) -> bool {
+    parse_download_url_parts(raw).is_some()
 }
 
 pub(crate) fn parse_sha256_sums(contents: &str, target_filename: &str) -> Option<[u8; 32]> {
@@ -953,13 +976,16 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
 
-    // Strip optional build metadata (`+...`) after validating it is non-empty and ASCII-safe.
+    // Strip optional build metadata (`+...`) after validating SemVer 2.0.0 §10 non-empty segments.
     let without_build = match without_v.split_once('+') {
         Some((before, build)) => {
             if build.is_empty()
-                || !build
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                || build.split('.').any(|seg| {
+                    seg.is_empty()
+                        || !seg
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
             {
                 return None;
             }
@@ -997,7 +1023,8 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
                     return None;
                 }
                 if part.bytes().all(|b| b.is_ascii_digit()) {
-                    idents.push(PrereleaseIdent::Numeric(part.parse::<u64>().ok()?));
+                    // SemVer 2.0.0 §9: numeric prerelease identifiers MUST NOT include leading zeros.
+                    idents.push(PrereleaseIdent::Numeric(parse_uint(part)?));
                 } else {
                     idents.push(PrereleaseIdent::AlphaNumeric(part.to_string()));
                 }
@@ -1015,7 +1042,10 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
 }
 
 fn parse_uint(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty()
+        || (s.len() > 1 && s.starts_with('0'))
+        || !s.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     s.parse::<u64>().ok()
@@ -1025,6 +1055,57 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     match (parse_semver(current), parse_semver(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) const RELEASES_URL: &str = super::RELEASES_URL;
+    pub(crate) const RELEASE_ASSET_NAME: &str = super::RELEASE_ASSET_NAME;
+    pub(crate) const SHA256SUMS_FILENAME: &str = super::SHA256SUMS_FILENAME;
+
+    pub(crate) fn parse_semver_valid(raw: &str) -> bool {
+        super::parse_semver(raw).is_some()
+    }
+    pub(crate) fn compare_semver(a: &str, b: &str) -> Option<Ordering> {
+        Some(super::parse_semver(a)?.cmp(&super::parse_semver(b)?))
+    }
+    pub(crate) fn parse_download_url_parts(raw: &str) -> Option<(&str, &str)> {
+        super::parse_download_url_parts(raw)
+    }
+    pub(crate) fn build_candidate(
+        current_version: &str,
+        tag_name: String,
+        html_url: Option<String>,
+        assets: Vec<(String, Option<u64>, String)>,
+    ) -> (UpdateCheckResult, Option<String>, Option<String>) {
+        let release = GitHubRelease {
+            tag_name,
+            published_at: None,
+            body: None,
+            html_url,
+            assets: assets
+                .into_iter()
+                .map(|(name, size, browser_download_url)| GitHubAsset {
+                    name,
+                    size,
+                    browser_download_url,
+                })
+                .collect(),
+        };
+        let cand = super::build_candidate_from_release(current_version, release);
+        (cand.result, cand.asset_url, cand.sha256_url)
+    }
+    pub(crate) fn test_install_guard(flag: &Arc<AtomicBool>, disarm: bool) -> bool {
+        let Some(mut guard) = InstallFlagGuard::try_acquire(flag) else {
+            return false;
+        };
+        if disarm {
+            guard.disarm();
+        }
+        true
     }
 }
 
@@ -1070,6 +1151,15 @@ mod tests {
         assert!(!is_newer_version("0.1.0", "latest"));
         assert!(!is_newer_version("bad", "1.0.0"));
         assert!(!is_newer_version("0.1.0", "+0.2.0"));
+        // BE-10: strict SemVer 2.0.0 rejects leading zeros and empty build metadata dot segments.
+        assert!(!is_newer_version("0.1.0", "01.0.0"));
+        assert!(!is_newer_version("0.1.0", "1.01.0"));
+        assert!(!is_newer_version("0.1.0", "1.0.01"));
+        assert!(!is_newer_version("0.1.0", "1.0.0-01"));
+        assert!(!is_newer_version("0.1.0", "1.0.0+..."));
+        assert!(!is_newer_version("0.1.0", "1.0.0+a..b"));
+        assert!(is_newer_version("0.1.0", "1.0.0-01a"));
+        assert!(is_newer_version("0.1.0", "1.0.0-0"));
     }
 
     #[test]
@@ -1170,6 +1260,13 @@ mod tests {
         assert!(!is_valid_download_url(
             "https://user@github.com/maynut02/MeloDesk/releases/download/v0.2.0/MeloDesk.exe"
         ));
+        // BE-10: reject raw backslash traversal and percent-encoded tags (e.g. %00).
+        assert!(!is_valid_download_url(
+            "https://github.com/maynut02/MeloDesk/releases/download/v0.1.0\\..\\evil/MeloDesk.exe"
+        ));
+        assert!(!is_valid_download_url(
+            "https://github.com/maynut02/MeloDesk/releases/download/v0.1.0%00/MeloDesk.exe"
+        ));
     }
 
     #[test]
@@ -1254,6 +1351,29 @@ mod tests {
         assert!(wrong_asset.result.has_update);
         assert!(!wrong_asset.result.can_install);
         assert_eq!(wrong_asset.result.asset_name, None);
+
+        // BE-10: URL tag or filename mismatched against release.tag_name / asset.name is rejected.
+        let mismatched_tag = GitHubRelease {
+            tag_name: "v9.9.9".to_string(),
+            published_at: None,
+            body: None,
+            html_url: None,
+            assets: vec![
+                GitHubAsset {
+                    name: RELEASE_ASSET_NAME.to_string(),
+                    size: Some(10_000_000),
+                    browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v0.1.0/MeloDesk.exe".to_string(),
+                },
+                GitHubAsset {
+                    name: "SHA256SUMS.txt".to_string(),
+                    size: Some(128),
+                    browser_download_url: "https://github.com/maynut02/MeloDesk/releases/download/v9.9.9/SHA256SUMS.txt".to_string(),
+                },
+            ],
+        };
+        let bad_tag = build_candidate_from_release("0.1.0", mismatched_tag);
+        assert!(!bad_tag.result.can_install);
+        assert_eq!(bad_tag.result.asset_name, None);
     }
 
     #[test]

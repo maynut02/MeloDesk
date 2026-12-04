@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const VIDEO_ID_CHECK: &str = "check (length(video_id) = 11 and video_id not glob '*[^A-Za-z0-9_-]*')";
 
@@ -28,9 +28,12 @@ fn history_table_sql(name: &str) -> String {
     format!(
         r#"
 create table if not exists {name} (
-  id         integer primary key autoincrement,
-  video_id   text not null {VIDEO_ID_CHECK},{LYRICS_COLUMNS},
-  saved_at   text not null
+  id               integer primary key autoincrement,
+  video_id         text not null {VIDEO_ID_CHECK},{LYRICS_COLUMNS},
+  saved_at         text not null,
+  line_count       integer,
+  translated_count integer,
+  preview_json     text
 ) strict;"#
     )
 }
@@ -131,7 +134,7 @@ impl Database {
             }
         }
 
-        let mut needs_rebuild = false;
+        let mut to_rebuild: Vec<&TableDef> = Vec::new();
         for table in LYRICS_TABLES {
             let sql: Option<String> = conn
                 .query_row(
@@ -145,31 +148,36 @@ impl Database {
                 || !schema_sql.contains("'netease'")
                 || !schema_sql.contains("'qqmusic'")
             {
-                needs_rebuild = true;
-                break;
+                to_rebuild.push(table);
             }
         }
 
-        if needs_rebuild {
+        if !to_rebuild.is_empty() {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for table in LYRICS_TABLES {
-                let sql: Option<String> = tx
-                    .query_row(
-                        "select sql from sqlite_master where type = 'table' and name = ?1",
-                        params![table.name],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let schema_sql = sql.as_deref().unwrap_or("");
-                if !schema_sql.contains("'ytmusic'")
-                    || !schema_sql.contains("'netease'")
-                    || !schema_sql.contains("'qqmusic'")
-                {
-                    rebuild(&tx, table)?;
-                }
+            for table in to_rebuild {
+                rebuild(&tx, table)?;
             }
             tx.commit()?;
         }
+
+        for (col, ddl) in [
+            ("line_count", "add column line_count integer"),
+            ("translated_count", "add column translated_count integer"),
+            ("preview_json", "add column preview_json text"),
+        ] {
+            let has_col: Option<i64> = conn
+                .query_row(
+                    "select 1 from pragma_table_info('lyrics_history') where name = ?1",
+                    params![col],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if has_col.is_none() {
+                conn.execute_batch(&format!("alter table lyrics_history {ddl};"))?;
+            }
+        }
+
+        backfill_history_summaries(conn)?;
 
         conn.execute_batch(INDEXES_SQL)?;
         conn.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};"))?;
@@ -235,6 +243,39 @@ fn rebuild(tx: &rusqlite::Transaction<'_>, table: &TableDef) -> AppResult<()> {
             params![table.name, seq],
         )?;
     }
+    Ok(())
+}
+
+fn backfill_history_summaries(conn: &mut Connection) -> AppResult<()> {
+    let pending: Vec<(i64, String)> = {
+        let mut stmt =
+            conn.prepare("select id, lines from lyrics_history where preview_json is null")?;
+        let mut rows = stmt.query([])?;
+        let mut list = Vec::new();
+        while let Some(row) = rows.next()? {
+            list.push((row.get(0)?, row.get(1)?));
+        }
+        list
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut upd = tx.prepare(
+            "update lyrics_history
+             set line_count = ?1, translated_count = ?2, preview_json = ?3
+             where id = ?4",
+        )?;
+        for (id, lines_json) in pending {
+            if let Ok(lines) = serde_json::from_str::<Vec<crate::models::LyricLine>>(&lines_json) {
+                let (line_count, translated_count, preview_json) =
+                    crate::lyrics_store::compute_history_summary(&lines)?;
+                upd.execute(params![line_count, translated_count, preview_json, id])?;
+            }
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 

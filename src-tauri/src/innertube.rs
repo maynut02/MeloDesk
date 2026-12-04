@@ -1,16 +1,17 @@
 use crate::account::{extract_sapisid_str, AccountManager};
-use crate::cache::LookupCache;
+use crate::cache::{LookupCache, SessionCache};
 use crate::error::{AppError, AppResult, NEED_ACCOUNT};
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{watch, Mutex};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
 
 const DEFAULT_YTMUSIC_VERSION: &str = "1.20260501.01.00";
 const DEFAULT_WEB_VERSION: &str = "2.20260501.01.00";
@@ -21,22 +22,12 @@ const MAX_INNERTUBE_BYTES: usize = 8 * 1024 * 1024;
 const YTCFG_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const YTCFG_CACHE_KEY_PREFIX: &str = "ytcfg:v1:";
 
-fn is_trusted_cookie_origin(url: &url::Url) -> bool {
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-    {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
+pub(crate) fn is_trusted_cookie_origin(url: &url::Url) -> bool {
+    let Some(host) = crate::audio::normalize_https_domain_host(url) else {
         return false;
     };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "youtube.com"
-        || host.ends_with(".youtube.com")
-        || host == "google.com"
-        || host.ends_with(".google.com")
+    crate::audio::is_same_or_subdomain(&host, "youtube.com")
+        || crate::audio::is_same_or_subdomain(&host, "google.com")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,55 +84,6 @@ fn clean_ytcfg_field(value: Option<String>) -> Option<String> {
     })
 }
 
-struct NextCacheEntry {
-    at: Instant,
-    data: Arc<Value>,
-}
-
-struct NextCacheState {
-    session_id: u64,
-    entries: HashMap<String, NextCacheEntry>,
-    in_flight: HashMap<String, watch::Sender<bool>>,
-}
-
-impl NextCacheState {
-    fn new() -> Self {
-        Self {
-            session_id: 0,
-            entries: HashMap::new(),
-            in_flight: HashMap::new(),
-        }
-    }
-
-    fn reset_for_session(&mut self, sid: u64) {
-        self.session_id = sid;
-        self.entries.clear();
-        for (_, tx) in self.in_flight.drain() {
-            let _ = tx.send(true);
-        }
-    }
-}
-
-struct NextInFlightGuard<'a> {
-    cache: &'a StdMutex<NextCacheState>,
-    session_id: u64,
-    key: String,
-    tx: Option<watch::Sender<bool>>,
-}
-
-impl Drop for NextInFlightGuard<'_> {
-    fn drop(&mut self) {
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.session_id == self.session_id {
-            guard.in_flight.remove(&self.key);
-        }
-        drop(guard);
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(true);
-        }
-    }
-}
-
 pub struct InnerTube {
     http: reqwest::Client,
     account: AccountManager,
@@ -150,7 +92,7 @@ pub struct InnerTube {
     bootstrap_lock: Mutex<()>,
     bootstrap_epoch: AtomicU64,
     next_session_id: AtomicU64,
-    next_cache: StdMutex<NextCacheState>,
+    next_cache: SessionCache<Arc<Value>>,
     #[cfg(test)]
     base_url_override: Option<String>,
 }
@@ -181,7 +123,7 @@ impl InnerTube {
             bootstrap_lock: Mutex::new(()),
             bootstrap_epoch: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
-            next_cache: StdMutex::new(NextCacheState::new()),
+            next_cache: SessionCache::new(NEXT_CACHE_TTL, NEXT_CACHE_MAX),
             #[cfg(test)]
             base_url_override: None,
         }
@@ -189,6 +131,10 @@ impl InnerTube {
 
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    pub(crate) fn clear_next_cache(&self) {
+        self.next_cache.clear();
     }
 
     pub(crate) async fn reset(&self) {
@@ -209,10 +155,10 @@ impl InnerTube {
                 }
             }
         }
-        {
-            let mut cache = self.next_cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.reset_for_session(0);
-        }
+        // Advance session floor monotonically so stale in-flight requests from before reset
+        // cannot regress session_id or repopulate next_cache (BE-02).
+        let floor = self.next_session_id.fetch_add(1, Ordering::SeqCst);
+        self.next_cache.advance_session(floor);
     }
 
     pub(crate) fn is_logged_in(&self) -> bool {
@@ -263,21 +209,22 @@ impl InnerTube {
     ) -> Arc<SessionContext> {
         let epoch = self.bootstrap_epoch.load(Ordering::SeqCst);
         let bootstrapped = self.bootstrap_ytcfg(cookie).await;
-        let has_bootstrap_data =
-            bootstrapped.ytmusic_version.is_some() || bootstrapped.visitor_data.is_some();
+        // Sanitize all HTML-scraped ytcfg fields against header/control-char injection (BE-08).
+        let ytmusic_version = clean_ytcfg_field(bootstrapped.ytmusic_version);
+        let visitor_data = clean_ytcfg_field(bootstrapped.visitor_data);
+        let session_index = clean_ytcfg_field(bootstrapped.session_index);
+        let delegated_session_id = clean_ytcfg_field(bootstrapped.delegated_session_id);
+        let has_bootstrap_data = ytmusic_version.is_some() || visitor_data.is_some();
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         let ctx = Arc::new(SessionContext {
             sapisid: sapisid.to_string(),
             cache_key: cache_key.clone(),
             session_id,
-            ytmusic_version: bootstrapped
-                .ytmusic_version
+            ytmusic_version: ytmusic_version
                 .unwrap_or_else(|| DEFAULT_YTMUSIC_VERSION.to_string()),
-            visitor_data: bootstrapped.visitor_data,
-            session_index: bootstrapped
-                .session_index
-                .unwrap_or_else(|| "0".to_string()),
-            delegated_session_id: bootstrapped.delegated_session_id,
+            visitor_data,
+            session_index: session_index.unwrap_or_else(|| "0".to_string()),
+            delegated_session_id,
             from_disk_cache: false,
         });
 
@@ -384,99 +331,17 @@ impl InnerTube {
 
     /// Executes `POST /youtubei/v1/next` (`YtMusic`) for `{ "videoId": video_id }` with
     /// single-flight coalescing and a short session-scoped TTL so simultaneous track-load
-    /// callers (`track_info`, `music_lyrics`, `up_next`, `related`) share one network call.
+    /// callers (`track_info`, `music_lyrics`, `up_next`, `related`, `track_menu`) share one call.
     pub(crate) async fn execute_next_video(&self, video_id: &str) -> AppResult<Arc<Value>> {
-        enum NextAction {
-            Hit(Arc<Value>),
-            Wait(watch::Receiver<bool>),
-            Lead(watch::Sender<bool>),
-        }
-
         let sid = self.session_id().await;
-        loop {
-            let action = {
-                let mut guard = self.next_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.session_id != sid {
-                    guard.reset_for_session(sid);
-                }
-                let cached = match guard.entries.get(video_id) {
-                    Some(entry) if entry.at.elapsed() < NEXT_CACHE_TTL => {
-                        Some(Arc::clone(&entry.data))
-                    }
-                    Some(_) => {
-                        guard.entries.remove(video_id);
-                        None
-                    }
-                    None => None,
-                };
-                if let Some(val) = cached {
-                    NextAction::Hit(val)
-                } else if let Some(tx) = guard.in_flight.get(video_id) {
-                    NextAction::Wait(tx.subscribe())
-                } else {
-                    let (tx, _rx) = watch::channel(false);
-                    guard.in_flight.insert(video_id.to_string(), tx.clone());
-                    NextAction::Lead(tx)
-                }
-            };
-
-            match action {
-                NextAction::Hit(val) => return Ok(val),
-                NextAction::Wait(mut rx) => {
-                    let _ = rx.changed().await;
-                }
-                NextAction::Lead(tx) => {
-                    return self.load_next_video_leader(sid, video_id, tx).await;
-                }
-            }
-        }
-    }
-
-    async fn load_next_video_leader(
-        &self,
-        sid: u64,
-        video_id: &str,
-        tx: watch::Sender<bool>,
-    ) -> AppResult<Arc<Value>> {
-        let _guard = NextInFlightGuard {
-            cache: &self.next_cache,
-            session_id: sid,
-            key: video_id.to_string(),
-            tx: Some(tx),
-        };
-
-        let data = self
-            .execute(ClientKind::YtMusic, "/next", json!({ "videoId": video_id }))
-            .await?;
-        let arc = Arc::new(data);
-
-        let mut guard = self.next_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.session_id == sid {
-            let now = Instant::now();
-            if guard.entries.len() >= NEXT_CACHE_MAX {
-                guard
-                    .entries
-                    .retain(|_, v| now.duration_since(v.at) < NEXT_CACHE_TTL);
-                if guard.entries.len() >= NEXT_CACHE_MAX {
-                    if let Some(oldest_key) = guard
-                        .entries
-                        .iter()
-                        .min_by_key(|(_, v)| v.at)
-                        .map(|(k, _)| k.clone())
-                    {
-                        guard.entries.remove(&oldest_key);
-                    }
-                }
-            }
-            guard.entries.insert(
-                video_id.to_string(),
-                NextCacheEntry {
-                    at: now,
-                    data: Arc::clone(&arc),
-                },
-            );
-        }
-        Ok(arc)
+        self.next_cache
+            .get_or_load(sid, video_id, || async {
+                let data = self
+                    .execute(ClientKind::YtMusic, "/next", json!({ "videoId": video_id }))
+                    .await?;
+                Ok((Arc::new(data), true))
+            })
+            .await
     }
 
     async fn bootstrap_ytcfg(&self, cookie: &str) -> BootstrappedCfg {
@@ -516,12 +381,12 @@ impl InnerTube {
         parse_ytcfg(&html)
     }
 
-    pub(crate) async fn execute(
+    pub(crate) async fn execute_bytes(
         &self,
         client: ClientKind,
         endpoint: &str,
         mut payload: Value,
-    ) -> AppResult<Value> {
+    ) -> AppResult<Vec<u8>> {
         let mut cookie = self.account.read_cookie_arc();
         let mut ctx = self.get_context_for_cookie(&cookie).await;
         let clean_ep: Cow<'_, str> = if endpoint.starts_with('/') {
@@ -654,9 +519,18 @@ impl InnerTube {
             let bytes = crate::read_bounded_bytes(resp, MAX_INNERTUBE_BYTES)
                 .await
                 .map_err(AppError::internal)?;
-            let parsed: Value = serde_json::from_slice(&bytes)?;
-            return Ok(parsed);
+            return Ok(bytes);
         }
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        client: ClientKind,
+        endpoint: &str,
+        payload: Value,
+    ) -> AppResult<Value> {
+        let bytes = self.execute_bytes(client, endpoint, payload).await?;
+        Ok(deserialize_pruned_value(&bytes)?)
     }
 
     pub(crate) async fn execute_status(
@@ -754,7 +628,6 @@ fn format_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &str {
 }
 
 fn append_sapisid_hash(out: &mut String, scheme: &str, ts_str: &str, token: &str, origin: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     if !out.is_empty() {
         out.push(' ');
     }
@@ -771,11 +644,8 @@ fn append_sapisid_hash(out: &mut String, scheme: &str, ts_str: &str, token: &str
     hasher.update(origin.as_bytes());
     let digest = hasher.finalize();
     let mut hex_buf = [0u8; 40];
-    for (i, &b) in digest.as_slice().iter().enumerate() {
-        hex_buf[i * 2] = HEX[(b >> 4) as usize];
-        hex_buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
-    }
-    // SAFETY: hex_buf contains only ASCII hex digits '0'..='9' and 'a'..='f'.
+    let _ = hex::encode_to_slice(digest, &mut hex_buf);
+    // SAFETY: hex::encode_to_slice writes only ASCII hex digits '0'..='9' and 'a'..='f'.
     out.push_str(std::str::from_utf8(&hex_buf).unwrap());
 }
 
@@ -854,11 +724,119 @@ fn extract_ytcfg_str(html: &str, quoted_key: &str) -> Option<String> {
 
 fn parse_ytcfg(html: &str) -> BootstrappedCfg {
     BootstrappedCfg {
-        ytmusic_version: extract_ytcfg_str(html, "\"INNERTUBE_CLIENT_VERSION\""),
-        visitor_data: extract_ytcfg_str(html, "\"VISITOR_DATA\""),
-        session_index: extract_ytcfg_str(html, "\"SESSION_INDEX\""),
-        delegated_session_id: extract_ytcfg_str(html, "\"DELEGATED_SESSION_ID\""),
+        ytmusic_version: clean_ytcfg_field(extract_ytcfg_str(html, "\"INNERTUBE_CLIENT_VERSION\"")),
+        visitor_data: clean_ytcfg_field(extract_ytcfg_str(html, "\"VISITOR_DATA\"")),
+        session_index: clean_ytcfg_field(extract_ytcfg_str(html, "\"SESSION_INDEX\"")),
+        delegated_session_id: clean_ytcfg_field(extract_ytcfg_str(
+            html,
+            "\"DELEGATED_SESSION_ID\"",
+        )),
     }
+}
+
+/// Returns `true` for high-volume YouTube InnerTube telemetry/logging/layout keys
+/// that no parser in MeloDesk reads, allowing single-pass `IgnoredAny` skipping.
+#[inline]
+pub(crate) fn is_innertube_noise_key(key: &str) -> bool {
+    matches!(
+        key,
+        "responseContext"
+            | "trackingParams"
+            | "clickTrackingParams"
+            | "loggingContext"
+            | "loggingDirectives"
+            | "accessibility"
+            | "accessibilityData"
+            | "commandMetadata"
+            | "frameworkUpdates"
+            | "topbar"
+            | "microformat"
+            | "adPlacements"
+            | "playerAds"
+            | "adSlots"
+    )
+}
+
+struct PrunedValueSeed;
+
+impl<'de> DeserializeSeed<'de> for PrunedValueSeed {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(PrunedValueVisitor)
+    }
+}
+
+struct PrunedValueVisitor;
+
+impl<'de> Visitor<'de> for PrunedValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+        while let Some(elem) = seq.next_element_seed(PrunedValueSeed)? {
+            vec.push(elem);
+        }
+        Ok(Value::Array(vec))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut obj = serde_json::Map::new();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if is_innertube_noise_key(&key) {
+                let _ = map.next_value::<IgnoredAny>()?;
+            } else {
+                let val = map.next_value_seed(PrunedValueSeed)?;
+                obj.insert(key.into_owned(), val);
+            }
+        }
+        Ok(Value::Object(obj))
+    }
+}
+
+/// Deserializes InnerTube JSON into a `serde_json::Value` while skipping unused YouTube
+/// telemetry/logging/accessibility/tracking subtrees in a single streaming pass (`IgnoredAny`).
+pub(crate) fn deserialize_pruned_value(bytes: &[u8]) -> serde_json::Result<Value> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let val = PrunedValueSeed.deserialize(&mut de)?;
+    de.end()?;
+    Ok(val)
 }
 
 /// JSON helper utilities shared across InnerTube parsers.
@@ -944,28 +922,7 @@ pub(crate) fn find_all<'a>(node: &'a Value, key: &str, into: &mut Vec<&'a Value>
 }
 
 pub(crate) fn find_first<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
-    match node {
-        Value::Array(arr) => {
-            for child in arr {
-                if let Some(found) = find_first(child, key) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Object(map) => {
-            for (k, child) in map {
-                if k == key {
-                    return Some(child);
-                }
-                if let Some(found) = find_first(child, key) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    find_first_matching(node, key, &|_| true)
 }
 
 pub(crate) fn find_first_matching<'a, F>(node: &'a Value, key: &str, pred: &F) -> Option<&'a Value>
@@ -1054,6 +1011,28 @@ pub(crate) fn parse_duration_seconds(text: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    pub(crate) fn clean_ytcfg_field(value: Option<String>) -> Option<String> {
+        super::clean_ytcfg_field(value)
+    }
+    pub(crate) fn ytcfg_cache_key(sapisid: &str) -> String {
+        super::ytcfg_cache_key(sapisid)
+    }
+    pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+        super::truncate_utf8(s, max_bytes)
+    }
+    pub(crate) fn append_sapisid_hash(
+        out: &mut String,
+        scheme: &str,
+        ts_str: &str,
+        token: &str,
+        origin: &str,
+    ) {
+        super::append_sapisid_hash(out, scheme, ts_str, token, origin);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1134,6 +1113,12 @@ mod tests {
         assert_eq!(cfg.visitor_data.as_deref(), Some("Cg12345_abc"));
         assert_eq!(cfg.session_index.as_deref(), Some("2"));
         assert_eq!(cfg.delegated_session_id.as_deref(), Some("10987654321"));
+
+        // BE-08: HTML-scraped ytcfg values with control/CRLF characters are rejected.
+        let injected_html = "<script>ytcfg.set({\"VISITOR_DATA\":\"bad\r\nX-Injected: 1\",\"INNERTUBE_CLIENT_VERSION\":\"1.0\n2\"});</script>";
+        let bad_cfg = parse_ytcfg(injected_html);
+        assert_eq!(bad_cfg.visitor_data, None);
+        assert_eq!(bad_cfg.ytmusic_version, None);
     }
 
     #[test]
@@ -1151,6 +1136,11 @@ mod tests {
         assert!(!is_trusted_cookie_origin(&parse("https://youtube.com.evil.com/")));
         assert!(!is_trusted_cookie_origin(&parse("https://lrclib.net/")));
         assert!(!is_trusted_cookie_origin(&parse("https://user@music.youtube.com/")));
+        // BE-08: malformed leading/double/trailing-dot hostnames must be rejected.
+        assert!(!is_trusted_cookie_origin(&parse("https://.youtube.com/")));
+        assert!(!is_trusted_cookie_origin(&parse("https://a..youtube.com/")));
+        assert!(!is_trusted_cookie_origin(&parse("https://youtube.com../")));
+        assert!(!is_trusted_cookie_origin(&parse("https://youtube.com./")));
     }
 
     #[test]

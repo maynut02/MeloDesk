@@ -32,6 +32,13 @@ pub(crate) fn is_allowed_thumbnail_url(raw: &str) -> bool {
         || crate::audio::is_strict_subdomain(&host, "ggpht.com")
 }
 
+/// Converts milliseconds to non-negative WinRT `TimeSpan` 100ns ticks, saturating at `i64::MAX`
+/// so huge `u64` values (`> i64::MAX`) can never wrap to a negative `TimeSpan`.
+#[inline]
+pub(crate) fn ms_to_timespan_ticks(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX).saturating_mul(10_000)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{SmtcButton, SmtcStatus};
@@ -243,7 +250,7 @@ mod imp {
                 return;
             }
             let to_timespan = |ms: u64| TimeSpan {
-                Duration: (ms as i64).saturating_mul(10_000),
+                Duration: super::ms_to_timespan_ticks(ms),
             };
             let is_new = guard.props.is_none();
             if is_new {
@@ -307,7 +314,15 @@ pub use imp::SmtcController;
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_thumbnail_url;
+    use super::{is_allowed_thumbnail_url, ms_to_timespan_ticks};
+
+    #[test]
+    fn ad10_ms_to_timespan_ticks_never_wraps_negative() {
+        assert_eq!(ms_to_timespan_ticks(0), 0);
+        assert_eq!(ms_to_timespan_ticks(12_345), 123_450_000);
+        assert_eq!(ms_to_timespan_ticks(10_000_000_000_000_000_000), i64::MAX);
+        assert_eq!(ms_to_timespan_ticks(u64::MAX), i64::MAX);
+    }
 
     #[test]
     fn smtc_thumbnail_allowlist_blocks_file_unc_http_and_untrusted_hosts() {

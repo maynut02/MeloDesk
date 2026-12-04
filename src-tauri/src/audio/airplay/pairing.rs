@@ -7,7 +7,8 @@ use std::io;
 use std::sync::OnceLock;
 
 use super::rtsp::Rtsp;
-use crate::audio::{constant_time_eq, zeroize_bytes};
+use super::{ZeroizingBytes, ZeroizingKey, ZeroizingVec};
+use crate::audio::constant_time_eq;
 
 const SRP_N_HEX: &str = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74\
 020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437\
@@ -58,7 +59,7 @@ impl PairingError {
 
 /// HomeKit Transient Pairing (HAP SRP-6a over 3072-bit RFC 5054 group with PIN "3939").
 pub struct Pairing {
-    shared_key: Option<[u8; 64]>,
+    shared_key: Option<ZeroizingBytes<64>>,
 }
 
 impl Default for Pairing {
@@ -67,26 +68,18 @@ impl Default for Pairing {
     }
 }
 
-impl Drop for Pairing {
-    fn drop(&mut self) {
-        if let Some(ref mut key) = self.shared_key {
-            zeroize_bytes(key);
-        }
-    }
-}
-
 impl Pairing {
     pub fn new() -> Self {
         Self { shared_key: None }
     }
 
-    pub fn derive_key(&self, salt: &str, info: &str) -> Result<[u8; 32], PairingError> {
+    pub fn derive_key(&self, salt: &str, info: &str) -> Result<ZeroizingKey, PairingError> {
         let shared = self.shared_key.as_ref().ok_or_else(|| {
             PairingError::Crypto("Pairing shared key has not been established".into())
         })?;
-        let hk = Hkdf::<Sha512>::new(Some(salt.as_bytes()), shared);
-        let mut out = [0u8; 32];
-        hk.expand(info.as_bytes(), &mut out)
+        let hk = Hkdf::<Sha512>::new(Some(salt.as_bytes()), &**shared);
+        let mut out = ZeroizingKey([0u8; 32]);
+        hk.expand(info.as_bytes(), &mut *out)
             .map_err(|_| PairingError::Crypto("HKDF-SHA512 key expand failed".into()))?;
         Ok(out)
     }
@@ -129,65 +122,37 @@ impl Pairing {
         }
 
         let n = srp_n();
-        let g = BigUint::from(5u32);
         let b = BigUint::from_bytes_be(server_bytes);
         if b == BigUint::ZERO || b >= *n {
             return Err(PairingError::Crypto("Invalid SRP server public key".into()));
         }
 
-        let mut a_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut a_bytes);
+        let mut a_bytes = ZeroizingKey([0u8; 32]);
+        rand::thread_rng().fill_bytes(&mut *a_bytes);
         a_bytes[0] |= 1; // Guarantee non-zero private key
-        let a = BigUint::from_bytes_be(&a_bytes);
-        zeroize_bytes(&mut a_bytes);
+        let a = BigUint::from_bytes_be(&*a_bytes);
+        drop(a_bytes);
 
-        let pub_a = g.modpow(&a, n);
-        let pub_a_bytes = big_bytes(&pub_a);
-        let b_bytes = big_bytes(&b);
-
-        let mut cred_hash = sha512_concat(&[b"Pair-Setup:3939"]);
-        let mut x_bytes = sha512_concat(&[salt, &cred_hash]);
-        zeroize_bytes(&mut cred_hash);
-        let x = BigUint::from_bytes_be(&x_bytes);
-        zeroize_bytes(&mut x_bytes);
-
-        let pad_pub_a = pad_384(&pub_a_bytes)?;
-        let pad_b = pad_384(&b_bytes)?;
-        let u = BigUint::from_bytes_be(&sha512_concat(&[&pad_pub_a, &pad_b]));
-        if u == BigUint::ZERO {
-            return Err(PairingError::Crypto(
-                "Invalid SRP scrambling parameter".into(),
-            ));
-        }
+        let (pub_a_bytes, b_bytes, key) = compute_srp_session_key(n, salt, &b, &a)?;
 
         let n_bytes = big_bytes(n);
-        let pad_n = pad_384(&n_bytes)?;
-        let pad_g = pad_384(&[5])?;
-        let k = BigUint::from_bytes_be(&sha512_concat(&[&pad_n, &pad_g]));
-
-        let gx = g.modpow(&x, n);
-        let kgx = (&k * &gx) % n;
-        let basis = if b >= kgx {
-            &b - &kgx
-        } else {
-            n - (&kgx - &b)
-        };
-        let exp = &a + &u * &x;
-        let shared = basis.modpow(&exp, n);
-        let mut shared_bytes = big_bytes(&shared);
-        let mut key = sha512_concat(&[&shared_bytes]);
-        zeroize_bytes(&mut shared_bytes);
-
         let mut xor = sha512_concat(&[&n_bytes]);
         let hg = sha512_concat(&[&[5]]);
         for (dst, src) in xor.iter_mut().zip(hg.iter()) {
             *dst ^= *src;
         }
         let user_hash = sha512_concat(&[b"Pair-Setup"]);
-        let mut proof = sha512_concat(&[&xor, &user_hash, salt, &pub_a_bytes, &b_bytes, &key]);
+        let proof = ZeroizingBytes(sha512_concat(&[
+            &xor,
+            &user_hash,
+            salt,
+            &pub_a_bytes,
+            &b_bytes,
+            &*key,
+        ]));
 
-        let m3_body = encode_tlv(&[(6, &[3]), (3, &pub_a_bytes), (4, &proof)]);
-        let m4_res = rtsp
+        let m3_body = encode_tlv(&[(6, &[3]), (3, &pub_a_bytes), (4, &*proof)]);
+        let m4 = rtsp
             .send(
                 "POST",
                 Some("/pair-setup"),
@@ -196,54 +161,79 @@ impl Pairing {
                 &headers,
                 true,
             )
-            .await;
-        let m4 = match m4_res {
-            Ok(msg) => msg,
-            Err(err) => {
-                zeroize_bytes(&mut proof);
-                zeroize_bytes(&mut key);
-                return Err(err.into());
-            }
-        };
+            .await?;
 
-        let final_fields = match parse_tlv(&m4.body) {
-            Ok(f) => f,
-            Err(err) => {
-                zeroize_bytes(&mut proof);
-                zeroize_bytes(&mut key);
-                return Err(err);
-            }
-        };
-        if let Err(err) = check_state(&final_fields, 4) {
-            zeroize_bytes(&mut proof);
-            zeroize_bytes(&mut key);
-            return Err(err);
-        }
-        let mut expected_server_proof = sha512_concat(&[&pub_a_bytes, &proof, &key]);
-        zeroize_bytes(&mut proof);
+        let final_fields = parse_tlv(&m4.body)?;
+        check_state(&final_fields, 4)?;
+        let expected_server_proof =
+            ZeroizingBytes(sha512_concat(&[&pub_a_bytes, &*proof, &*key]));
+        drop(proof);
         let Some(server_proof) = final_fields.get(&4) else {
-            zeroize_bytes(&mut expected_server_proof);
-            zeroize_bytes(&mut key);
             return Err(PairingError::Crypto(
                 "HomePod SRP proof missing".into(),
             ));
         };
-        let verified = constant_time_eq(server_proof, &expected_server_proof);
-        zeroize_bytes(&mut expected_server_proof);
-        if !verified {
-            zeroize_bytes(&mut key);
+        if !constant_time_eq(server_proof, &*expected_server_proof) {
             return Err(PairingError::Crypto(
                 "HomePod SRP proof verification failed".into(),
             ));
         }
+        drop(expected_server_proof);
 
-        if let Some(ref mut old_key) = self.shared_key {
-            zeroize_bytes(old_key);
-        }
         self.shared_key = Some(key);
-        zeroize_bytes(&mut key);
         Ok(())
     }
+}
+
+fn compute_srp_session_key(
+    n: &BigUint,
+    salt: &[u8],
+    b: &BigUint,
+    a: &BigUint,
+) -> Result<(Vec<u8>, Vec<u8>, ZeroizingBytes<64>), PairingError> {
+    let g = BigUint::from(5u32);
+    let pub_a = g.modpow(a, n);
+    let pub_a_bytes = big_bytes(&pub_a);
+    let b_bytes = big_bytes(b);
+
+    let cred_hash = ZeroizingBytes(sha512_concat(&[b"Pair-Setup:3939"]));
+    let x_bytes = ZeroizingBytes(sha512_concat(&[salt, &*cred_hash]));
+    drop(cred_hash);
+    let x = BigUint::from_bytes_be(&*x_bytes);
+    drop(x_bytes);
+
+    let pad_pub_a = pad_384(&pub_a_bytes)?;
+    let pad_b = pad_384(&b_bytes)?;
+    let u = BigUint::from_bytes_be(&sha512_concat(&[&pad_pub_a, &pad_b]));
+    if u == BigUint::ZERO {
+        return Err(PairingError::Crypto(
+            "Invalid SRP scrambling parameter".into(),
+        ));
+    }
+
+    let n_bytes = big_bytes(n);
+    let pad_n = pad_384(&n_bytes)?;
+    let pad_g = pad_384(&[5])?;
+    let k = BigUint::from_bytes_be(&sha512_concat(&[&pad_n, &pad_g]));
+
+    let gx = g.modpow(&x, n);
+    let kgx = (&k * &gx) % n;
+    let basis = if b >= &kgx {
+        b - &kgx
+    } else {
+        n - (&kgx - b)
+    };
+    if basis == BigUint::ZERO {
+        return Err(PairingError::Crypto("Invalid SRP basis".into()));
+    }
+    let exp = a + &u * &x;
+    let shared = basis.modpow(&exp, n);
+    if shared == BigUint::ZERO {
+        return Err(PairingError::Crypto("Invalid SRP shared secret".into()));
+    }
+    let shared_bytes = ZeroizingVec(big_bytes(&shared));
+    let key = ZeroizingBytes(sha512_concat(&[&*shared_bytes]));
+    Ok((pub_a_bytes, b_bytes, key))
 }
 
 fn srp_n() -> &'static BigUint {
@@ -313,6 +303,8 @@ fn encode_tlv(fields: &[(u8, &[u8])]) -> Vec<u8> {
 fn parse_tlv(bytes: &[u8]) -> Result<HashMap<u8, Vec<u8>>, PairingError> {
     let mut out: HashMap<u8, Vec<u8>> = HashMap::new();
     let mut pos = 0usize;
+    let mut prev_tag: Option<u8> = None;
+    let mut prev_len: usize = 0;
     while pos < bytes.len() {
         if pos + 2 > bytes.len() {
             return Err(PairingError::InvalidData("Truncated TLV header".into()));
@@ -323,12 +315,99 @@ fn parse_tlv(bytes: &[u8]) -> Result<HashMap<u8, Vec<u8>>, PairingError> {
         if len > bytes.len() - pos {
             return Err(PairingError::InvalidData("Truncated TLV value".into()));
         }
-        out.entry(tag)
-            .or_default()
-            .extend_from_slice(&bytes[pos..pos + len]);
+        // HAP TLV8 separator (0xFF) MUST have zero length and terminates any prior fragmentation.
+        if tag == 0xFF {
+            if len != 0 {
+                return Err(PairingError::InvalidData(
+                    "Invalid TLV separator length".into(),
+                ));
+            }
+            prev_tag = None;
+            prev_len = 0;
+            continue;
+        }
+        let slice = &bytes[pos..pos + len];
+        if let Some(existing) = out.get_mut(&tag) {
+            if prev_tag == Some(tag) && prev_len == 255 {
+                existing.extend_from_slice(slice);
+            } else {
+                return Err(PairingError::InvalidData(
+                    "Duplicate or non-contiguous TLV tag".into(),
+                ));
+            }
+        } else {
+            out.insert(tag, slice.to_vec());
+        }
+        prev_tag = Some(tag);
+        prev_len = len;
         pos += len;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn encode_tlv(fields: &[(u8, &[u8])]) -> Vec<u8> {
+        super::encode_tlv(fields)
+    }
+
+    pub(crate) fn parse_tlv(bytes: &[u8]) -> Result<HashMap<u8, Vec<u8>>, String> {
+        super::parse_tlv(bytes).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn derive_key_before_pair_fails(salt: &str, info: &str) -> bool {
+        let p = Pairing::new();
+        p.derive_key(salt, info).is_err()
+    }
+
+    /// AP-06: Computes the adversarial peer pubkey `B = (k * g^x) mod N` for arbitrary `salt`
+    /// and verifies `compute_srp_session_key` rejects it (zero basis / zero shared secret),
+    /// while accepting a legitimate server pubkey `B = (k*g^x + g^b) mod N` and depending on `a`.
+    pub(crate) fn test_srp_zero_basis_rejection_and_secret_dependence(
+        salt: &[u8],
+        a1_bytes: &[u8; 32],
+        a2_bytes: &[u8; 32],
+        b_priv_bytes: &[u8; 32],
+    ) -> Result<(), String> {
+        let n = srp_n();
+        let g = BigUint::from(5u32);
+        let cred = sha512_concat(&[b"Pair-Setup:3939"]);
+        let x = BigUint::from_bytes_be(&sha512_concat(&[salt, &cred]));
+        let n_bytes = big_bytes(n);
+        let pad_n = pad_384(&n_bytes).map_err(|e| e.to_string())?;
+        let pad_g = pad_384(&[5]).map_err(|e| e.to_string())?;
+        let k = BigUint::from_bytes_be(&sha512_concat(&[&pad_n, &pad_g]));
+        let gx = g.modpow(&x, n);
+        let kgx = (&k * &gx) % n;
+
+        let mut a1_b = *a1_bytes;
+        a1_b[0] |= 1;
+        let a1 = BigUint::from_bytes_be(&a1_b);
+        let mut a2_b = *a2_bytes;
+        a2_b[0] |= 1;
+        let a2 = BigUint::from_bytes_be(&a2_b);
+
+        // Degenerate B = k * g^x mod N -> basis == 0 -> MUST be rejected!
+        if compute_srp_session_key(n, salt, &kgx, &a1).is_ok() {
+            return Err("AP-06: SRP accepted degenerate B = k*g^x mod N (basis=0)".into());
+        }
+        // Legitimate B = (k*g^x + g^b_priv) mod N -> MUST succeed and yield distinct keys for distinct a1 != a2.
+        let mut bp = *b_priv_bytes;
+        bp[0] |= 1;
+        let b_legit = (&kgx + g.modpow(&BigUint::from_bytes_be(&bp), n)) % n;
+        if b_legit != BigUint::ZERO && b_legit != kgx {
+            let (_, _, k1) =
+                compute_srp_session_key(n, salt, &b_legit, &a1).map_err(|e| e.to_string())?;
+            let (_, _, k2) =
+                compute_srp_session_key(n, salt, &b_legit, &a2).map_err(|e| e.to_string())?;
+            if a1 != a2 && *k1 == *k2 {
+                return Err("AP-06: SRP session key K did not depend on client secret a".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -353,7 +432,65 @@ mod tests {
         assert!(pairing.derive_key("Control-Salt", "Control-Write-Encryption-Key").is_err());
 
         let mut buf = [0xA5u8; 32];
-        zeroize_bytes(&mut buf);
+        crate::audio::zeroize_bytes(&mut buf);
         assert_eq!(buf, [0u8; 32]);
+    }
+
+    #[test]
+    fn ap05_tlv_rejects_interleaved_duplicate_short_fragments_and_bad_separators() {
+        // Interleaved tags: [3, 2, AA, BB, 6, 1, 2, 3, 2, CC, DD]
+        assert!(parse_tlv(&[3, 2, 0xAA, 0xBB, 6, 1, 2, 3, 2, 0xCC, 0xDD]).is_err());
+        // Duplicate empty state tags: [6, 0, 6, 1, 2, 6, 0]
+        assert!(parse_tlv(&[6, 0, 6, 1, 2, 6, 0]).is_err());
+        // Short consecutive fragments (prev_len < 255)
+        let mut short_frag = vec![2, 8];
+        short_frag.extend_from_slice(&[1u8; 8]);
+        short_frag.extend_from_slice(&[2, 8]);
+        short_frag.extend_from_slice(&[2u8; 8]);
+        assert!(parse_tlv(&short_frag).is_err());
+        // Invalid non-zero 0xFF separator
+        assert!(parse_tlv(&[0xFF, 1, 0]).is_err());
+        // Valid 0xFF separator resets fragmentation (cannot merge across 0xFF)
+        let mut sep_ok = vec![6, 1, 2, 0xFF, 0, 2, 1, 0x99];
+        let parsed = parse_tlv(&sep_ok).unwrap();
+        assert_eq!(parsed.get(&6).map(Vec::as_slice), Some(&[2u8][..]));
+        assert_eq!(parsed.get(&2).map(Vec::as_slice), Some(&[0x99u8][..]));
+        assert!(!parsed.contains_key(&0xFF));
+        // 255-byte chunk followed by 0xFF separator then same tag must reject
+        sep_ok.clear();
+        sep_ok.push(3);
+        sep_ok.push(255);
+        sep_ok.extend_from_slice(&[0xAB; 255]);
+        sep_ok.extend_from_slice(&[0xFF, 0, 3, 1, 0xCD]);
+        assert!(parse_tlv(&sep_ok).is_err());
+    }
+
+    #[test]
+    fn ap06_srp_rejects_degenerate_zero_basis_server_pubkey() {
+        let n = srp_n();
+        let g = BigUint::from(5u32);
+        let salt = [0x42u8; 16];
+        let cred_hash = sha512_concat(&[b"Pair-Setup:3939"]);
+        let x = BigUint::from_bytes_be(&sha512_concat(&[&salt, &cred_hash]));
+        let pad_n = pad_384(&big_bytes(n)).unwrap();
+        let pad_g = pad_384(&[5]).unwrap();
+        let k = BigUint::from_bytes_be(&sha512_concat(&[&pad_n, &pad_g]));
+        let degenerate_b = (&k * g.modpow(&x, n)) % n;
+        assert!(degenerate_b > BigUint::ZERO && degenerate_b < *n);
+
+        let a1 = BigUint::from_bytes_be(&[0x11u8; 32]);
+        let err = compute_srp_session_key(n, &salt, &degenerate_b, &a1);
+        assert!(
+            matches!(err, Err(PairingError::Crypto(_))),
+            "B = (k*g^x) mod N yields S=0 and must be rejected as Crypto error"
+        );
+
+        // Non-degenerate B succeeds and depends on client secret `a`.
+        let server_priv = BigUint::from_bytes_be(&[0x33u8; 32]);
+        let honest_b = (&degenerate_b + g.modpow(&server_priv, n)) % n;
+        let a2 = BigUint::from_bytes_be(&[0x22u8; 32]);
+        let (_, _, k1) = compute_srp_session_key(n, &salt, &honest_b, &a1).unwrap();
+        let (_, _, k2) = compute_srp_session_key(n, &salt, &honest_b, &a2).unwrap();
+        assert_ne!(&*k1, &*k2);
     }
 }

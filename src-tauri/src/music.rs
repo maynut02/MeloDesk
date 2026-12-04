@@ -1,8 +1,9 @@
+use crate::cache::SessionCache;
 use crate::error::{AppError, AppResult, BAD_REQUEST};
 use crate::innertube::{
     browse_page_type, continuation_token_from_items, find_all, find_first, find_first_matching,
-    parse_duration_seconds, renderer_continuation, runs_text, runs_text_cow, subtitle_text,
-    ClientKind, InnerTube,
+    is_innertube_noise_key, parse_duration_seconds, renderer_continuation, runs_text,
+    runs_text_cow, subtitle_text, ClientKind, InnerTube,
 };
 use crate::models::{
     is_browse_params, is_continuation_token, is_feedback_token, is_music_id, is_video_id,
@@ -11,13 +12,16 @@ use crate::models::{
     MusicLinkKind, MusicSearch, MusicShelf, MusicTopResult, PlaylistPrivacy, RankTrend,
     SearchSuggestionQuery, SearchSuggestions, ShelfMore, Track, TrackMenuInfo, LIKED_PLAYLIST_ID,
 };
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
+use std::any::Any;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
 
 const CARD_THUMBNAIL_PX: u64 = 226;
 const COVER_THUMBNAIL_PX: u64 = 540;
@@ -35,163 +39,31 @@ pub(crate) fn video_id_key(vid: &str) -> Option<[u8; 11]> {
     vid.as_bytes().try_into().ok()
 }
 
+/// Idempotently strips YouTube Music's `"VL"` playlist browse prefix so cache keys and
+/// API `playlistId` values never alias between `"VLPL..."` and `"PL..."` (BE-09).
+#[inline]
+pub(crate) fn normalize_playlist_id(mut id: &str) -> &str {
+    while let Some(rest) = id.strip_prefix("VL") {
+        if rest.is_empty() {
+            break;
+        }
+        id = rest;
+    }
+    id
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StoredCollection {
     pub(crate) collection: Arc<MusicCollection>,
     pub(crate) save_id: Option<String>,
 }
 
-#[derive(Clone)]
-enum CachedEntry {
-    Home(Arc<MusicHome>),
-    Search(Arc<MusicSearch>),
-    Collection(Arc<StoredCollection>),
-    Artist(Arc<MusicArtist>),
-    Browse(Arc<MusicBrowse>),
-    Library(Arc<MusicLibrary>),
-    Related(Arc<Vec<MusicShelf>>),
-}
-
-struct CacheSlot {
-    at: Instant,
-    entry: CachedEntry,
-}
-
-struct MusicCacheState {
-    session_id: u64,
-    clear_gen: u64,
-    settled_until: Option<Instant>,
-    entries: HashMap<String, CacheSlot>,
-    order: VecDeque<String>,
-    in_flight: HashMap<String, watch::Sender<bool>>,
-}
-
-impl MusicCacheState {
-    fn new() -> Self {
-        Self {
-            session_id: 0,
-            clear_gen: 0,
-            settled_until: None,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            in_flight: HashMap::new(),
-        }
-    }
-
-    fn ensure_session(&mut self, sid: u64) {
-        if self.session_id != sid {
-            self.entries.clear();
-            self.order.clear();
-            self.session_id = sid;
-            for (_, tx) in self.in_flight.drain() {
-                let _ = tx.send(true);
-            }
-        }
-    }
-
-    fn get(&mut self, key: &str) -> Option<CachedEntry> {
-        let expired = self
-            .entries
-            .get(key)
-            .is_some_and(|slot| slot.at.elapsed() >= CACHE_TTL);
-        if expired {
-            self.remove(key);
-            return None;
-        }
-        self.entries.get(key).map(|slot| slot.entry.clone())
-    }
-
-    fn insert(&mut self, key: String, entry: CachedEntry) {
-        let now = Instant::now();
-        let existed = self
-            .entries
-            .insert(
-                key.clone(),
-                CacheSlot {
-                    at: now,
-                    entry,
-                },
-            )
-            .is_some();
-        if existed {
-            self.order.retain(|k| k != &key);
-        }
-        self.order.push_back(key);
-        if self.entries.len() > MAX_CACHED {
-            // Purge expired slots first before evicting live entries.
-            self.entries
-                .retain(|_, v| now.duration_since(v.at) < CACHE_TTL);
-            let MusicCacheState { entries, order, .. } = self;
-            order.retain(|k| entries.contains_key(k));
-            while self.entries.len() > MAX_CACHED {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    fn remove(&mut self, key: &str) {
-        if self.entries.remove(key).is_some() {
-            self.order.retain(|k| k != key);
-        }
-    }
-
-    fn forget_shelves(&mut self) {
-        self.clear_gen = self.clear_gen.wrapping_add(1);
-        let before = self.entries.len();
-        self.entries.retain(|k, _| {
-            !(k.as_str() == "home"
-                || k.starts_with("home:")
-                || k.starts_with("home_more:")
-                || k.starts_with("search:")
-                || k.starts_with("artist:")
-                || k.starts_with("browse:")
-                || k.starts_with("related:"))
-        });
-        if self.entries.len() != before {
-            let MusicCacheState { entries, order, .. } = self;
-            order.retain(|k| entries.contains_key(k));
-        }
-    }
-
-    fn mark_edited(&mut self) {
-        self.clear_gen = self.clear_gen.wrapping_add(1);
-        self.settled_until = Some(Instant::now() + Duration::from_millis(SETTLE_MS));
-    }
-
-    fn settle_wait(&self) -> Option<Duration> {
-        let until = self.settled_until?;
-        until.checked_duration_since(Instant::now())
-    }
-}
-
-struct MusicInFlightGuard<'a> {
-    cache: &'a Mutex<MusicCacheState>,
-    session_id: u64,
-    key: String,
-    tx: Option<watch::Sender<bool>>,
-}
-
-impl Drop for MusicInFlightGuard<'_> {
-    fn drop(&mut self) {
-        {
-            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.session_id == self.session_id {
-                guard.in_flight.remove(&self.key);
-            }
-        }
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(true);
-        }
-    }
-}
+type AnyArc = Arc<dyn Any + Send + Sync>;
 
 pub struct MusicService {
     yt: Arc<InnerTube>,
-    cache: Arc<Mutex<MusicCacheState>>,
+    cache: Arc<SessionCache<AnyArc>>,
+    settled_until: Mutex<Option<Instant>>,
     library_refresh_turn: Arc<AtomicU64>,
 }
 
@@ -199,64 +71,9 @@ impl MusicService {
     pub fn new(yt: Arc<InnerTube>) -> Self {
         Self {
             yt,
-            cache: Arc::new(Mutex::new(MusicCacheState::new())),
+            cache: Arc::new(SessionCache::new(CACHE_TTL, MAX_CACHED)),
+            settled_until: Mutex::new(None),
             library_refresh_turn: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    fn lock_cache(&self) -> std::sync::MutexGuard<'_, MusicCacheState> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    async fn cached_entry<F, Fut>(&self, sid: u64, key: &str, load: F) -> AppResult<CachedEntry>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = AppResult<(CachedEntry, bool)>>,
-    {
-        enum Action {
-            Hit(CachedEntry),
-            Wait(watch::Receiver<bool>),
-            Lead(watch::Sender<bool>, u64),
-        }
-
-        loop {
-            let action = {
-                let mut guard = self.lock_cache();
-                guard.ensure_session(sid);
-                if let Some(entry) = guard.get(key) {
-                    Action::Hit(entry)
-                } else if let Some(tx) = guard.in_flight.get(key) {
-                    Action::Wait(tx.subscribe())
-                } else {
-                    let (tx, _rx) = watch::channel(false);
-                    guard.in_flight.insert(key.to_string(), tx.clone());
-                    Action::Lead(tx, guard.clear_gen)
-                }
-            };
-
-            match action {
-                Action::Hit(entry) => return Ok(entry),
-                Action::Wait(mut rx) => {
-                    let _ = rx.changed().await;
-                }
-                Action::Lead(tx, gen) => {
-                    let _guard = MusicInFlightGuard {
-                        cache: &self.cache,
-                        session_id: sid,
-                        key: key.to_string(),
-                        tx: Some(tx),
-                    };
-                    let (entry, should_cache) = load().await?;
-                    if should_cache {
-                        let mut guard = self.lock_cache();
-                        guard.ensure_session(sid);
-                        if guard.clear_gen == gen {
-                            guard.insert(key.to_string(), entry.clone());
-                        }
-                    }
-                    return Ok(entry);
-                }
-            }
         }
     }
 
@@ -265,16 +82,14 @@ impl MusicService {
     }
 
     pub(crate) fn clear_cache(&self) {
-        let mut guard = self.lock_cache();
-        guard.clear_gen = guard.clear_gen.wrapping_add(1);
-        guard.entries.clear();
-        guard.order.clear();
+        self.cache.clear();
+        self.yt.clear_next_cache();
     }
 
     async fn wait_settled(&self) {
         let wait = {
-            let guard = self.lock_cache();
-            guard.settle_wait()
+            let guard = self.settled_until.lock().unwrap_or_else(|e| e.into_inner());
+            guard.and_then(|until| until.checked_duration_since(Instant::now()))
         };
         if let Some(dur) = wait {
             tokio::time::sleep(dur).await;
@@ -282,36 +97,42 @@ impl MusicService {
     }
 
     pub(crate) fn mark_edited(&self) {
-        self.lock_cache().mark_edited();
+        self.cache.bump_gen();
+        self.yt.clear_next_cache();
+        *self.settled_until.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() + Duration::from_millis(SETTLE_MS));
     }
 
     pub(crate) fn forget_playlist(&self, playlist_id: &str) {
-        let mut guard = self.lock_cache();
-        guard.mark_edited();
-        guard.remove(&format!("playlist:{playlist_id}"));
+        let canonical = normalize_playlist_id(playlist_id);
+        self.mark_edited();
+        self.cache.remove(&format!("playlist:{canonical}"));
     }
 
     pub(crate) fn forget_library(&self) {
-        let mut guard = self.lock_cache();
-        guard.mark_edited();
-        guard.remove("library");
+        self.mark_edited();
+        self.cache.remove("library");
     }
 
     pub(crate) fn forget_shelves(&self) {
-        self.lock_cache().forget_shelves();
+        self.cache.retain_keys(|k| {
+            !(k == "home"
+                || k.starts_with("home:")
+                || k.starts_with("home_more:")
+                || k.starts_with("search:")
+                || k.starts_with("artist:")
+                || k.starts_with("browse:")
+                || k.starts_with("related:"))
+        });
     }
 
     pub(crate) fn patch_artist<F>(&self, id: &str, f: F)
     where
         F: FnOnce(&mut MusicArtist),
     {
-        let key = format!("artist:{id}");
-        let mut guard = self.lock_cache();
-        if let Some(slot) = guard.entries.get_mut(&key) {
-            if let CachedEntry::Artist(artist) = &mut slot.entry {
-                f(Arc::make_mut(artist));
-            }
-        }
+        let canonical = normalize_artist_browse_id(id).unwrap_or(id);
+        self.cache
+            .patch_typed::<MusicArtist>(&format!("artist:{canonical}"), f);
     }
 
     pub(crate) fn patch_playlist<F>(&self, playlist_id: &str, f: F)
@@ -325,29 +146,19 @@ impl MusicService {
     where
         F: FnOnce(&mut MusicCollection),
     {
-        let prefix = match kind {
-            CollectionKind::Album => "album",
-            CollectionKind::Playlist => "playlist",
+        let key = match kind {
+            CollectionKind::Album => format!("album:{id}"),
+            CollectionKind::Playlist => format!("playlist:{}", normalize_playlist_id(id)),
         };
-        let key = format!("{prefix}:{id}");
-        let mut guard = self.lock_cache();
-        if let Some(slot) = guard.entries.get_mut(&key) {
-            if let CachedEntry::Collection(stored) = &mut slot.entry {
-                f(Arc::make_mut(&mut Arc::make_mut(stored).collection));
-            }
-        }
+        self.cache
+            .patch_typed::<StoredCollection>(&key, |stored| f(Arc::make_mut(&mut stored.collection)));
     }
 
     pub(crate) fn patch_library<F>(&self, f: F)
     where
         F: FnOnce(&mut MusicLibrary),
     {
-        let mut guard = self.lock_cache();
-        if let Some(slot) = guard.entries.get_mut("library") {
-            if let CachedEntry::Library(lib) = &mut slot.entry {
-                f(Arc::make_mut(lib));
-            }
-        }
+        self.cache.patch_typed::<MusicLibrary>("library", f);
     }
 
     pub(crate) fn add_library_playlist(&self, id: String, title: String) {
@@ -374,7 +185,7 @@ impl MusicService {
     }
 
     pub(crate) fn refresh_library(&self) {
-        self.lock_cache().mark_edited();
+        self.mark_edited();
         let turn = self.library_refresh_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let yt = self.yt.clone();
         let cache = self.cache.clone();
@@ -386,31 +197,18 @@ impl MusicService {
                 return;
             }
             let sid = yt.session_id().await;
-            let has_cached = {
-                let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard.session_id == sid && guard.entries.contains_key("library")
-            };
-            if !has_cached {
+            if !cache.contains_for_session(sid, "library") {
                 return;
             }
             match load_library_raw(&yt).await {
                 Ok(lib) => {
                     if turn_counter.load(Ordering::SeqCst) == turn {
-                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.session_id == sid {
-                            guard.insert(
-                                "library".to_string(),
-                                CachedEntry::Library(Arc::new(lib)),
-                            );
-                        }
+                        cache.insert_for_session(sid, "library".to_string(), Arc::new(lib));
                     }
                 }
                 Err(_) => {
                     if turn_counter.load(Ordering::SeqCst) == turn {
-                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.session_id == sid {
-                            guard.remove("library");
-                        }
+                        cache.remove_for_session(sid, "library");
                     }
                 }
             }
@@ -425,8 +223,8 @@ impl MusicService {
             format!("home:{params}")
         };
         let sid = self.yt.session_id().await;
-        let entry = self
-            .cached_entry(sid, &key, || async {
+        self.cache
+            .get_or_load_typed(sid, &key, || async {
                 self.wait_settled().await;
                 self.yt.require_account()?;
 
@@ -447,19 +245,15 @@ impl MusicService {
                     .filter(|t| is_continuation_token(t));
 
                 Ok((
-                    CachedEntry::Home(Arc::new(MusicHome {
+                    Arc::new(MusicHome {
                         shelves,
                         chips,
                         continuation,
-                    })),
+                    }),
                     true,
                 ))
             })
-            .await?;
-        match entry {
-            CachedEntry::Home(home) => Ok(home),
-            _ => unreachable!("home cache key always stores Home"),
-        }
+            .await
     }
 
     pub(crate) async fn fetch_home_more(&self, token: &str) -> AppResult<Arc<MusicHome>> {
@@ -469,8 +263,8 @@ impl MusicService {
         self.yt.require_account()?;
         let key = format!("home_more:{token}");
         let sid = self.yt.session_id().await;
-        let entry = self
-            .cached_entry(sid, &key, || async {
+        self.cache
+            .get_or_load_typed(sid, &key, || async {
                 self.wait_settled().await;
                 self.yt.require_account()?;
 
@@ -490,19 +284,15 @@ impl MusicService {
                     .filter(|t| t != token && is_continuation_token(t));
 
                 Ok((
-                    CachedEntry::Home(Arc::new(MusicHome {
+                    Arc::new(MusicHome {
                         shelves,
                         chips: Vec::new(),
                         continuation,
-                    })),
+                    }),
                     true,
                 ))
             })
-            .await?;
-        match entry {
-            CachedEntry::Home(home) => Ok(home),
-            _ => unreachable!("home_more cache key always stores Home"),
-        }
+            .await
     }
 
     pub(crate) async fn fetch_search_suggestions(&self, input: &str) -> AppResult<SearchSuggestions> {
@@ -523,12 +313,12 @@ impl MusicService {
         }
         let key = format!("search:{query}");
         let sid = self.yt.session_id().await;
-        let entry = self
-            .cached_entry(sid, &key, || async {
+        self.cache
+            .get_or_load_typed(sid, &key, || async {
                 self.wait_settled().await;
 
                 if !self.yt.is_logged_in() {
-                    return Ok((CachedEntry::Search(Arc::new(MusicSearch::default())), false));
+                    return Ok((Arc::new(MusicSearch::default()), false));
                 }
 
                 let (r_top, r_videos, r_artists, r_albums, r_playlists) = tokio::join!(
@@ -550,45 +340,32 @@ impl MusicService {
                     },
                 };
 
-                Ok((CachedEntry::Search(Arc::new(result)), true))
+                Ok((Arc::new(result), true))
             })
-            .await?;
-        match entry {
-            CachedEntry::Search(res) => Ok(res),
-            _ => unreachable!("search cache key always stores Search"),
-        }
+            .await
     }
 
     async fn fetch_stored_album(&self, id: &str) -> AppResult<Arc<StoredCollection>> {
         let key = format!("album:{id}");
         let sid = self.yt.session_id().await;
-        let entry = self
-            .cached_entry(sid, &key, || async {
+        self.cache
+            .get_or_load_typed(sid, &key, || async {
                 self.wait_settled().await;
 
                 if !is_album_browse_id(id) {
                     return Err(AppError::user("앨범을 불러올 수 없습니다."));
                 }
 
-                let data = self
+                let bytes = self
                     .yt
-                    .execute(ClientKind::YtMusic, "/browse", json!({ "browseId": id }))
+                    .execute_bytes(ClientKind::YtMusic, "/browse", json!({ "browseId": id }))
                     .await?;
-
-                let header_node = find_collection_header(&data);
+                let parsed = parse_collection_browse_bytes(&bytes, false)?;
+                let header_node = parsed.header_node();
                 let header = parse_collection_header(header_node);
                 let (save_id, saved) = parse_save_of(header_node);
                 let (radio_id, radio_params) = parse_collection_radio(header_node);
-
-                let mut tracks = Vec::new();
-                let mut seen = HashSet::new();
-                let mut shelf_nodes = Vec::new();
-                find_all(&data, "musicShelfRenderer", &mut shelf_nodes);
-                for shelf in shelf_nodes {
-                    if let Some(contents) = shelf.get("contents").and_then(Value::as_array) {
-                        collect_tracks(&mut tracks, &mut seen, contents, &header.artist);
-                    }
-                }
+                let tracks = parsed.into_tracks(&header.artist);
 
                 let stored = Arc::new(StoredCollection {
                     collection: Arc::new(MusicCollection {
@@ -610,43 +387,32 @@ impl MusicService {
                     save_id,
                 });
 
-                Ok((CachedEntry::Collection(stored), true))
+                Ok((stored, true))
             })
-            .await?;
-        match entry {
-            CachedEntry::Collection(stored) => Ok(stored),
-            _ => unreachable!("album cache key always stores Collection"),
-        }
+            .await
     }
 
     async fn fetch_stored_playlist(&self, id: &str) -> AppResult<Arc<StoredCollection>> {
-        let key = format!("playlist:{id}");
+        let canonical = normalize_playlist_id(id);
+        let key = format!("playlist:{canonical}");
         let sid = self.yt.session_id().await;
-        let entry = self
-            .cached_entry(sid, &key, || async {
+        self.cache
+            .get_or_load_typed(sid, &key, || async {
                 self.wait_settled().await;
 
-                let browse_id = if id.starts_with("VL") {
-                    id.to_string()
-                } else {
-                    format!("VL{id}")
-                };
-                let data = self
+                let browse_id = format!("VL{canonical}");
+                let bytes = self
                     .yt
-                    .execute(
+                    .execute_bytes(
                         ClientKind::YtMusic,
                         "/browse",
                         json!({ "browseId": browse_id }),
                     )
                     .await?;
+                let parsed = parse_collection_browse_bytes(&bytes, true)?;
 
-                let mut parsed_nodes = PlaylistPageNodes::default();
-                collect_playlist_page_nodes(&data, &mut parsed_nodes);
-
-                let editable = !parsed_nodes.editable_headers.is_empty();
-                let header_node = parsed_nodes
-                    .responsive_header
-                    .or(parsed_nodes.detail_header);
+                let editable = parsed.editable;
+                let header_node = parsed.header_node();
                 let header = parse_collection_header(header_node);
                 if header.title.is_empty() {
                     return Err(AppError::user("플레이리스트를 불러올 수 없습니다."));
@@ -654,39 +420,17 @@ impl MusicService {
                 let (save_id, saved) = parse_save_of(header_node);
                 let (radio_id, radio_params) = parse_collection_radio(header_node);
                 let privacy = if editable {
-                    parse_playlist_privacy(&parsed_nodes.editable_headers, &header.subtitle)
+                    parsed.privacy.or_else(|| {
+                        header
+                            .subtitle
+                            .split('·')
+                            .find_map(PlaylistPrivacy::parse_str)
+                    })
                 } else {
                     None
                 };
 
-                let mut tracks = Vec::new();
-                let mut seen = HashSet::new();
-
-                let shelf_nodes = if !parsed_nodes.playlist_shelves.is_empty() {
-                    &parsed_nodes.playlist_shelves
-                } else {
-                    &parsed_nodes.music_shelves
-                };
-
-                let mut continuation: Option<String> = None;
-                for shelf in shelf_nodes {
-                    if let Some(contents) = shelf.get("contents").and_then(Value::as_array) {
-                        collect_tracks(&mut tracks, &mut seen, contents, "");
-                        if continuation.is_none() {
-                            continuation = continuation_token_from_items(contents);
-                        }
-                    }
-                    if continuation.is_none() {
-                        continuation = renderer_continuation(shelf);
-                    }
-                }
-                if continuation.is_none() {
-                    continuation = data
-                        .get("continuationContents")
-                        .and_then(|c| c.get("sectionListContinuation"))
-                        .and_then(renderer_continuation)
-                        .or_else(|| continuation_from_section_lists(&parsed_nodes.section_lists));
-                }
+                let (mut tracks, mut seen, mut continuation) = parsed.into_playlist_parts();
 
                 let mut seen_tokens: HashSet<String> = HashSet::new();
                 let mut pages_fetched: usize = 0;
@@ -698,21 +442,18 @@ impl MusicService {
                         break;
                     }
                     pages_fetched += 1;
-                    let page = self
+                    let page_bytes = self
                         .yt
-                        .execute(
+                        .execute_bytes(
                             ClientKind::YtMusic,
                             "/browse",
                             json!({ "continuation": token }),
                         )
                         .await?;
-                    let (items, next_token) = extract_continuation_items(&page);
-                    if items.is_empty() {
-                        break;
-                    }
                     let before = tracks.len();
-                    collect_tracks(&mut tracks, &mut seen, items, "");
-                    if tracks.len() == before {
+                    let (had_items, next_token) =
+                        parse_playlist_continuation_bytes(&page_bytes, &mut tracks, &mut seen)?;
+                    if !had_items || tracks.len() == before {
                         break;
                     }
                     continuation = next_token;
@@ -728,7 +469,7 @@ impl MusicService {
                 let stored = Arc::new(StoredCollection {
                     collection: Arc::new(MusicCollection {
                         kind: CollectionKind::Playlist,
-                        id: id.to_string(),
+                        id: canonical.to_string(),
                         title: header.title,
                         subtitle: header.subtitle,
                         description: header.description,
@@ -745,13 +486,9 @@ impl MusicService {
                     save_id,
                 });
 
-                Ok((CachedEntry::Collection(stored), true))
+                Ok((stored, true))
             })
-            .await?;
-        match entry {
-            CachedEntry::Collection(stored) => Ok(stored),
-            _ => unreachable!("playlist cache key always stores Collection"),
-        }
+            .await
     }
 
     pub(crate) async fn fetch_album(&self, id: &str) -> AppResult<Arc<MusicCollection>> {
@@ -779,8 +516,8 @@ impl MusicService {
         };
         let key = format!("artist:{id}");
         let sid = self.yt.session_id().await;
-        let entry = self
-            .cached_entry(sid, &key, || async {
+        self.cache
+            .get_or_load_typed(sid, &key, || async {
                 self.wait_settled().await;
 
                 let data = self
@@ -871,20 +608,16 @@ impl MusicService {
                     shelves,
                 });
 
-                Ok((CachedEntry::Artist(artist), true))
+                Ok((artist, true))
             })
-            .await?;
-        match entry {
-            CachedEntry::Artist(artist) => Ok(artist),
-            _ => unreachable!("artist cache key always stores Artist"),
-        }
+            .await
     }
 
     pub(crate) async fn fetch_browse(&self, id: &str, params: &str) -> AppResult<Arc<MusicBrowse>> {
         let key = format!("browse:{id}:{params}");
         let sid = self.yt.session_id().await;
-        let entry = self
-            .cached_entry(sid, &key, || async {
+        self.cache
+            .get_or_load_typed(sid, &key, || async {
                 self.wait_settled().await;
 
                 let mut body = json!({ "browseId": id });
@@ -942,28 +675,20 @@ impl MusicService {
                     shelves,
                 });
 
-                Ok((CachedEntry::Browse(browse), true))
+                Ok((browse, true))
             })
-            .await?;
-        match entry {
-            CachedEntry::Browse(browse) => Ok(browse),
-            _ => unreachable!("browse cache key always stores Browse"),
-        }
+            .await
     }
 
     pub(crate) async fn fetch_library(&self) -> AppResult<Arc<MusicLibrary>> {
         let sid = self.yt.session_id().await;
-        let entry = self
-            .cached_entry(sid, "library", || async {
+        self.cache
+            .get_or_load_typed(sid, "library", || async {
                 self.wait_settled().await;
                 let lib = load_library_raw(&self.yt).await?;
-                Ok((CachedEntry::Library(Arc::new(lib)), true))
+                Ok((Arc::new(lib), true))
             })
-            .await?;
-        match entry {
-            CachedEntry::Library(lib) => Ok(lib),
-            _ => unreachable!("library cache key always stores Library"),
-        }
+            .await
     }
 
     pub(crate) async fn fetch_up_next(&self, video_id: &str) -> AppResult<Vec<Track>> {
@@ -981,8 +706,7 @@ impl MusicService {
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
 
-        let final_data;
-        let active_panel = if !has_playlist_id {
+        if !has_playlist_id {
             if let Some(ep) = find_first(panel, "automixPreviewVideoRenderer").and_then(|a| {
                 a.get("content")
                     .and_then(|c| c.get("automixPlaylistVideoRenderer"))
@@ -996,26 +720,24 @@ impl MusicService {
                 if let Some(params) = ep.get("params").and_then(Value::as_str) {
                     payload["params"] = Value::String(params.to_string());
                 }
-                final_data = self
+                let bytes = self
                     .yt
-                    .execute(ClientKind::YtMusic, "/next", payload)
+                    .execute_bytes(ClientKind::YtMusic, "/next", payload)
                     .await?;
-                find_first(&final_data, "playlistPanelRenderer").unwrap_or(panel)
-            } else {
-                panel
+                if let Some(tracks) = parse_panel_tracks_bytes(&bytes, Some(video_id))? {
+                    return Ok(tracks);
+                }
             }
-        } else {
-            panel
-        };
+        }
 
-        Ok(parse_panel_tracks(active_panel, Some(video_id)))
+        Ok(parse_panel_tracks(panel, Some(video_id)))
     }
 
     pub(crate) async fn fetch_related(&self, video_id: &str) -> AppResult<Arc<Vec<MusicShelf>>> {
         let key = format!("related:{video_id}");
         let sid = self.yt.session_id().await;
-        let entry = self
-            .cached_entry(sid, &key, || async {
+        self.cache
+            .get_or_load_typed(sid, &key, || async {
                 let next = self.yt.execute_next_video(video_id).await?;
 
                 fn related_tab_browse_id(tab: &Value) -> Option<&str> {
@@ -1047,7 +769,7 @@ impl MusicService {
                     .map(str::to_string);
 
                 let Some(browse_id) = related_id else {
-                    return Ok((CachedEntry::Related(Arc::new(Vec::new())), false));
+                    return Ok((Arc::new(Vec::new()), false));
                 };
                 let data = self
                     .yt
@@ -1060,13 +782,9 @@ impl MusicService {
                 let sections = extract_section_list_contents(&data);
                 let shelves = shelves_of(sections);
 
-                Ok((CachedEntry::Related(Arc::new(shelves)), true))
+                Ok((Arc::new(shelves), true))
             })
-            .await?;
-        match entry {
-            CachedEntry::Related(shelves) => Ok(shelves),
-            _ => unreachable!("related cache key always stores Related"),
-        }
+            .await
     }
 
     pub(crate) async fn fetch_radio(&self, playlist_id: &str, params: &str) -> AppResult<Vec<Track>> {
@@ -1074,28 +792,21 @@ impl MusicService {
         if !params.is_empty() {
             body["params"] = Value::String(params.to_string());
         }
-        let data = self
+        let bytes = self
             .yt
-            .execute(ClientKind::YtMusic, "/next", body)
+            .execute_bytes(ClientKind::YtMusic, "/next", body)
             .await?;
-        let Some(panel) = find_first(&data, "playlistPanelRenderer") else {
-            return Ok(Vec::new());
-        };
-        Ok(parse_panel_tracks(panel, None))
+        Ok(parse_panel_tracks_bytes(&bytes, None)?.unwrap_or_default())
     }
 
     pub(crate) async fn fetch_track_menu(&self, video_id: &str) -> AppResult<TrackMenuInfo> {
         let logged_in = self.yt.is_logged_in();
-        if !logged_in {
-            let data = self.yt.execute_next_video(video_id).await?;
-            return Ok(parse_track_menu(&data, video_id, false));
+        if logged_in {
+            self.wait_settled().await;
         }
-        self.wait_settled().await;
-        let data = self
-            .yt
-            .execute(ClientKind::YtMusic, "/next", json!({ "videoId": video_id }))
-            .await?;
-        Ok(parse_track_menu(&data, video_id, true))
+        // B6: reuse session-scoped `execute_next_video` cache (invalidated by `mark_edited`/`set_liked`).
+        let data = self.yt.execute_next_video(video_id).await?;
+        Ok(parse_track_menu(&data, video_id, logged_in))
     }
 
     pub(crate) async fn fetch_history(&self) -> AppResult<Vec<HistorySection>> {
@@ -1149,75 +860,723 @@ impl MusicService {
     }
 }
 
-#[derive(Default)]
-struct PlaylistPageNodes<'a> {
-    editable_headers: Vec<&'a Value>,
-    responsive_header: Option<&'a Value>,
-    detail_header: Option<&'a Value>,
-    playlist_shelves: Vec<&'a Value>,
-    music_shelves: Vec<&'a Value>,
-    section_lists: Vec<&'a Value>,
+// ---------------------------------------------------------------------------
+// Single-pass borrowed typed serde fast paths for heavy /browse & /next payloads (A5)
+// ---------------------------------------------------------------------------
+
+macro_rules! raw_struct {
+    ($($name:ident { $($field:ident : $ty:ty),* $(,)? })*) => {
+        $(
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct $name<'a> {
+                $(#[serde(borrow, default)] $field: $ty,)*
+            }
+        )*
+    };
 }
 
-fn collect_playlist_page_nodes<'a>(node: &'a Value, out: &mut PlaylistPageNodes<'a>) {
-    match node {
-        Value::Array(arr) => {
-            for child in arr {
-                collect_playlist_page_nodes(child, out);
-            }
-        }
-        Value::Object(map) => {
-            for (k, child) in map {
-                match k.as_str() {
-                    "musicEditablePlaylistDetailHeaderRenderer" => {
-                        out.editable_headers.push(child);
-                        collect_playlist_page_nodes(child, out);
-                    }
-                    "musicResponsiveHeaderRenderer" => {
-                        if out.responsive_header.is_none() {
-                            out.responsive_header = Some(child);
-                        }
-                    }
-                    "musicDetailHeaderRenderer" => {
-                        if out.detail_header.is_none() {
-                            out.detail_header = Some(child);
-                        }
-                    }
-                    // Shelves hold track rows only — never nested headers or section lists.
-                    "musicPlaylistShelfRenderer" => out.playlist_shelves.push(child),
-                    "musicShelfRenderer" => out.music_shelves.push(child),
-                    "sectionListRenderer" => {
-                        out.section_lists.push(child);
-                        collect_playlist_page_nodes(child, out);
-                    }
-                    _ => collect_playlist_page_nodes(child, out),
-                }
-            }
-        }
-        _ => {}
+macro_rules! ignore_json_scalars {
+    () => {
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+        fn visit_none<E>(self) -> Result<(), E> { Ok(()) }
+        fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+    };
+}
+
+raw_struct! {
+    RawWatchMusicConfig { music_video_type: Option<Cow<'a, str>> }
+    RawWatchMusicSupported { watch_endpoint_music_config: Option<RawWatchMusicConfig<'a>> }
+    RawWatchEndpoint { video_id: Option<Cow<'a, str>>, watch_endpoint_music_supported_configs: Option<RawWatchMusicSupported<'a>> }
+    RawBrowseMusicConfig { page_type: Option<Cow<'a, str>> }
+    RawBrowseMusicSupported { browse_endpoint_context_music_config: Option<RawBrowseMusicConfig<'a>> }
+    RawBrowseEndpoint { browse_endpoint_context_supported_configs: Option<RawBrowseMusicSupported<'a>> }
+    RawNavEndpoint { watch_endpoint: Option<RawWatchEndpoint<'a>>, browse_endpoint: Option<RawBrowseEndpoint<'a>> }
+    RawTextRun { text: Cow<'a, str>, navigation_endpoint: Option<RawNavEndpoint<'a>> }
+    RawText { simple_text: Option<Cow<'a, str>>, runs: Vec<RawTextRun<'a>> }
+    RawColInner { text: Option<RawText<'a>> }
+    RawFlexCol { music_responsive_list_item_flex_column_renderer: Option<RawColInner<'a>> }
+    RawFixedCol { music_responsive_list_item_fixed_column_renderer: Option<RawColInner<'a>> }
+    RawPlayBtn { play_navigation_endpoint: Option<RawNavEndpoint<'a>> }
+    RawOverlayContent { music_play_button_renderer: Option<RawPlayBtn<'a>> }
+    RawOverlayRenderer { content: Option<RawOverlayContent<'a>> }
+    RawOverlay { music_item_thumbnail_overlay_renderer: Option<RawOverlayRenderer<'a>> }
+    RawPlaylistItemData { video_id: Option<Cow<'a, str>> }
+    RawIcon { icon_type: Option<Cow<'a, str>> }
+    RawCustomIndexInner { text: Option<RawText<'a>>, icon: Option<RawIcon<'a>> }
+    RawCustomIndexCol { music_custom_index_column_renderer: Option<RawCustomIndexInner<'a>> }
+    RawTrackRow {
+        flex_columns: Vec<RawFlexCol<'a>>,
+        fixed_columns: Vec<RawFixedCol<'a>>,
+        overlay: Option<RawOverlay<'a>>,
+        playlist_item_data: Option<RawPlaylistItemData<'a>>,
+        custom_index_column: Option<RawCustomIndexCol<'a>>,
+    }
+    RawContCmd { token: Option<Cow<'a, str>> }
+    RawInnerCont { continuation_command: Option<RawContCmd<'a>> }
+    RawCmdExec { commands: Vec<RawContEndpoint<'a>> }
+    RawContEndpoint {
+        continuation_command: Option<RawContCmd<'a>>,
+        innertube_command: Option<RawInnerCont<'a>>,
+        command_executor_command: Option<RawCmdExec<'a>>,
+    }
+    RawContItem { continuation_endpoint: Option<RawContEndpoint<'a>> }
+    RawNextContData { continuation: Option<Cow<'a, str>> }
+    RawContWrapper { next_continuation_data: Option<RawNextContData<'a>> }
+    RawShelfItem {
+        music_responsive_list_item_renderer: Option<RawTrackRow<'a>>,
+        continuation_item_renderer: Option<RawContItem<'a>>,
+    }
+    RawTrackShelf { contents: Vec<RawShelfItem<'a>>, items: Vec<RawShelfItem<'a>>, continuations: Vec<RawContWrapper<'a>> }
+    RawContContents {
+        music_playlist_shelf_continuation: Option<RawTrackShelf<'a>>,
+        music_shelf_continuation: Option<RawTrackShelf<'a>>,
+        grid_continuation: Option<RawTrackShelf<'a>>,
+        section_list_continuation: Option<RawTrackShelf<'a>>,
+    }
+    RawAppendAction { continuation_items: Vec<RawShelfItem<'a>> }
+    RawResponseAction { append_continuation_items_action: Option<RawAppendAction<'a>> }
+    RawContinuationPage { continuation_contents: Option<RawContContents<'a>>, on_response_received_actions: Vec<RawResponseAction<'a>> }
+    RawEditHeaderInner { privacy: Option<Cow<'a, str>> }
+    RawEditHeader { music_playlist_edit_header_renderer: Option<RawEditHeaderInner<'a>> }
+    RawPanelVideo {
+        video_id: Option<Cow<'a, str>>,
+        title: Option<RawText<'a>>,
+        long_byline_text: Option<RawText<'a>>,
+        short_byline_text: Option<RawText<'a>>,
+        length_text: Option<RawText<'a>>,
+        navigation_endpoint: Option<RawNavEndpoint<'a>>,
+    }
+    RawPanelPrimary { playlist_panel_video_renderer: Option<RawPanelVideo<'a>> }
+    RawPanelWrapper { primary_renderer: Option<RawPanelPrimary<'a>> }
+    RawPanelItem {
+        playlist_panel_video_wrapper_renderer: Option<RawPanelWrapper<'a>>,
+        playlist_panel_video_renderer: Option<RawPanelVideo<'a>>,
+    }
+    RawPanel { contents: Vec<RawPanelItem<'a>> }
+}
+
+impl RawWatchEndpoint<'_> {
+    fn art_track(&self) -> Option<bool> {
+        let vtype = self
+            .watch_endpoint_music_supported_configs
+            .as_ref()?
+            .watch_endpoint_music_config
+            .as_ref()?
+            .music_video_type
+            .as_deref()?;
+        Some(vtype == "MUSIC_VIDEO_TYPE_ATV")
     }
 }
 
-fn find_grid_or_shelf<'a>(node: &'a Value, fallback_shelf: &mut Option<&'a Value>) -> Option<&'a Value> {
-    match node {
-        Value::Array(arr) => {
-            for child in arr {
-                if let Some(grid) = find_grid_or_shelf(child, fallback_shelf) {
-                    return Some(grid);
+impl RawText<'_> {
+    fn as_cow(&self) -> Cow<'_, str> {
+        if let Some(ref s) = self.simple_text {
+            return Cow::Borrowed(s.as_ref());
+        }
+        match self.runs.as_slice() {
+            [] => Cow::Borrowed(""),
+            [one] => Cow::Borrowed(one.text.as_ref()),
+            runs => {
+                let mut out = String::with_capacity(runs.iter().map(|r| r.text.len()).sum());
+                for run in runs {
+                    out.push_str(&run.text);
+                }
+                Cow::Owned(out)
+            }
+        }
+    }
+
+    fn to_owned_string(&self) -> String {
+        self.as_cow().into_owned()
+    }
+}
+
+impl RawTrackRow<'_> {
+    fn into_track(self, fallback_artist: &str) -> Option<Track> {
+        let title_col = self
+            .flex_columns
+            .first()
+            .and_then(|c| c.music_responsive_list_item_flex_column_renderer.as_ref())
+            .and_then(|r| r.text.as_ref());
+        let title = title_col.map(RawText::to_owned_string).unwrap_or_default();
+        if title.is_empty() {
+            return None;
+        }
+
+        let overlay_watch = self
+            .overlay
+            .as_ref()
+            .and_then(|o| o.music_item_thumbnail_overlay_renderer.as_ref())
+            .and_then(|r| r.content.as_ref())
+            .and_then(|c| c.music_play_button_renderer.as_ref())
+            .and_then(|b| b.play_navigation_endpoint.as_ref())
+            .and_then(|n| n.watch_endpoint.as_ref());
+        let title_watch = title_col.and_then(|t| {
+            t.runs
+                .iter()
+                .find_map(|r| r.navigation_endpoint.as_ref()?.watch_endpoint.as_ref())
+        });
+
+        let video_id = self
+            .playlist_item_data
+            .as_ref()
+            .and_then(|p| p.video_id.as_deref())
+            .or_else(|| overlay_watch.and_then(|w| w.video_id.as_deref()))
+            .or_else(|| title_watch.and_then(|w| w.video_id.as_deref()))?;
+        if !is_video_id(video_id) {
+            return None;
+        }
+
+        let col1_runs = self
+            .flex_columns
+            .get(1)
+            .and_then(|c| c.music_responsive_list_item_flex_column_renderer.as_ref())
+            .and_then(|r| r.text.as_ref())
+            .map(|t| t.runs.as_slice());
+        let mut artist = col1_runs
+            .map(|runs| {
+                extract_artists_from_iter(runs.iter().map(|r| {
+                    let is_artist = r
+                        .navigation_endpoint
+                        .as_ref()
+                        .and_then(|n| n.browse_endpoint.as_ref())
+                        .and_then(|b| b.browse_endpoint_context_supported_configs.as_ref())
+                        .and_then(|s| s.browse_endpoint_context_music_config.as_ref())
+                        .and_then(|m| m.page_type.as_deref())
+                        == Some("MUSIC_PAGE_TYPE_ARTIST");
+                    (r.text.as_ref(), is_artist)
+                }))
+            })
+            .unwrap_or_default();
+        if artist.is_empty() {
+            artist = fallback_artist.to_string();
+        }
+
+        let mut duration_sec = self.fixed_columns.iter().find_map(|c| {
+            let text = c
+                .music_responsive_list_item_fixed_column_renderer
+                .as_ref()?
+                .text
+                .as_ref()?
+                .as_cow();
+            parse_duration_seconds(&text)
+        });
+        if duration_sec.is_none() {
+            if let Some(runs) = col1_runs {
+                duration_sec = runs.iter().rev().find_map(|r| parse_duration_seconds(&r.text));
+            }
+        }
+
+        let art_track = overlay_watch
+            .and_then(RawWatchEndpoint::art_track)
+            .or_else(|| title_watch.and_then(RawWatchEndpoint::art_track));
+
+        let (rank, rank_trend) = match self
+            .custom_index_column
+            .as_ref()
+            .and_then(|c| c.music_custom_index_column_renderer.as_ref())
+        {
+            Some(col) => {
+                let rank = col
+                    .text
+                    .as_ref()
+                    .and_then(|t| t.as_cow().trim().parse::<u32>().ok())
+                    .filter(|&n| n > 0);
+                let trend = col
+                    .icon
+                    .as_ref()
+                    .and_then(|i| i.icon_type.as_deref())
+                    .and_then(parse_rank_trend);
+                (rank, trend)
+            }
+            None => (None, None),
+        };
+
+        Some(Track {
+            video_id: video_id.to_string(),
+            title,
+            artist,
+            duration_sec,
+            art_track,
+            rank,
+            rank_trend,
+        })
+    }
+}
+
+impl RawContEndpoint<'_> {
+    fn extract_token(&self) -> Option<String> {
+        if let Some(tok) = self
+            .continuation_command
+            .as_ref()
+            .and_then(|c| c.token.as_deref())
+            .or_else(|| {
+                self.innertube_command
+                    .as_ref()?
+                    .continuation_command
+                    .as_ref()?
+                    .token
+                    .as_deref()
+            })
+            .filter(|s| !s.is_empty())
+        {
+            return Some(tok.to_string());
+        }
+        self.command_executor_command
+            .as_ref()?
+            .commands
+            .iter()
+            .find_map(Self::extract_token)
+    }
+}
+
+fn first_raw_continuation(conts: &[RawContWrapper<'_>]) -> Option<String> {
+    conts
+        .first()?
+        .next_continuation_data
+        .as_ref()?
+        .continuation
+        .as_deref()
+        .map(str::to_string)
+}
+
+fn collect_raw_shelf_items(
+    items: Vec<RawShelfItem<'_>>,
+    tracks: &mut Vec<Track>,
+    seen: &mut HashSet<[u8; 11]>,
+    fallback_artist: &str,
+) -> Option<String> {
+    tracks.reserve(items.len());
+    seen.reserve(items.len());
+    let mut item_cont: Option<String> = None;
+    for item in items {
+        if let Some(row) = item.music_responsive_list_item_renderer {
+            if let Some(track) = row.into_track(fallback_artist) {
+                if let Some(key) = video_id_key(&track.video_id) {
+                    if seen.insert(key) {
+                        tracks.push(track);
+                    }
                 }
             }
-            None
         }
+        if let Some(tok) = item
+            .continuation_item_renderer
+            .as_ref()
+            .and_then(|ci| ci.continuation_endpoint.as_ref())
+            .and_then(RawContEndpoint::extract_token)
+        {
+            item_cont = Some(tok);
+        }
+    }
+    item_cont
+}
+
+/// Single-pass zero-DOM deserializer for playlist pagination (`/browse` continuation).
+fn parse_playlist_continuation_bytes(
+    bytes: &[u8],
+    tracks: &mut Vec<Track>,
+    seen: &mut HashSet<[u8; 11]>,
+) -> serde_json::Result<(bool, Option<String>)> {
+    let page: RawContinuationPage<'_> = serde_json::from_slice(bytes)?;
+    if let Some(cc) = page.continuation_contents {
+        for (shelf_opt, use_items) in [
+            (cc.music_playlist_shelf_continuation, false),
+            (cc.music_shelf_continuation, false),
+            (cc.grid_continuation, true),
+            (cc.section_list_continuation, false),
+        ] {
+            if let Some(shelf) = shelf_opt {
+                let list = if use_items { shelf.items } else { shelf.contents };
+                let had_items = !list.is_empty();
+                let header_cont = first_raw_continuation(&shelf.continuations);
+                let item_cont = collect_raw_shelf_items(list, tracks, seen, "");
+                return Ok((had_items, header_cont.or(item_cont)));
+            }
+        }
+    }
+    for action in page.on_response_received_actions {
+        if let Some(append) = action.append_continuation_items_action {
+            let had_items = !append.continuation_items.is_empty();
+            let next = collect_raw_shelf_items(append.continuation_items, tracks, seen, "");
+            return Ok((had_items, next));
+        }
+    }
+    Ok((false, None))
+}
+
+#[derive(Default)]
+struct ParsedCollectionPage {
+    is_playlist: bool,
+    editable: bool,
+    privacy: Option<PlaylistPrivacy>,
+    responsive_header: Option<Value>,
+    detail_header: Option<Value>,
+    has_playlist_shelf: bool,
+    playlist_tracks: Vec<Track>,
+    playlist_seen: HashSet<[u8; 11]>,
+    playlist_cont: Option<String>,
+    music_rows: Vec<Track>,
+    music_tracks: Vec<Track>,
+    music_seen: HashSet<[u8; 11]>,
+    music_cont: Option<String>,
+    section_list_cont: Option<String>,
+    top_section_cont: Option<String>,
+}
+
+impl ParsedCollectionPage {
+    fn new(is_playlist: bool) -> Self {
+        Self {
+            is_playlist,
+            ..Self::default()
+        }
+    }
+
+    fn header_node(&self) -> Option<&Value> {
+        self.responsive_header
+            .as_ref()
+            .or(self.detail_header.as_ref())
+    }
+
+    fn into_tracks(self, fallback_artist: &str) -> Vec<Track> {
+        let mut tracks = Vec::with_capacity(self.music_rows.len());
+        let mut seen = HashSet::with_capacity(self.music_rows.len());
+        for mut track in self.music_rows {
+            if track.artist.is_empty() && !fallback_artist.is_empty() {
+                track.artist = fallback_artist.to_string();
+            }
+            if let Some(key) = video_id_key(&track.video_id) {
+                if seen.insert(key) {
+                    tracks.push(track);
+                }
+            }
+        }
+        tracks
+    }
+
+    fn into_playlist_parts(self) -> (Vec<Track>, HashSet<[u8; 11]>, Option<String>) {
+        let (tracks, seen, shelf_cont) = if self.has_playlist_shelf {
+            (self.playlist_tracks, self.playlist_seen, self.playlist_cont)
+        } else {
+            (self.music_tracks, self.music_seen, self.music_cont)
+        };
+        (
+            tracks,
+            seen,
+            shelf_cont.or(self.top_section_cont).or(self.section_list_cont),
+        )
+    }
+}
+
+struct CollectionBrowseSeed<'a> {
+    out: &'a mut ParsedCollectionPage,
+    in_section_list: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for CollectionBrowseSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CollectionBrowseSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InnerTube collection /browse JSON")
+    }
+    ignore_json_scalars!();
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(CollectionBrowseSeed {
+                out: self.out,
+                in_section_list: self.in_section_list,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                k if is_innertube_noise_key(k) => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+                "musicEditablePlaylistDetailHeaderRenderer" => {
+                    self.out.editable = true;
+                    map.next_value_seed(CollectionBrowseSeed {
+                        out: self.out,
+                        in_section_list: false,
+                    })?;
+                }
+                "editHeader" if self.out.editable => {
+                    let eh: RawEditHeader<'de> = map.next_value()?;
+                    if self.out.privacy.is_none() {
+                        self.out.privacy = eh
+                            .music_playlist_edit_header_renderer
+                            .and_then(|r| r.privacy)
+                            .and_then(|s| PlaylistPrivacy::parse_str(&s));
+                    }
+                }
+                "musicResponsiveHeaderRenderer" => {
+                    if self.out.responsive_header.is_none() {
+                        self.out.responsive_header = Some(map.next_value::<Value>()?);
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                "musicDetailHeaderRenderer" => {
+                    if self.out.detail_header.is_none() {
+                        self.out.detail_header = Some(map.next_value::<Value>()?);
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                "musicPlaylistShelfRenderer" if self.out.is_playlist => {
+                    self.out.has_playlist_shelf = true;
+                    let shelf: RawTrackShelf<'de> = map.next_value()?;
+                    let header_cont = first_raw_continuation(&shelf.continuations);
+                    let item_cont = collect_raw_shelf_items(
+                        shelf.contents,
+                        &mut self.out.playlist_tracks,
+                        &mut self.out.playlist_seen,
+                        "",
+                    );
+                    if self.out.playlist_cont.is_none() {
+                        self.out.playlist_cont = item_cont.or(header_cont);
+                    }
+                }
+                "musicShelfRenderer" => {
+                    let shelf: RawTrackShelf<'de> = map.next_value()?;
+                    if self.out.is_playlist {
+                        let header_cont = first_raw_continuation(&shelf.continuations);
+                        let item_cont = collect_raw_shelf_items(
+                            shelf.contents,
+                            &mut self.out.music_tracks,
+                            &mut self.out.music_seen,
+                            "",
+                        );
+                        if self.out.music_cont.is_none() {
+                            self.out.music_cont = item_cont.or(header_cont);
+                        }
+                    } else {
+                        for item in shelf.contents {
+                            if let Some(track) = item
+                                .music_responsive_list_item_renderer
+                                .and_then(|r| r.into_track(""))
+                            {
+                                self.out.music_rows.push(track);
+                            }
+                        }
+                    }
+                }
+                "sectionListRenderer" if self.out.is_playlist => {
+                    map.next_value_seed(CollectionBrowseSeed {
+                        out: self.out,
+                        in_section_list: true,
+                    })?;
+                }
+                "continuations" if self.in_section_list => {
+                    let conts: Vec<RawContWrapper<'de>> = map.next_value()?;
+                    if self.out.section_list_cont.is_none() {
+                        self.out.section_list_cont = first_raw_continuation(&conts);
+                    }
+                }
+                "continuationItemRenderer" if self.in_section_list => {
+                    let ci: RawContItem<'de> = map.next_value()?;
+                    if self.out.section_list_cont.is_none() {
+                        self.out.section_list_cont = ci
+                            .continuation_endpoint
+                            .as_ref()
+                            .and_then(RawContEndpoint::extract_token);
+                    }
+                }
+                "sectionListContinuation" if self.out.is_playlist => {
+                    let shelf: RawTrackShelf<'de> = map.next_value()?;
+                    if self.out.top_section_cont.is_none() {
+                        self.out.top_section_cont = first_raw_continuation(&shelf.continuations);
+                    }
+                }
+                _ => {
+                    map.next_value_seed(CollectionBrowseSeed {
+                        out: self.out,
+                        in_section_list: self.in_section_list,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Single-pass streaming deserializer for album & playlist Page 1 `/browse` responses.
+fn parse_collection_browse_bytes(
+    bytes: &[u8],
+    is_playlist: bool,
+) -> serde_json::Result<ParsedCollectionPage> {
+    let mut out = ParsedCollectionPage::new(is_playlist);
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    CollectionBrowseSeed {
+        out: &mut out,
+        in_section_list: false,
+    }
+    .deserialize(&mut de)?;
+    de.end()?;
+    Ok(out)
+}
+
+fn raw_panel_to_tracks(panel: RawPanel<'_>, exclude_video_id: Option<&str>) -> Vec<Track> {
+    let mut tracks = Vec::with_capacity(panel.contents.len());
+    let mut seen: HashSet<[u8; 11]> = HashSet::with_capacity(panel.contents.len());
+    if let Some(ex) = exclude_video_id.and_then(video_id_key) {
+        seen.insert(ex);
+    }
+    for item in panel.contents {
+        let video = item
+            .playlist_panel_video_wrapper_renderer
+            .and_then(|w| w.primary_renderer)
+            .and_then(|p| p.playlist_panel_video_renderer)
+            .or(item.playlist_panel_video_renderer);
+        let Some(video) = video else { continue };
+        let vid = video.video_id.as_deref().unwrap_or("");
+        if !is_video_id(vid) {
+            continue;
+        }
+        let title = video.title.as_ref().map(RawText::to_owned_string).unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let Some(key) = video_id_key(vid) else { continue };
+        if !seen.insert(key) {
+            continue;
+        }
+        let artist = video
+            .long_byline_text
+            .as_ref()
+            .map(|lb| join_panel_byline(lb.runs.iter().map(|r| r.text.as_ref())))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let short = video
+                    .short_byline_text
+                    .as_ref()
+                    .map(RawText::to_owned_string)
+                    .unwrap_or_default();
+                if short == "N/A" { String::new() } else { short }
+            });
+        let duration_sec = video
+            .length_text
+            .as_ref()
+            .and_then(|lt| parse_duration_seconds(&lt.as_cow()));
+        let art_track = video
+            .navigation_endpoint
+            .as_ref()
+            .and_then(|n| n.watch_endpoint.as_ref())
+            .and_then(RawWatchEndpoint::art_track);
+        tracks.push(Track {
+            video_id: vid.to_string(),
+            title,
+            artist,
+            duration_sec,
+            art_track,
+            rank: None,
+            rank_trend: None,
+        });
+    }
+    tracks
+}
+
+struct PanelTracksSeed<'a> {
+    exclude_video_id: Option<&'a str>,
+    found: &'a mut Option<Vec<Track>>,
+}
+
+impl<'de> DeserializeSeed<'de> for PanelTracksSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PanelTracksSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InnerTube /next JSON")
+    }
+    ignore_json_scalars!();
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(PanelTracksSeed {
+                exclude_video_id: self.exclude_video_id,
+                found: self.found,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if self.found.is_some() || is_innertube_noise_key(&key) {
+                let _ = map.next_value::<IgnoredAny>()?;
+            } else if key == "playlistPanelRenderer" {
+                let panel: RawPanel<'de> = map.next_value()?;
+                *self.found = Some(raw_panel_to_tracks(panel, self.exclude_video_id));
+            } else {
+                map.next_value_seed(PanelTracksSeed {
+                    exclude_video_id: self.exclude_video_id,
+                    found: self.found,
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Single-pass zero-DOM deserializer for `/next` radio & automix panel track lists.
+fn parse_panel_tracks_bytes(
+    bytes: &[u8],
+    exclude_video_id: Option<&str>,
+) -> serde_json::Result<Option<Vec<Track>>> {
+    let mut found = None;
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    PanelTracksSeed {
+        exclude_video_id,
+        found: &mut found,
+    }
+    .deserialize(&mut de)?;
+    de.end()?;
+    Ok(found)
+}
+
+fn find_preferred_or_fallback<'a>(
+    node: &'a Value,
+    primary_key: &str,
+    fallback_key: &str,
+    fallback: &mut Option<&'a Value>,
+) -> Option<&'a Value> {
+    match node {
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|c| find_preferred_or_fallback(c, primary_key, fallback_key, fallback)),
         Value::Object(map) => {
             for (k, child) in map {
-                if k == "gridRenderer" {
+                if k == primary_key {
                     return Some(child);
                 }
-                if k == "musicShelfRenderer" && fallback_shelf.is_none() {
-                    *fallback_shelf = Some(child);
+                if k == fallback_key && fallback.is_none() {
+                    *fallback = Some(child);
                 }
-                if let Some(grid) = find_grid_or_shelf(child, fallback_shelf) {
-                    return Some(grid);
+                if let Some(found) =
+                    find_preferred_or_fallback(child, primary_key, fallback_key, fallback)
+                {
+                    return Some(found);
                 }
             }
             None
@@ -1242,7 +1601,9 @@ where
         )
         .await?;
     let mut fallback_shelf = None;
-    if let Some(grid) = find_grid_or_shelf(&data, &mut fallback_shelf) {
+    if let Some(grid) =
+        find_preferred_or_fallback(&data, "gridRenderer", "musicShelfRenderer", &mut fallback_shelf)
+    {
         return for_each_listed_page(yt, grid, true, &mut on_items).await;
     }
     if let Some(shelf) = fallback_shelf {
@@ -1581,32 +1942,12 @@ fn parse_top_result(shelf: &Value) -> Option<MusicTopResult> {
     })
 }
 
-async fn search_music_videos(yt: &InnerTube, query: &str) -> AppResult<Vec<Track>> {
-    let data = yt
-        .execute(
-            ClientKind::YtMusic,
-            "/search",
-            json!({ "query": query, "params": "EgWKAQIQAQ%3D%3D" }),
-        )
-        .await?;
-    let mut shelves = Vec::new();
-    find_all(&data, "musicShelfRenderer", &mut shelves);
-    let mut tracks = Vec::new();
-    let mut seen = HashSet::new();
-    for shelf in shelves {
-        if let Some(contents) = shelf.get("contents").and_then(Value::as_array) {
-            collect_tracks(&mut tracks, &mut seen, contents, "");
-        }
-    }
-    Ok(tracks)
-}
-
-async fn search_music_kind(
+async fn search_music_shelves(
     yt: &InnerTube,
     query: &str,
-    kind: MusicLinkKind,
     params: &str,
-) -> AppResult<Vec<MusicLink>> {
+    mut on_contents: impl FnMut(&[Value]),
+) -> AppResult<()> {
     let data = yt
         .execute(
             ClientKind::YtMusic,
@@ -1616,13 +1957,36 @@ async fn search_music_kind(
         .await?;
     let mut shelves = Vec::new();
     find_all(&data, "musicShelfRenderer", &mut shelves);
-    let mut links = Vec::new();
-    let mut seen = HashSet::new();
     for shelf in shelves {
         if let Some(contents) = shelf.get("contents").and_then(Value::as_array) {
-            collect_links(&mut links, &mut seen, contents, kind);
+            on_contents(contents);
         }
     }
+    Ok(())
+}
+
+async fn search_music_videos(yt: &InnerTube, query: &str) -> AppResult<Vec<Track>> {
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    search_music_shelves(yt, query, "EgWKAQIQAQ%3D%3D", |contents| {
+        collect_tracks(&mut tracks, &mut seen, contents, "");
+    })
+    .await?;
+    Ok(tracks)
+}
+
+async fn search_music_kind(
+    yt: &InnerTube,
+    query: &str,
+    kind: MusicLinkKind,
+    params: &str,
+) -> AppResult<Vec<MusicLink>> {
+    let mut links = Vec::new();
+    let mut seen = HashSet::new();
+    search_music_shelves(yt, query, params, |contents| {
+        collect_links(&mut links, &mut seen, contents, kind);
+    })
+    .await?;
     Ok(links)
 }
 
@@ -1754,23 +2118,17 @@ fn is_views_or_plays(text: &str) -> bool {
         || text.contains("회")
 }
 
-fn extract_artists_from_runs(runs: &[Value]) -> String {
+fn extract_artists_from_iter<'a>(runs: impl Iterator<Item = (&'a str, bool)> + Clone) -> String {
     // First prefer runs explicitly linked to artist pages
     let mut out = String::new();
-    for run in runs {
-        let page_type = run
-            .get("navigationEndpoint")
-            .and_then(|n| n.get("browseEndpoint"))
-            .and_then(browse_page_type);
-        if page_type == Some("MUSIC_PAGE_TYPE_ARTIST") {
-            if let Some(t) = run.get("text").and_then(Value::as_str) {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    if !out.is_empty() {
-                        out.push_str(", ");
-                    }
-                    out.push_str(trimmed);
+    for (text, is_artist) in runs.clone() {
+        if is_artist {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push_str(", ");
                 }
+                out.push_str(trimmed);
             }
         }
     }
@@ -1780,8 +2138,7 @@ fn extract_artists_from_runs(runs: &[Value]) -> String {
 
     // Fallback: gather artist segment(s) from subtitle runs before album/duration/views
     let mut seg = String::new();
-    for run in runs {
-        let text = run.get("text").and_then(Value::as_str).unwrap_or("");
+    for (text, _) in runs {
         if text.trim() == "•" {
             if !seg.is_empty() {
                 if !is_type_badge(&seg)
@@ -1812,35 +2169,50 @@ fn extract_artists_from_runs(runs: &[Value]) -> String {
     String::new()
 }
 
+fn extract_artists_from_runs(runs: &[Value]) -> String {
+    extract_artists_from_iter(runs.iter().map(|run| {
+        let is_artist = run
+            .get("navigationEndpoint")
+            .and_then(|n| n.get("browseEndpoint"))
+            .and_then(browse_page_type)
+            == Some("MUSIC_PAGE_TYPE_ARTIST");
+        (run.get("text").and_then(Value::as_str).unwrap_or(""), is_artist)
+    }))
+}
+
+fn join_panel_byline<'a>(texts: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for raw in texts {
+        let text = raw.trim();
+        if text == "•" {
+            break;
+        }
+        if !text.is_empty() && !matches!(text, "," | "&" | "및" | "and") {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(text);
+        }
+    }
+    out
+}
+
 fn extract_panel_artist(video: &Value) -> String {
     if let Some(runs) = video
         .get("longBylineText")
         .and_then(|v| v.get("runs"))
         .and_then(Value::as_array)
     {
-        let mut out = String::new();
-        for run in runs {
-            let text = run.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if text == "•" {
-                break;
-            }
-            if !text.is_empty() && !matches!(text, "," | "&" | "및" | "and") {
-                if !out.is_empty() {
-                    out.push_str(", ");
-                }
-                out.push_str(text);
-            }
-        }
+        let out = join_panel_byline(
+            runs.iter()
+                .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("")),
+        );
         if !out.is_empty() {
             return out;
         }
     }
     let short = runs_text(video.get("shortBylineText"));
-    if short == "N/A" {
-        String::new()
-    } else {
-        short
-    }
+    if short == "N/A" { String::new() } else { short }
 }
 
 fn track_of_row(item: &Value, fallback_artist: &str) -> Option<Track> {
@@ -1931,6 +2303,15 @@ fn sort_chart_tracks(tracks: &mut [Track]) {
     }
 }
 
+fn parse_rank_trend(icon: &str) -> Option<RankTrend> {
+    match icon {
+        "ARROW_DROP_UP" => Some(RankTrend::Up),
+        "ARROW_DROP_DOWN" => Some(RankTrend::Down),
+        "ARROW_CHART_NEUTRAL" => Some(RankTrend::Same),
+        _ => None,
+    }
+}
+
 fn parse_rank_column(item: &Value) -> (Option<u32>, Option<RankTrend>) {
     let Some(col) = item
         .get("customIndexColumn")
@@ -1947,12 +2328,7 @@ fn parse_rank_column(item: &Value) -> (Option<u32>, Option<RankTrend>) {
         .get("icon")
         .and_then(|i| i.get("iconType"))
         .and_then(Value::as_str)
-        .and_then(|icon| match icon {
-            "ARROW_DROP_UP" => Some(RankTrend::Up),
-            "ARROW_DROP_DOWN" => Some(RankTrend::Down),
-            "ARROW_CHART_NEUTRAL" => Some(RankTrend::Same),
-            _ => None,
-        });
+        .and_then(parse_rank_trend);
     (rank, trend)
 }
 
@@ -1981,14 +2357,11 @@ pub(crate) fn collect_tracks(
 
 fn clean_link_id(kind: MusicLinkKind, id: &str) -> &str {
     match kind {
-        MusicLinkKind::Playlist => id.strip_prefix("VL").unwrap_or(id),
-        MusicLinkKind::Artist => {
-            if id.starts_with("MPLAUC") {
-                &id[4..]
-            } else {
-                id
-            }
-        }
+        MusicLinkKind::Playlist => normalize_playlist_id(id),
+        MusicLinkKind::Artist => id
+            .strip_prefix("MPLA")
+            .filter(|rest| rest.starts_with("UC"))
+            .unwrap_or(id),
         MusicLinkKind::Album => id,
     }
 }
@@ -2063,8 +2436,9 @@ fn screen_of(browse_endpoint: Option<&Value>) -> Option<(String, String)> {
 fn more_of(browse_endpoint: Option<&Value>) -> Option<ShelfMore> {
     let ep = browse_endpoint?;
     let id = ep.get("browseId").and_then(Value::as_str)?;
-    if let Some(playlist_id) = id.strip_prefix("VL") {
-        if is_music_id(playlist_id) {
+    if id.starts_with("VL") {
+        let playlist_id = normalize_playlist_id(id);
+        if playlist_id != id && is_music_id(playlist_id) {
             return Some(ShelfMore::Playlist {
                 id: playlist_id.to_string(),
             });
@@ -2251,40 +2625,16 @@ struct ParsedHeader {
     thumbnail: Option<String>,
 }
 
-fn find_collection_header_walk<'a>(
-    node: &'a Value,
-    detail_fallback: &mut Option<&'a Value>,
-) -> Option<&'a Value> {
-    match node {
-        Value::Array(arr) => {
-            for child in arr {
-                if let Some(found) = find_collection_header_walk(child, detail_fallback) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Object(map) => {
-            for (k, child) in map {
-                if k == "musicResponsiveHeaderRenderer" {
-                    return Some(child);
-                }
-                if k == "musicDetailHeaderRenderer" && detail_fallback.is_none() {
-                    *detail_fallback = Some(child);
-                }
-                if let Some(found) = find_collection_header_walk(child, detail_fallback) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
+#[cfg(test)]
 fn find_collection_header(data: &Value) -> Option<&Value> {
     let mut detail_fallback = None;
-    find_collection_header_walk(data, &mut detail_fallback).or(detail_fallback)
+    find_preferred_or_fallback(
+        data,
+        "musicResponsiveHeaderRenderer",
+        "musicDetailHeaderRenderer",
+        &mut detail_fallback,
+    )
+    .or(detail_fallback)
 }
 
 fn parse_artist_runs(runs: Option<&Vec<Value>>) -> Vec<ArtistRun> {
@@ -2392,25 +2742,6 @@ fn parse_collection_radio(header: Option<&Value>) -> (Option<String>, Option<Str
     (pid, params)
 }
 
-fn parse_playlist_privacy(editable_headers: &[&Value], subtitle: &str) -> Option<PlaylistPrivacy> {
-    for eh in editable_headers {
-        if let Some(raw) = eh
-            .pointer("/editHeader/musicPlaylistEditHeaderRenderer/privacy")
-            .and_then(Value::as_str)
-        {
-            if let Some(p) = PlaylistPrivacy::parse_str(raw) {
-                return Some(p);
-            }
-        }
-    }
-    for seg in subtitle.split('·') {
-        if let Some(p) = PlaylistPrivacy::parse_str(seg) {
-            return Some(p);
-        }
-    }
-    None
-}
-
 fn parse_save_of(header: Option<&Value>) -> (Option<String>, Option<bool>) {
     let Some(buttons) = header
         .and_then(|h| h.get("buttons"))
@@ -2447,18 +2778,7 @@ fn parse_save_of(header: Option<&Value>) -> (Option<String>, Option<bool>) {
     (None, None)
 }
 
-fn extract_section_list_contents(data: &Value) -> &[Value] {
-    find_first(data, "sectionListRenderer")
-        .and_then(|s| s.get("contents"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
-
-fn extract_first_section_list(data: &Value) -> (&[Value], Option<String>) {
-    let Some(list) = find_first(data, "sectionListRenderer") else {
-        return (&[], None);
-    };
+fn section_list_parts(list: &Value) -> (&[Value], Option<String>) {
     let contents = list
         .get("contents")
         .and_then(Value::as_array)
@@ -2468,34 +2788,24 @@ fn extract_first_section_list(data: &Value) -> (&[Value], Option<String>) {
     (contents, cont)
 }
 
+fn extract_section_list_contents(data: &Value) -> &[Value] {
+    extract_first_section_list(data).0
+}
+
+fn extract_first_section_list(data: &Value) -> (&[Value], Option<String>) {
+    find_first(data, "sectionListRenderer")
+        .map(section_list_parts)
+        .unwrap_or((&[], None))
+}
+
 fn extract_section_list_continuation_page(data: &Value) -> (&[Value], Option<String>) {
     if let Some(cont) = data
         .get("continuationContents")
         .and_then(|c| c.get("sectionListContinuation"))
     {
-        let items = cont
-            .get("contents")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let next = renderer_continuation(cont).or_else(|| continuation_token_from_items(items));
-        return (items, next);
+        return section_list_parts(cont);
     }
     extract_continuation_items(data)
-}
-
-fn continuation_from_section_lists(lists: &[&Value]) -> Option<String> {
-    for list in lists {
-        if let Some(token) = renderer_continuation(list) {
-            return Some(token);
-        }
-        if let Some(arr) = list.get("contents").and_then(Value::as_array) {
-            if let Some(token) = continuation_token_from_items(arr) {
-                return Some(token);
-            }
-        }
-    }
-    None
 }
 
 fn extract_section_list_continuation(data: &Value) -> Option<String> {
@@ -2508,7 +2818,7 @@ fn extract_section_list_continuation(data: &Value) -> Option<String> {
     }
     let mut lists = Vec::new();
     find_all(data, "sectionListRenderer", &mut lists);
-    continuation_from_section_lists(&lists)
+    lists.into_iter().find_map(|list| section_list_parts(list).1)
 }
 
 fn extract_continuation_items(page: &Value) -> (&[Value], Option<String>) {
@@ -2647,10 +2957,12 @@ fn wrapper_panel_renderers(wrapper: &Value) -> Vec<&Value> {
 /// `playlistPanelVideoWrapperRenderer` (so an OMV counterpart can inherit its ATV's official
 /// album/artist target). Falls back to the first panel item when YouTube remaps `video_id`.
 pub(crate) fn resolve_panel_videos<'a>(data: &'a Value, video_id: &str) -> Vec<&'a Value> {
-    if let Some(contents) = find_first(data, "playlistPanelRenderer")
+    let panel_contents = find_first(data, "playlistPanelRenderer")
         .and_then(|panel| panel.get("contents"))
-        .and_then(Value::as_array)
-    {
+        .and_then(Value::as_array);
+    let mut first_fallback: Option<Vec<&'a Value>> = None;
+
+    if let Some(contents) = panel_contents {
         for item in contents {
             if let Some(wrapper) = item.get("playlistPanelVideoWrapperRenderer") {
                 let mut renderers = wrapper_panel_renderers(wrapper);
@@ -2664,9 +2976,15 @@ pub(crate) fn resolve_panel_videos<'a>(data: &'a Value, video_id: &str) -> Vec<&
                     }
                     return renderers;
                 }
+                if first_fallback.is_none() && !renderers.is_empty() {
+                    first_fallback = Some(renderers);
+                }
             } else if let Some(video) = item.get("playlistPanelVideoRenderer") {
                 if video.get("videoId").and_then(Value::as_str) == Some(video_id) {
                     return vec![video];
+                }
+                if first_fallback.is_none() {
+                    first_fallback = Some(vec![video]);
                 }
             }
         }
@@ -2678,25 +2996,11 @@ pub(crate) fn resolve_panel_videos<'a>(data: &'a Value, video_id: &str) -> Vec<&
         return vec![video];
     }
 
-    if let Some(contents) = find_first(data, "playlistPanelRenderer")
-        .and_then(|panel| panel.get("contents"))
-        .and_then(Value::as_array)
-    {
-        for item in contents {
-            if let Some(wrapper) = item.get("playlistPanelVideoWrapperRenderer") {
-                let renderers = wrapper_panel_renderers(wrapper);
-                if !renderers.is_empty() {
-                    return renderers;
-                }
-            } else if let Some(video) = item.get("playlistPanelVideoRenderer") {
-                return vec![video];
-            }
-        }
-    }
-
-    find_first(data, "playlistPanelVideoRenderer")
-        .into_iter()
-        .collect()
+    first_fallback.unwrap_or_else(|| {
+        find_first(data, "playlistPanelVideoRenderer")
+            .into_iter()
+            .collect()
+    })
 }
 
 fn renderer_menu_items(video: &Value) -> &[Value] {
@@ -2725,53 +3029,29 @@ fn renderer_byline_runs(video: &Value) -> impl Iterator<Item = &Value> {
     long.chain(short)
 }
 
-fn album_browse_from_menu(menu: &[Value]) -> Option<String> {
-    for entry in menu {
-        let Some(item) = entry.get("menuNavigationItemRenderer") else {
-            continue;
-        };
-        let Some(ep) = item
-            .get("navigationEndpoint")
-            .and_then(|n| n.get("browseEndpoint"))
-        else {
-            continue;
-        };
-        let Some(bid) = ep.get("browseId").and_then(Value::as_str) else {
-            continue;
-        };
+fn menu_browse_items(menu: &[Value]) -> impl Iterator<Item = (Option<&str>, &str, Option<&str>)> {
+    menu.iter().filter_map(|entry| {
+        let item = entry.get("menuNavigationItemRenderer")?;
+        let ep = item.get("navigationEndpoint")?.get("browseEndpoint")?;
+        let bid = ep.get("browseId")?.as_str()?;
         let icon = item
             .get("icon")
             .and_then(|i| i.get("iconType"))
             .and_then(Value::as_str);
-        let page_type = browse_page_type(ep);
-        if (icon == Some("ALBUM") || page_type == Some("MUSIC_PAGE_TYPE_ALBUM"))
-            && is_album_browse_id(bid)
-        {
-            return Some(bid.to_string());
-        }
-    }
-    None
+        Some((icon, bid, browse_page_type(ep)))
+    })
+}
+
+fn album_browse_from_menu(menu: &[Value]) -> Option<String> {
+    menu_browse_items(menu).find_map(|(icon, bid, page_type)| {
+        ((icon == Some("ALBUM") || page_type == Some("MUSIC_PAGE_TYPE_ALBUM"))
+            && is_album_browse_id(bid))
+        .then(|| bid.to_string())
+    })
 }
 
 fn artist_browse_from_menu(menu: &[Value]) -> Option<String> {
-    for entry in menu {
-        let Some(item) = entry.get("menuNavigationItemRenderer") else {
-            continue;
-        };
-        let Some(ep) = item
-            .get("navigationEndpoint")
-            .and_then(|n| n.get("browseEndpoint"))
-        else {
-            continue;
-        };
-        let Some(bid) = ep.get("browseId").and_then(Value::as_str) else {
-            continue;
-        };
-        let icon = item
-            .get("icon")
-            .and_then(|i| i.get("iconType"))
-            .and_then(Value::as_str);
-        let page_type = browse_page_type(ep);
+    menu_browse_items(menu).find_map(|(icon, bid, page_type)| {
         let is_artist_item = icon == Some("ARTIST")
             || matches!(
                 page_type,
@@ -2782,12 +3062,11 @@ fn artist_browse_from_menu(menu: &[Value]) -> Option<String> {
                 )
             );
         if is_artist_item {
-            if let Some(clean) = normalize_artist_browse_id(bid) {
-                return Some(clean.to_string());
-            }
+            normalize_artist_browse_id(bid).map(str::to_string)
+        } else {
+            None
         }
-    }
-    None
+    })
 }
 
 pub(crate) fn extract_album_id_from_renderer(video: &Value) -> Option<String> {
@@ -2926,6 +3205,80 @@ fn find_remove_from_history_token(item: &Value) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn clean_link_id(kind: MusicLinkKind, id: &str) -> &str {
+        super::clean_link_id(kind, id)
+    }
+    pub(crate) fn is_browsable_id(id: &str) -> bool {
+        super::is_browsable_id(id)
+    }
+    pub(crate) fn parse_artist_runs(runs: Option<&Vec<Value>>) -> Vec<ArtistRun> {
+        super::parse_artist_runs(runs)
+    }
+    pub(crate) fn toggle_of(menu: &[Value], icons: &[(&str, bool)]) -> Option<MenuToggle> {
+        super::toggle_of(menu, icons)
+    }
+    pub(crate) fn parse_home_chips(page: &Value, active_params: &str) -> Vec<HomeChip> {
+        super::parse_home_chips(page, active_params)
+    }
+    pub(crate) fn album_browse_from_menu(menu: &[Value]) -> Option<String> {
+        super::album_browse_from_menu(menu)
+    }
+    pub(crate) fn artist_browse_from_menu(menu: &[Value]) -> Option<String> {
+        super::artist_browse_from_menu(menu)
+    }
+    pub(crate) fn extract_artist_id_from_renderer(video: &Value) -> Option<String> {
+        super::extract_artist_id_from_renderer(video)
+    }
+    pub(crate) fn parse_track_menu(data: &Value, video_id: &str, logged_in: bool) -> TrackMenuInfo {
+        super::parse_track_menu(data, video_id, logged_in)
+    }
+    pub(crate) fn parse_panel_tracks(panel: &Value, exclude_video_id: Option<&str>) -> Vec<Track> {
+        super::parse_panel_tracks(panel, exclude_video_id)
+    }
+    pub(crate) fn parse_panel_tracks_bytes(
+        bytes: &[u8],
+        exclude_video_id: Option<&str>,
+    ) -> serde_json::Result<Option<Vec<Track>>> {
+        super::parse_panel_tracks_bytes(bytes, exclude_video_id)
+    }
+    pub(crate) fn parse_collection_browse_album_tracks(
+        bytes: &[u8],
+        fallback_artist: &str,
+    ) -> serde_json::Result<Vec<Track>> {
+        let parsed = super::parse_collection_browse_bytes(bytes, false)?;
+        Ok(parsed.into_tracks(fallback_artist))
+    }
+    pub(crate) fn parse_collection_browse_playlist_parts(
+        bytes: &[u8],
+    ) -> serde_json::Result<(Vec<Track>, Option<String>, bool)> {
+        let parsed = super::parse_collection_browse_bytes(bytes, true)?;
+        let editable = parsed.editable;
+        let (tracks, _seen, cont) = parsed.into_playlist_parts();
+        Ok((tracks, cont, editable))
+    }
+    pub(crate) fn parse_playlist_continuation_bytes(
+        bytes: &[u8],
+        tracks: &mut Vec<Track>,
+        seen: &mut HashSet<[u8; 11]>,
+    ) -> serde_json::Result<(bool, Option<String>)> {
+        super::parse_playlist_continuation_bytes(bytes, tracks, seen)
+    }
+    pub(crate) fn service_cache_insert(
+        svc: &MusicService,
+        key: String,
+        val: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        svc.cache.insert_direct(key, val);
+    }
+    pub(crate) fn service_cache_contains(svc: &MusicService, key: &str) -> bool {
+        svc.cache.contains_key(key)
+    }
 }
 
 #[cfg(test)]
@@ -3240,16 +3593,15 @@ mod tests {
                 }
             }
         });
-        let mut nodes = PlaylistPageNodes::default();
-        collect_playlist_page_nodes(&data, &mut nodes);
-        let header = nodes.responsive_header.or(nodes.detail_header);
+        let bytes = serde_json::to_vec(&data).unwrap();
+        let parsed = parse_collection_browse_bytes(&bytes, true).unwrap();
+        let header = parsed.header_node();
         assert_eq!(runs_text(header.and_then(|h| h.get("title"))), "Primary Responsive");
         assert_eq!(
             runs_text(find_collection_header(&data).and_then(|h| h.get("title"))),
             "Primary Responsive"
         );
-        assert_eq!(nodes.playlist_shelves.len(), 1);
-        assert_eq!(nodes.section_lists.len(), 1);
+        assert!(parsed.has_playlist_shelf);
         assert_eq!(
             pick_thumbnail_from_node(header.and_then(|h| h.get("thumbnail")), COVER_THUMBNAIL_PX)
                 .as_deref(),
@@ -3259,31 +3611,248 @@ mod tests {
 
     #[test]
     fn music_cache_forget_shelves_retains_playlists_and_library() {
-        let mut cache = MusicCacheState::new();
-        cache.insert("home".into(), CachedEntry::Home(Arc::new(MusicHome::default())));
-        cache.insert("home:chip1".into(), CachedEntry::Home(Arc::new(MusicHome::default())));
-        cache.insert(
+        let http = reqwest::Client::new();
+        let dir = std::env::temp_dir().join(format!(
+            "melodesk-music-forget-test-{}-{}",
+            std::process::id(),
+            crate::models::now_unix_ms()
+        ));
+        let account = crate::account::AccountManager::new(dir.clone());
+        let yt = Arc::new(InnerTube::new(http, account));
+        let service = MusicService::new(yt);
+        service.cache.insert_direct("home".into(), Arc::new(MusicHome::default()));
+        service.cache.insert_direct("home:chip1".into(), Arc::new(MusicHome::default()));
+        service.cache.insert_direct(
             "home_more:4qmFsg_tok1".into(),
-            CachedEntry::Home(Arc::new(MusicHome::default())),
+            Arc::new(MusicHome::default()),
         );
-        cache.insert(
+        service.cache.insert_direct(
             "search:iu".into(),
-            CachedEntry::Search(Arc::new(MusicSearch::default())),
+            Arc::new(MusicSearch::default()),
         );
-        cache.insert(
+        service.cache.insert_direct(
             "library".into(),
-            CachedEntry::Library(Arc::new(MusicLibrary {
+            Arc::new(MusicLibrary {
                 playlists: Vec::new(),
                 albums: Vec::new(),
                 artists: Vec::new(),
-            })),
+            }),
         );
-        assert_eq!(cache.entries.len(), 5);
-        cache.forget_shelves();
-        assert_eq!(cache.entries.len(), 1);
-        assert!(cache.entries.contains_key("library"));
-        assert!(!cache.entries.contains_key("home_more:4qmFsg_tok1"));
-        assert_eq!(cache.order.len(), 1);
+        assert_eq!(service.cache.entry_count(), 5);
+        service.forget_shelves();
+        assert_eq!(service.cache.entry_count(), 1);
+        assert!(service.cache.contains_key("library"));
+        assert!(!service.cache.contains_key("home_more:4qmFsg_tok1"));
+        assert_eq!(service.cache.order_len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_browse_continuation_and_panel_parsers_match_value_parsers() {
+        // 1. Playlist page 1 + continuation parity (including rank/trend & commandExecutorCommand).
+        let page1 = json!({
+            "responseContext": { "serviceTrackingParams": [{ "service": "GFEEDBACK" }] },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicEditablePlaylistDetailHeaderRenderer": {
+                                                "header": {
+                                                    "musicResponsiveHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "My List" }] },
+                                                        "subtitle": { "runs": [{ "text": "비공개 · 2곡" }] }
+                                                    }
+                                                },
+                                                "editHeader": {
+                                                    "musicPlaylistEditHeaderRenderer": { "privacy": "UNLISTED" }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "musicPlaylistShelfRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "trackingParams": "IGNORED_BLOB",
+                                                            "playlistItemData": { "videoId": "D1PvIWdJ8xo" },
+                                                            "flexColumns": [
+                                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Blueming" }] } } },
+                                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "아이유" }, { "text": " • " }, { "text": "3:37" }] } } }
+                                                            ],
+                                                            "customIndexColumn": {
+                                                                "musicCustomIndexColumnRenderer": {
+                                                                    "text": { "runs": [{ "text": "1" }] },
+                                                                    "icon": { "iconType": "ARROW_DROP_UP" }
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    {
+                                                        "continuationItemRenderer": {
+                                                            "continuationEndpoint": {
+                                                                "commandExecutorCommand": {
+                                                                    "commands": [{ "continuationCommand": { "token": "TOK_PAGE_2" } }]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let p1_bytes = serde_json::to_vec(&page1).unwrap();
+        let parsed = parse_collection_browse_bytes(&p1_bytes, true).unwrap();
+        assert!(parsed.editable);
+        assert_eq!(parsed.privacy, Some(PlaylistPrivacy::Unlisted));
+        let (mut tracks, mut seen, cont) = parsed.into_playlist_parts();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id, "D1PvIWdJ8xo");
+        assert_eq!(tracks[0].title, "Blueming");
+        assert_eq!(tracks[0].artist, "아이유");
+        assert_eq!(tracks[0].duration_sec, Some(217));
+        assert_eq!(tracks[0].rank, Some(1));
+        assert_eq!(tracks[0].rank_trend, Some(RankTrend::Up));
+        assert_eq!(cont.as_deref(), Some("TOK_PAGE_2"));
+
+        // 2. Continuation page parity.
+        let page2 = json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [
+                        {
+                            "musicResponsiveListItemRenderer": {
+                                "playlistItemData": { "videoId": "dQw4w9WgXcQ" },
+                                "flexColumns": [
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Track 2" }] } } },
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist 2" }] } } }
+                                ],
+                                "fixedColumns": [
+                                    { "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{ "text": "4:05" }] } } }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let p2_bytes = serde_json::to_vec(&page2).unwrap();
+        let (had, next) = parse_playlist_continuation_bytes(&p2_bytes, &mut tracks, &mut seen).unwrap();
+        assert!(had);
+        assert_eq!(next, None);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[1].video_id, "dQw4w9WgXcQ");
+        assert_eq!(tracks[1].duration_sec, Some(245));
+
+        // 3. `/next` panel tracks parity.
+        let next_payload = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [
+                        {
+                            "playlistPanelVideoWrapperRenderer": {
+                                "primaryRenderer": {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "D1PvIWdJ8xo",
+                                        "title": { "runs": [{ "text": "Blueming" }] },
+                                        "longBylineText": { "runs": [{ "text": "IU" }, { "text": " • " }, { "text": "Love poem" }] },
+                                        "lengthText": { "simpleText": "3:37" }
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let panel_bytes = serde_json::to_vec(&next_payload).unwrap();
+        let typed_panel = parse_panel_tracks_bytes(&panel_bytes, None).unwrap().unwrap();
+        let val_panel = parse_panel_tracks(
+            find_first(&next_payload, "playlistPanelRenderer").unwrap(),
+            None,
+        );
+        assert_eq!(typed_panel, val_panel);
+    }
+
+    #[test]
+    fn playlist_and_artist_id_normalization_is_idempotent_and_canonical_in_cache() {
+        // BE-09: clean_link_id(Playlist, ...) is idempotent across repeated "VL" prefixes.
+        assert_eq!(clean_link_id(MusicLinkKind::Playlist, "VLVLabc123"), "abc123");
+        assert_eq!(clean_link_id(MusicLinkKind::Playlist, "VLabc123"), "abc123");
+        assert_eq!(clean_link_id(MusicLinkKind::Playlist, "abc123"), "abc123");
+        assert_eq!(normalize_playlist_id("VLPL12345"), "PL12345");
+        assert_eq!(normalize_playlist_id("VL"), "VL");
+
+        let http = reqwest::Client::new();
+        let dir = std::env::temp_dir().join(format!(
+            "melodesk-be09-test-{}-{}",
+            std::process::id(),
+            crate::models::now_unix_ms()
+        ));
+        let account = crate::account::AccountManager::new(dir.clone());
+        let yt = Arc::new(InnerTube::new(http, account));
+        let service = MusicService::new(yt);
+
+        // Playlist stored under canonical key is patched/forgotten via either "VLPL..." or "PL...".
+        service.cache.insert_direct(
+            "playlist:PL12345".into(),
+            Arc::new(StoredCollection {
+                collection: Arc::new(MusicCollection {
+                    kind: CollectionKind::Playlist,
+                    id: "PL12345".into(),
+                    title: "Orig".into(),
+                    subtitle: String::new(),
+                    description: String::new(),
+                    artist: String::new(),
+                    artist_runs: Vec::new(),
+                    thumbnail: None,
+                    tracks: Vec::new(),
+                    editable: true,
+                    saved: None,
+                    privacy: None,
+                    radio_id: None,
+                    radio_params: None,
+                }),
+                save_id: None,
+            }),
+        );
+        service.patch_playlist("VLPL12345", |pl| pl.title = "Renamed".into());
+        service.forget_playlist("VLPL12345");
+        assert!(!service.cache.contains_key("playlist:PL12345"));
+
+        // Artist stored under "artist:UC..." is patched when called with "MPLAUC...".
+        service.cache.insert_direct(
+            "artist:UC1234567890".into(),
+            Arc::new(MusicArtist {
+                id: "UC1234567890".into(),
+                name: "Artist".into(),
+                thumbnail: None,
+                subscribers: String::new(),
+                monthly_listeners: String::new(),
+                subscribed: Some(true),
+                description: String::new(),
+                radio_id: None,
+                radio_params: None,
+                songs: Vec::new(),
+                songs_more: None,
+                shelves: Vec::new(),
+            }),
+        );
+        service.patch_artist("MPLAUC1234567890", |a| a.subscribed = Some(false));
+        let mut saw_false = false;
+        service.patch_artist("UC1234567890", |a| saw_false = a.subscribed == Some(false));
+        assert!(saw_false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3350,22 +3919,20 @@ mod tests {
             let svc = Arc::clone(&service);
             let cnt = Arc::clone(&calls);
             handles.push(tokio::spawn(async move {
-                svc.cached_entry(1, "home", || async {
-                    cnt.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    Ok((CachedEntry::Home(Arc::new(MusicHome::default())), true))
-                })
-                .await
-                .unwrap()
+                svc.cache
+                    .get_or_load_typed(1, "home", || async {
+                        cnt.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        Ok((Arc::new(MusicHome::default()), true))
+                    })
+                    .await
+                    .unwrap()
             }));
         }
 
         let mut arcs = Vec::new();
         for h in handles {
-            match h.await.unwrap() {
-                CachedEntry::Home(a) => arcs.push(a),
-                _ => panic!("expected Home"),
-            }
+            arcs.push(h.await.unwrap());
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         for a in &arcs[1..] {

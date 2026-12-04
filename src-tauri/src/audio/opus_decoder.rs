@@ -360,6 +360,18 @@ pub(crate) fn codec_registry() -> &'static CodecRegistry {
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    pub(crate) fn parse_opus_head_summary(data: &[u8]) -> Option<(usize, u16, i16, u8)> {
+        let h = super::parse_opus_head(data)?;
+        Some((h.channels, h.pre_skip, h.output_gain_q8, h.mapping_family))
+    }
+
+    pub(crate) fn sanitize_opus_sample(sample: f32) -> f32 {
+        super::sanitize_opus_sample(sample)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use opus_pure::{Application, OggOpusWriter, OpusEncoder, OpusHead, MAX_PACKET_BYTES};

@@ -197,6 +197,54 @@ async fn fetch_netease_lyrics_with_timeout(
         .await
 }
 
+async fn fetch_provider_json<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+    deadline: Instant,
+    label: &str,
+) -> AppResult<T> {
+    let resp = tokio::time::timeout_at(deadline, req.send())
+        .await
+        .map_err(|_| AppError::internal(format!("{label} timed out")))??;
+    if !resp.status().is_success() {
+        return Err(AppError::internal(format!(
+            "{label} HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let bytes = tokio::time::timeout_at(
+        deadline,
+        crate::read_bounded_bytes(resp, MAX_LYRICS_PROVIDER_BYTES),
+    )
+    .await
+    .map_err(|_| AppError::internal(format!("{label} body timed out")))?
+    .map_err(AppError::internal)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn build_candidate(
+    provider: LyricsSource,
+    id: String,
+    track_name: String,
+    artist_name: String,
+    album_name: Option<String>,
+    duration_sec: f64,
+    lyrics: Lyrics,
+) -> LyricsCandidate {
+    let line_count = lyrics.lines.len();
+    let preview = lyrics.lines.into_iter().take(PREVIEW_LINES).collect();
+    LyricsCandidate {
+        provider,
+        id,
+        track_name,
+        artist_name,
+        album_name,
+        duration_sec,
+        synced: lyrics.synced,
+        line_count,
+        preview,
+    }
+}
+
 pub async fn search_netease(
     http: &reqwest::Client,
     cache: &Arc<LookupCache>,
@@ -207,32 +255,17 @@ pub async fn search_netease(
         return Ok(Vec::new());
     }
     let deadline = Instant::now() + PROVIDER_TIMEOUT;
-    let resp = tokio::time::timeout_at(
-        deadline,
+    let parsed: NeteaseSearchResponse = fetch_provider_json(
         http.post("https://music.163.com/api/cloudsearch/pc")
             .header("Referer", "https://music.163.com/")
             .header("Cookie", "NMTID=00O; os=pc")
             .header("User-Agent", DESKTOP_UA)
             .form(&[("s", q), ("type", "1"), ("limit", "5"), ("offset", "0")])
-            .timeout(PROVIDER_TIMEOUT)
-            .send(),
-    )
-    .await
-    .map_err(|_| AppError::internal("NetEase search timed out"))??;
-    if !resp.status().is_success() {
-        return Err(AppError::internal(format!(
-            "NetEase search HTTP {}",
-            resp.status().as_u16()
-        )));
-    }
-    let bytes = tokio::time::timeout_at(
+            .timeout(PROVIDER_TIMEOUT),
         deadline,
-        crate::read_bounded_bytes(resp, MAX_LYRICS_PROVIDER_BYTES),
+        "NetEase search",
     )
-    .await
-    .map_err(|_| AppError::internal("NetEase search body timed out"))?
-    .map_err(AppError::internal)?;
-    let parsed: NeteaseSearchResponse = serde_json::from_slice(&bytes)?;
+    .await?;
     let songs: Vec<NeteaseSong> = parsed
         .result
         .map(|r| r.songs)
@@ -241,12 +274,8 @@ pub async fn search_netease(
         .take(MAX_PROVIDER_RESULTS)
         .collect();
 
-    if songs.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    if songs.is_empty() || remaining.is_zero() {
         return Ok(Vec::new());
     }
 
@@ -267,19 +296,15 @@ pub async fn search_netease(
                             .al
                             .map(|a| a.name.trim().to_string())
                             .filter(|n| !n.is_empty());
-                        let line_count = lyrics.lines.len();
-                        let preview = lyrics.lines.into_iter().take(PREVIEW_LINES).collect();
-                        LyricsCandidate {
-                            provider: LyricsSource::Netease,
-                            id: song.id.to_string(),
-                            track_name: song.name,
+                        build_candidate(
+                            LyricsSource::Netease,
+                            song.id.to_string(),
+                            song.name,
                             artist_name,
                             album_name,
-                            duration_sec: (song.dt as f64) / 1000.0,
-                            synced: lyrics.synced,
-                            line_count,
-                            preview,
-                        }
+                            (song.dt as f64) / 1000.0,
+                            lyrics,
+                        )
                     });
             (idx, candidate)
         });
@@ -324,7 +349,7 @@ struct QqLyricResponse {
     lyric: String,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CachedQqLyrics {
     lyrics: Lyrics,
     album: Option<String>,
@@ -418,30 +443,15 @@ pub async fn search_qqmusic(
         .append_pair("key", q)
         .append_pair("format", "json");
 
-    let resp = tokio::time::timeout_at(
-        deadline,
+    let parsed: QqSmartboxResponse = fetch_provider_json(
         http.get(url.as_str())
             .header("Referer", "https://y.qq.com/")
             .header("User-Agent", DESKTOP_UA)
-            .timeout(PROVIDER_TIMEOUT)
-            .send(),
-    )
-    .await
-    .map_err(|_| AppError::internal("QQ Music search timed out"))??;
-    if !resp.status().is_success() {
-        return Err(AppError::internal(format!(
-            "QQ Music search HTTP {}",
-            resp.status().as_u16()
-        )));
-    }
-    let bytes = tokio::time::timeout_at(
+            .timeout(PROVIDER_TIMEOUT),
         deadline,
-        crate::read_bounded_bytes(resp, MAX_LYRICS_PROVIDER_BYTES),
+        "QQ Music search",
     )
-    .await
-    .map_err(|_| AppError::internal("QQ Music search body timed out"))?
-    .map_err(AppError::internal)?;
-    let parsed: QqSmartboxResponse = serde_json::from_slice(&bytes)?;
+    .await?;
     let songs: Vec<QqSmartboxSong> = parsed
         .data
         .and_then(|d| d.song)
@@ -452,12 +462,8 @@ pub async fn search_qqmusic(
         .take(MAX_PROVIDER_RESULTS)
         .collect();
 
-    if songs.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    if songs.is_empty() || remaining.is_zero() {
         return Ok(Vec::new());
     }
 
@@ -473,19 +479,15 @@ pub async fn search_qqmusic(
                     .ok()
                     .flatten()
                     .map(|found| {
-                        let line_count = found.lyrics.lines.len();
-                        let preview = found.lyrics.lines.into_iter().take(PREVIEW_LINES).collect();
-                        LyricsCandidate {
-                            provider: LyricsSource::Qqmusic,
-                            id: song.mid,
-                            track_name: decode_html_entities(&song.name),
-                            artist_name: decode_html_entities(&song.singer),
-                            album_name: found.album,
-                            duration_sec: 0.0,
-                            synced: found.lyrics.synced,
-                            line_count,
-                            preview,
-                        }
+                        build_candidate(
+                            LyricsSource::Qqmusic,
+                            song.mid,
+                            decode_html_entities(&song.name),
+                            decode_html_entities(&song.singer),
+                            found.album,
+                            0.0,
+                            found.lyrics,
+                        )
                     });
             (idx, candidate)
         });
@@ -520,20 +522,7 @@ async fn search_lrclib_candidates(
         }
     }
 
-    Ok(found
-        .into_iter()
-        .map(|c| LyricsCandidate {
-            provider: LyricsSource::Lrclib,
-            id: c.id.to_string(),
-            track_name: c.track_name,
-            artist_name: c.artist_name,
-            album_name: c.album_name,
-            duration_sec: c.duration_sec,
-            synced: c.synced,
-            line_count: c.line_count,
-            preview: c.preview,
-        })
-        .collect())
+    Ok(found)
 }
 
 pub async fn search_lyrics_all(
@@ -606,6 +595,19 @@ pub async fn search_lyrics_all(
             }
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) async fn collect_ordered_before<T: Send + 'static>(
+        set: &mut JoinSet<(usize, Option<T>)>,
+        count: usize,
+        deadline: Instant,
+    ) -> Vec<T> {
+        super::collect_ordered_before(set, count, deadline).await
     }
 }
 

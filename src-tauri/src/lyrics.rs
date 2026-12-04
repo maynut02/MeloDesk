@@ -9,7 +9,14 @@ pub const PREVIEW_LINES: usize = 4;
 pub const MAX_SHIFT_MS: i64 = 600_000;
 const MAX_EXPANDED_LENGTH: usize = 1_000_000;
 const MAX_LYRIC_LINES: usize = 5_000;
-const MAX_LYRIC_MS: i64 = 24 * 60 * 60 * 1_000;
+pub(crate) const MAX_LYRIC_MS: i64 = 24 * 60 * 60 * 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShiftError {
+    Empty,
+    Early,
+    Overflow,
+}
 
 /// Zero-allocation scanner equivalent to `^\s*\[(\d+):(\d+(?:[.:]\d+)?)\]`.
 fn parse_time_tag(input: &str) -> Option<(i64, &str)> {
@@ -388,16 +395,57 @@ pub fn extract_lrc_header(lrc: &str, tag: &str) -> Option<String> {
     None
 }
 
+#[inline]
+fn is_fast_keep_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AC00}'..='\u{D7A3}' // Hangul Syllables (가..힣)
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{3041}'..='\u{3096}' // Hiragana
+            | '\u{30A1}'..='\u{30FA}' // Katakana
+            | '\u{30FC}' // Katakana-Hiragana Prolonged Sound Mark (ー)
+    )
+}
+
+#[inline]
+fn is_fast_strip_non_ascii(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}' // NBSP
+            | '\u{00B7}' // middle dot ·
+            | '\u{2010}'..='\u{2016}' // dashes & double vertical line
+            | '\u{2018}'..='\u{2027}' // curly quotes, daggers, bullet, ellipsis
+            | '\u{2669}'..='\u{266F}' // music notes ♪♫
+            | '\u{3000}'..='\u{3002}' // ideographic space, 、, 。
+            | '\u{3008}'..='\u{3011}' // CJK brackets 〈〉《》「」『』【】
+            | '\u{3014}'..='\u{301F}' // CJK brackets & wave dash
+            | '\u{30FB}' // katakana middle dot ・
+            | '\u{FF01}'..='\u{FF0F}' // fullwidth ! .. /
+            | '\u{FF1A}'..='\u{FF20}' // fullwidth : .. @
+            | '\u{FF3B}'..='\u{FF40}' // fullwidth [ .. `
+            | '\u{FF5B}'..='\u{FF65}' // fullwidth { .. ･
+    )
+}
+
 fn match_key(text: &str) -> String {
-    if text.is_ascii() {
-        let mut out = String::with_capacity(text.len());
-        for b in text.bytes() {
-            let c = b as char;
+    let mut out = String::with_capacity(text.len());
+    let mut fast_ok = true;
+    for c in text.chars() {
+        if c.is_ascii() {
             // For ASCII (0x00..=0x7F), `[\s\p{P}\p{S}]` is exactly `is_whitespace() || is_ascii_punctuation()`.
             if !c.is_whitespace() && !c.is_ascii_punctuation() {
-                out.push(b.to_ascii_lowercase() as char);
+                out.push(c.to_ascii_lowercase());
             }
+        } else if is_fast_keep_cjk_char(c) {
+            out.push(c);
+        } else if is_fast_strip_non_ascii(c) {
+            // Stripped punctuation/symbol/whitespace.
+        } else {
+            fast_ok = false;
+            break;
         }
+    }
+    if fast_ok {
         return if out.is_empty() {
             text.trim().to_string()
         } else {
@@ -461,29 +509,30 @@ pub fn carry_translations(from: &[LyricLine], to: Vec<LyricLine>) -> (Vec<LyricL
     (lines, carried)
 }
 
-pub fn shift_lyrics_in_place(lines: &mut [LyricLine], delta_ms: i64) -> bool {
+pub fn try_shift_lyrics_in_place(lines: &mut [LyricLine], delta_ms: i64) -> Result<(), ShiftError> {
     if lines.is_empty() {
-        return false;
+        return Err(ShiftError::Empty);
     }
+    let overflow_err = if delta_ms < 0 {
+        ShiftError::Early
+    } else {
+        ShiftError::Overflow
+    };
     // Validate every line before mutating so overflow or negative timestamps never leave partial shifts.
     for line in lines.iter() {
-        let Some(next_start) = line.start_ms.checked_add(delta_ms) else {
-            return false;
-        };
+        let next_start = line.start_ms.checked_add(delta_ms).ok_or(overflow_err)?;
         if next_start < 0 {
-            return false;
+            return Err(ShiftError::Early);
         }
         if let Some(end) = line.end_ms {
-            let Some(next_end) = end.checked_add(delta_ms) else {
-                return false;
-            };
+            let next_end = end.checked_add(delta_ms).ok_or(overflow_err)?;
             if next_end < 0 {
-                return false;
+                return Err(ShiftError::Early);
             }
         }
     }
     if delta_ms == 0 {
-        return true;
+        return Ok(());
     }
     for line in lines.iter_mut() {
         line.start_ms += delta_ms;
@@ -491,7 +540,34 @@ pub fn shift_lyrics_in_place(lines: &mut [LyricLine], delta_ms: i64) -> bool {
             *end += delta_ms;
         }
     }
-    true
+    Ok(())
+}
+
+pub fn shift_lyrics_in_place(lines: &mut [LyricLine], delta_ms: i64) -> bool {
+    try_shift_lyrics_in_place(lines, delta_ms).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) const MAX_LYRIC_LINES: usize = super::MAX_LYRIC_LINES;
+
+    pub(crate) fn parse_time_tag(input: &str) -> Option<(i64, &str)> {
+        super::parse_time_tag(input)
+    }
+    pub(crate) fn is_lrc_header(line: &str) -> bool {
+        super::is_lrc_header(line)
+    }
+    pub(crate) fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
+        super::parse_lrc(lrc)
+    }
+    pub(crate) fn is_credit_line(text: &str) -> bool {
+        super::is_credit_line(text)
+    }
+    pub(crate) fn match_key(text: &str) -> String {
+        super::match_key(text)
+    }
 }
 
 #[cfg(test)]
@@ -631,6 +707,81 @@ mod tests {
         }
         assert_eq!(match_key("  !!!  "), "!!!");
         assert_eq!(match_key("안녕, 세상!"), "안녕세상");
+    }
+
+    #[test]
+    fn match_key_cjk_fast_path_matches_unicode_regex_exhaustively() {
+        let re = Regex::new(r"[\s\p{P}\p{S}]+").unwrap();
+        let ref_match_key = |input: &str| {
+            let normalized = input.nfkc().collect::<String>().to_lowercase();
+            let stripped = re.replace_all(&normalized, "");
+            if stripped.is_empty() {
+                input.trim().to_string()
+            } else {
+                stripped.into_owned()
+            }
+        };
+
+        let check_range = |start: u32, end: u32| {
+            for cp in start..=end {
+                let Some(c) = char::from_u32(cp) else { continue };
+                let input = format!("가{c}A");
+                assert_eq!(
+                    match_key(&input),
+                    ref_match_key(&input),
+                    "fast-path mismatch at U+{cp:04X} ({c:?})"
+                );
+            }
+        };
+
+        // Exhaustively verify all fast-path keep & strip ranges.
+        check_range(0xAC00, 0xD7A3);
+        check_range(0x4E00, 0x9FFF);
+        check_range(0x3041, 0x3096);
+        check_range(0x30A1, 0x30FA);
+        check_range(0x30FC, 0x30FC);
+        check_range(0x2010, 0x2027);
+        check_range(0x2669, 0x266F);
+        check_range(0x3000, 0x301F);
+        check_range(0xFF01, 0xFF65);
+
+        for sample in [
+            "사랑해 (Love) · 밤편지!",
+            "君の名は。〜夢灯籠〜",
+            "Ｈｅｌｌｏ　Ｗｏｒｌｄ！",
+            "a\u{0301} café",
+            "  「♪」  ",
+        ] {
+            assert_eq!(match_key(sample), ref_match_key(sample), "sample {sample:?}");
+        }
+    }
+
+    #[test]
+    fn try_shift_lyrics_distinguishes_early_from_overflow() {
+        let mut lines = vec![LyricLine {
+            start_ms: i64::MAX - 100,
+            end_ms: None,
+            text: "Huge".into(),
+            translation: None,
+            stanza: None,
+        }];
+        assert_eq!(
+            try_shift_lyrics_in_place(&mut lines, 500),
+            Err(ShiftError::Overflow)
+        );
+        assert_eq!(lines[0].start_ms, i64::MAX - 100);
+
+        let mut early = vec![LyricLine {
+            start_ms: 100,
+            end_ms: None,
+            text: "Start".into(),
+            translation: None,
+            stanza: None,
+        }];
+        assert_eq!(
+            try_shift_lyrics_in_place(&mut early, -200),
+            Err(ShiftError::Early)
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use super::ZeroizingKey;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use rand::Rng;
@@ -272,7 +273,7 @@ fn validate_binary_plist_bounded(bytes: &[u8]) -> io::Result<()> {
                 }
                 Ok(())
             }
-            (0xa, n) => {
+            (0xa, n) | (0xd, n) => {
                 if on_stack[obj_idx] {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -286,56 +287,15 @@ fn validate_binary_plist_bounded(bytes: &[u8]) -> io::Result<()> {
                     ));
                 }
                 let count = read_bplist_object_len(bytes, &mut pos, trailer_start, n)?;
-                let count_usize = usize::try_from(count)
-                    .ok()
-                    .filter(|&c| c <= MAX_BPLIST_EVENTS)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Binary plist array exceeds maximum event count",
-                        )
-                    })?;
-                let mut children = Vec::with_capacity(count_usize);
-                for _ in 0..count_usize {
-                    let r = read_bplist_be_uint(bytes, &mut pos, trailer_start, ref_size)?;
-                    let r_usize = usize::try_from(r)
-                        .ok()
-                        .filter(|&idx| idx < offsets.len())
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "Binary plist object reference out of bounds",
-                            )
-                        })?;
-                    children.push(r_usize);
-                }
-                children.reverse();
-                on_stack[obj_idx] = true;
-                stack.push((obj_idx, children));
-                Ok(())
-            }
-            (0xd, n) => {
-                if on_stack[obj_idx] {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Recursive binary plist container",
-                    ));
-                }
-                if stack.len() >= MAX_BPLIST_DEPTH {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Binary plist nesting exceeds maximum depth",
-                    ));
-                }
-                let count = read_bplist_object_len(bytes, &mut pos, trailer_start, n)?;
+                let mult = if ty == 0xd { 2usize } else { 1usize };
                 let total_refs = usize::try_from(count)
                     .ok()
-                    .and_then(|c| c.checked_mul(2))
+                    .and_then(|c| c.checked_mul(mult))
                     .filter(|&c| c <= MAX_BPLIST_EVENTS)
                     .ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "Binary plist dictionary exceeds maximum event count",
+                            "Binary plist container exceeds maximum event count",
                         )
                     })?;
                 let mut children = Vec::with_capacity(total_refs);
@@ -448,23 +408,15 @@ impl Wire {
         self.local_addr
     }
 
-    pub fn is_encrypted(&self) -> bool {
-        self.writer.is_some() && self.reader.is_some()
-    }
-
-    pub fn encrypt(&mut self, mut output_key: [u8; 32], mut input_key: [u8; 32]) -> io::Result<()> {
+    pub fn encrypt(&mut self, output_key: ZeroizingKey, input_key: ZeroizingKey) -> io::Result<()> {
         if self.avail != self.pos || self.reader.is_some() {
-            crate::audio::zeroize_bytes(&mut output_key);
-            crate::audio::zeroize_bytes(&mut input_key);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Encryption epoch changed with unread data",
             ));
         }
-        self.writer = Some(ChaCha20Poly1305::new(Key::from_slice(&output_key)));
-        self.reader = Some(ChaCha20Poly1305::new(Key::from_slice(&input_key)));
-        crate::audio::zeroize_bytes(&mut output_key);
-        crate::audio::zeroize_bytes(&mut input_key);
+        self.writer = Some(ChaCha20Poly1305::new(Key::from_slice(&*output_key)));
+        self.reader = Some(ChaCha20Poly1305::new(Key::from_slice(&*input_key)));
         Ok(())
     }
 
@@ -522,15 +474,15 @@ impl Wire {
         let body_limit = max_body_bytes.min(MAX_BODY_BYTES);
         self.header_buf.clear();
         'header: loop {
-            if self.pos == self.avail {
-                self.fill().await?;
-            }
             let remaining_cap = MAX_HEADER_BYTES.saturating_sub(self.header_buf.len());
             if remaining_cap == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Header exceeds 16 KiB",
                 ));
+            }
+            if self.pos == self.avail {
+                self.fill().await?;
             }
             let avail_slice = &self.incoming[self.pos..self.avail];
             let take_limit = avail_slice.len().min(remaining_cap);
@@ -565,6 +517,7 @@ impl Wire {
         let mut lines = header_str.split("\r\n");
         let first_line = lines
             .next()
+            .filter(|l| !l.trim().is_empty())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Empty response"))?;
         if first_line.bytes().any(|b| b == b'\r' || b == b'\n') {
             return Err(io::Error::new(
@@ -588,14 +541,17 @@ impl Wire {
                     "Malformed response header",
                 ));
             };
-            if colon == 0 {
+            let raw_name = &line[..colon];
+            if raw_name.is_empty() || !raw_name.bytes().all(is_http_tchar) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Malformed response header",
                 ));
             }
-            let name = line[..colon].trim().to_ascii_lowercase();
-            let value = line[colon + 1..].trim().to_string();
+            let name = raw_name.to_ascii_lowercase();
+            let value = line[colon + 1..]
+                .trim_matches(|c| c == ' ' || c == '\t')
+                .to_string();
             if let Some(existing) = headers.get(&name) {
                 if existing != &value {
                     return Err(io::Error::new(
@@ -616,16 +572,22 @@ impl Wire {
         }
 
         let content_len = if let Some(text) = headers.get("content-length") {
-            let parsed = text.parse::<isize>().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Invalid response length")
-            })?;
-            if parsed < 0 || parsed as usize > body_limit {
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Invalid response length",
                 ));
             }
-            parsed as usize
+            let parsed = text.parse::<usize>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid response length")
+            })?;
+            if parsed > body_limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid response length",
+                ));
+            }
+            parsed
         } else {
             0
         };
@@ -784,11 +746,9 @@ impl Rtsp {
         self.session_id
     }
 
-    pub async fn encrypt(&self, mut output_key: [u8; 32], mut input_key: [u8; 32]) -> io::Result<()> {
+    pub async fn encrypt(&self, output_key: ZeroizingKey, input_key: ZeroizingKey) -> io::Result<()> {
         let mut guard = self.inner.lock().await;
         let Some(wire) = guard.wire.as_mut() else {
-            crate::audio::zeroize_bytes(&mut output_key);
-            crate::audio::zeroize_bytes(&mut input_key);
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "Control channel is closed",
@@ -845,7 +805,7 @@ impl Rtsp {
             ));
         }
 
-        guard.sequence += 1;
+        guard.sequence = next_cseq(guard.sequence);
         let seq = guard.sequence;
 
         guard.head_buf.clear();
@@ -858,7 +818,10 @@ impl Rtsp {
                 self.local_addr, self.session_id
             );
         }
-        let is_encrypted = guard.wire.as_ref().is_some_and(Wire::is_encrypted);
+        let is_encrypted = guard
+            .wire
+            .as_ref()
+            .is_some_and(|w| w.writer.is_some() && w.reader.is_some());
         let _ = write!(
             guard.head_buf,
             "CSeq: {seq}\r\n\
@@ -904,14 +867,20 @@ impl Rtsp {
             })?;
             wire.write_head_and_body(head_bytes, body_bytes).await?;
             let reply = wire.read_message().await?;
-            if let Some(cseq) = reply.header("cseq") {
-                if !cseq.bytes().all(|b| b.is_ascii_digit()) || cseq.parse::<u32>().ok() != Some(seq)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "RTSP sequence mismatch",
-                    ));
-                }
+            let Some(cseq) = reply.header("cseq") else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Missing RTSP CSeq header",
+                ));
+            };
+            if cseq.is_empty()
+                || !cseq.bytes().all(|b| b.is_ascii_digit())
+                || cseq.parse::<u32>().ok() != Some(seq)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RTSP sequence mismatch",
+                ));
             }
             Ok::<Message, io::Error>(reply)
         };
@@ -993,6 +962,199 @@ impl Rtsp {
     }
 }
 
+#[inline]
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+#[inline]
+fn next_cseq(cur: u32) -> u32 {
+    cur.checked_add(1).unwrap_or(1)
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn validate_binary_plist_bounded(bytes: &[u8]) -> io::Result<()> {
+        super::validate_binary_plist_bounded(bytes)
+    }
+
+    pub(crate) fn decode_bplist_bounded(bytes: &[u8]) -> io::Result<plist::Value> {
+        super::decode_binary_plist_bounded(bytes)
+    }
+
+    pub(crate) fn encode_plist(value: &plist::Value) -> io::Result<Vec<u8>> {
+        super::encode_plist(value)
+    }
+
+    pub(crate) fn next_cseq(cur: u32) -> u32 {
+        super::next_cseq(cur)
+    }
+
+    pub(crate) async fn read_raw_message_chunked(
+        raw: Vec<u8>,
+        chunk_sizes: Vec<usize>,
+        max_body: usize,
+    ) -> io::Result<(String, HashMap<String, String>, Vec<u8>)> {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut pos = 0usize;
+                let mut ci = 0usize;
+                while pos < raw.len() {
+                    let step = chunk_sizes.get(ci).copied().unwrap_or(7).max(1);
+                    let end = (pos + step).min(raw.len());
+                    if s.write_all(&raw[pos..end]).await.is_err() {
+                        break;
+                    }
+                    pos = end;
+                    ci += 1;
+                    tokio::task::yield_now().await;
+                }
+                let _ = s.shutdown().await;
+            }
+        });
+        let stream = TcpStream::connect(addr).await?;
+        let mut wire = Wire::from_stream(stream)?;
+        let res = wire.read_message_with_limit(max_body).await;
+        srv.abort();
+        res.map(|m| (m.first_line, m.headers, m.body))
+    }
+
+    pub(crate) async fn test_hap_roundtrip_and_tamper(
+        write_key: [u8; 32],
+        read_key: [u8; 32],
+        body: Vec<u8>,
+        flip_offset: usize,
+        split_size: usize,
+    ) -> Result<(), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        // 1. Legitimate encrypted roundtrip across arbitrary TCP chunk splits (AP-01, B22)
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let body_c = body.clone();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut w = Wire::from_stream(sock).unwrap();
+            w.encrypt(ZeroizingKey(read_key), ZeroizingKey(write_key)).unwrap();
+            let msg = w.read_message_with_limit(64 * 1024).await.unwrap();
+            assert_eq!(msg.body, body_c);
+            let head = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n",
+                body_c.len()
+            );
+            w.write_head_and_body(head.as_bytes(), &body_c).await.unwrap();
+        });
+        let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let mut client = Wire::from_stream(stream).map_err(|e| e.to_string())?;
+        client
+            .encrypt(ZeroizingKey(write_key), ZeroizingKey(read_key))
+            .map_err(|e| e.to_string())?;
+        // AP-01: double encrypt must fail
+        if client
+            .encrypt(ZeroizingKey(write_key), ZeroizingKey(read_key))
+            .is_ok()
+        {
+            return Err("AP-01: Wire::encrypt succeeded twice".into());
+        }
+        let head = format!(
+            "POST /test RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client
+            .write_head_and_body(head.as_bytes(), &body)
+            .await
+            .map_err(|e| e.to_string())?;
+        let reply = client
+            .read_message_with_limit(64 * 1024)
+            .await
+            .map_err(|e| e.to_string())?;
+        if reply.body != body {
+            return Err("HAP encrypted body mismatch".into());
+        }
+        srv.await.map_err(|e| e.to_string())?;
+
+        // 2. Single-bit ciphertext/tag tamper MUST fail before parser (AP-01, B22)
+        let l2 = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+        let a2 = l2.local_addr().map_err(|e| e.to_string())?;
+        let srv2 = tokio::spawn(async move {
+            let (mut raw_sock, _) = l2.accept().await.unwrap();
+            let mut captured = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = raw_sock.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                captured.extend_from_slice(&tmp[..n]);
+                if captured.len() >= 20 {
+                    break;
+                }
+            }
+            captured
+        });
+        let s2 = TcpStream::connect(a2).await.map_err(|e| e.to_string())?;
+        let mut c2 = Wire::from_stream(s2).map_err(|e| e.to_string())?;
+        c2.encrypt(ZeroizingKey(write_key), ZeroizingKey(read_key))
+            .map_err(|e| e.to_string())?;
+        let _ = c2
+            .write_head_and_body(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n", b"")
+            .await;
+        drop(c2);
+        let mut frame = srv2.await.map_err(|e| e.to_string())?;
+        if frame.len() > 2 {
+            // Flip a byte in ciphertext or 16-byte Poly1305 tag (past the 2-byte length prefix)
+            let idx = 2 + (flip_offset % (frame.len() - 2));
+            frame[idx] ^= 0x01;
+            let l3 = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+            let a3 = l3.local_addr().map_err(|e| e.to_string())?;
+            let step = split_size.max(1);
+            let sender = tokio::spawn(async move {
+                if let Ok((mut s, _)) = l3.accept().await {
+                    for chunk in frame.chunks(step) {
+                        let _ = s.write_all(chunk).await;
+                    }
+                    let _ = s.shutdown().await;
+                }
+            });
+            let s3 = TcpStream::connect(a3).await.map_err(|e| e.to_string())?;
+            let mut receiver = Wire::from_stream(s3).map_err(|e| e.to_string())?;
+            receiver
+                .encrypt(ZeroizingKey(read_key), ZeroizingKey(write_key))
+                .map_err(|e| e.to_string())?;
+            let res = receiver.read_message_with_limit(4096).await;
+            sender.abort();
+            if res.is_ok() {
+                return Err("B22/AP-01: tampered HAP ciphertext/tag passed decrypt!".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,7 +1189,7 @@ mod tests {
         let (client, mut server) = connect_pair().await;
         let mut wire = Wire::from_stream(client).unwrap();
         let key = [0x42u8; 32];
-        wire.encrypt(key, key).unwrap();
+        wire.encrypt(ZeroizingKey(key), ZeroizingKey(key)).unwrap();
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
         let plain = b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 5\r\n\r\nhelloRTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Length: 3\r\n\r\nbye";
@@ -1066,7 +1228,7 @@ mod tests {
         let (client, mut server) = connect_pair().await;
         let mut wire = Wire::from_stream(client).unwrap();
         let key = [0x11u8; 32];
-        wire.encrypt(key, key).unwrap();
+        wire.encrypt(ZeroizingKey(key), ZeroizingKey(key)).unwrap();
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
 
         let len_bytes = 1u16.to_le_bytes();
@@ -1103,7 +1265,7 @@ mod tests {
         let (client, mut server) = connect_pair().await;
         let mut writer = Wire::from_stream(client).unwrap();
         let key = [0x5Au8; 32];
-        writer.encrypt(key, key).unwrap();
+        writer.encrypt(ZeroizingKey(key), ZeroizingKey(key)).unwrap();
 
         let head = b"GET_PARAMETER rtsp://127.0.0.1/1 RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 8\r\n\r\n";
         let body = b"volume\r\n";
@@ -1126,8 +1288,8 @@ mod tests {
         let (c2, s2) = connect_pair().await;
         let mut w2 = Wire::from_stream(c2).unwrap();
         let mut r2 = Wire::from_stream(s2).unwrap();
-        w2.encrypt(key, key).unwrap();
-        r2.encrypt(key, key).unwrap();
+        w2.encrypt(ZeroizingKey(key), ZeroizingKey(key)).unwrap();
+        r2.encrypt(ZeroizingKey(key), ZeroizingKey(key)).unwrap();
 
         let big_body: Vec<u8> = (0..2500).map(|i| (i % 251) as u8).collect();
         let big_head = format!(
@@ -1255,5 +1417,60 @@ mod tests {
         let n = s3.read(&mut out).await.unwrap();
         let text = String::from_utf8_lossy(&out[..n]);
         assert!(!text.contains("CSeq:"), "non-digit CSeq must not be echoed: {text}");
+    }
+
+    #[tokio::test]
+    async fn ap08b_exact_16kib_header_without_terminator_rejects_immediately() {
+        let (client, mut server) = connect_pair().await;
+        let mut wire = Wire::from_stream(client).unwrap();
+        let payload = vec![b'A'; MAX_HEADER_BYTES];
+        server.write_all(&payload).await.unwrap();
+        // Keep `server` open (no EOF, no byte 16385): must reject immediately without stalling.
+        let res = tokio::time::timeout(Duration::from_millis(300), wire.read_message())
+            .await
+            .expect("must not stall waiting for another read at 16 KiB");
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn ap09_strict_start_line_header_names_content_length_and_cseq() {
+        for raw in [
+            "\r\n\r\n",
+            "   \r\n\r\n",
+            "RTSP/1.0 200 OK\r\n   : val\r\n\r\n",
+            "RTSP/1.0 200 OK\r\nContent-Length : 0\r\n\r\n",
+            "RTSP/1.0 200 OK\r\nContent-Length: +4\r\n\r\n1234",
+            "RTSP/1.0 200 OK\r\nContent-Length: -0\r\n\r\n",
+            "RTSP/1.0 200 OK\r\nBad Header: 1\r\n\r\n",
+        ] {
+            let (client, mut server) = connect_pair().await;
+            let mut wire = Wire::from_stream(client).unwrap();
+            server.write_all(raw.as_bytes()).await.unwrap();
+            let err = wire.read_message_with_limit(0).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "raw={raw:?}");
+        }
+
+        // RTSP reply omitting CSeq must be rejected.
+        let (client, mut server) = connect_pair().await;
+        let rtsp = Rtsp::new(Wire::from_stream(client).unwrap());
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = server.read(&mut buf).await;
+            server
+                .write_all(b"RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let err = rtsp
+            .send("OPTIONS", None, None, None, &[], true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        srv.await.unwrap();
+
+        // CSeq increment wraps from u32::MAX -> 1 without panic or 0.
+        assert_eq!(next_cseq(0), 1);
+        assert_eq!(next_cseq(u32::MAX - 1), u32::MAX);
+        assert_eq!(next_cseq(u32::MAX), 1);
     }
 }

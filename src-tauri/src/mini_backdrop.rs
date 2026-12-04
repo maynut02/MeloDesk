@@ -60,6 +60,51 @@ mod imp {
     const QUEUE_OFFSET_LOGICAL: f32 = 8.0;
     const QUEUE_SCALE_CLOSED: f32 = 0.975;
 
+    macro_rules! impl_single_source_d2d1_effect {
+        ($impl_ty:ident, $clsid:expr, $prop_count:expr, |$self:ident, $idx:ident| $get_prop:block) => {
+            impl IGraphicsEffectSource_Impl for $impl_ty {}
+
+            impl IGraphicsEffect_Impl for $impl_ty {
+                fn Name(&self) -> windows_core::Result<HSTRING> {
+                    Ok(self.name.clone())
+                }
+                fn SetName(&self, _name: &HSTRING) -> windows_core::Result<()> {
+                    Ok(())
+                }
+            }
+
+            impl IGraphicsEffectD2D1Interop_Impl for $impl_ty {
+                fn GetEffectId(&self) -> windows_core::Result<GUID> {
+                    Ok($clsid)
+                }
+                fn GetNamedPropertyMapping(
+                    &self,
+                    _name: &PCWSTR,
+                    _index: *mut u32,
+                    _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+                ) -> windows_core::Result<()> {
+                    Err(E_INVALIDARG.into())
+                }
+                fn GetPropertyCount(&self) -> windows_core::Result<u32> {
+                    Ok($prop_count)
+                }
+                fn GetProperty(&$self, $idx: u32) -> windows_core::Result<IPropertyValue> {
+                    $get_prop
+                }
+                fn GetSource(&self, index: u32) -> windows_core::Result<IGraphicsEffectSource> {
+                    if index == 0 {
+                        Ok(self.source.clone())
+                    } else {
+                        Err(E_INVALIDARG.into())
+                    }
+                }
+                fn GetSourceCount(&self) -> windows_core::Result<u32> {
+                    Ok(1)
+                }
+            }
+        };
+    }
+
     #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
     struct GaussianBlurEffect {
         name: HSTRING,
@@ -67,61 +112,18 @@ mod imp {
         std_dev: f32,
     }
 
-    impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
-
-    impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
-        fn Name(&self) -> windows_core::Result<HSTRING> {
-            Ok(self.name.clone())
-        }
-
-        fn SetName(&self, _name: &HSTRING) -> windows_core::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
-        fn GetEffectId(&self) -> windows_core::Result<GUID> {
-            Ok(CLSID_D2D1GaussianBlur)
-        }
-
-        fn GetNamedPropertyMapping(
-            &self,
-            _name: &PCWSTR,
-            _index: *mut u32,
-            _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
-        ) -> windows_core::Result<()> {
-            Err(E_INVALIDARG.into())
-        }
-
-        fn GetPropertyCount(&self) -> windows_core::Result<u32> {
-            Ok(3)
-        }
-
-        fn GetProperty(&self, index: u32) -> windows_core::Result<IPropertyValue> {
-            let val = match index {
-                // D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION = 0
-                0 => PropertyValue::CreateSingle(self.std_dev)?,
-                // D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION = 1
-                1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32)?,
-                // D2D1_GAUSSIANBLUR_PROP_BORDER_MODE = 2
-                2 => PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD.0 as u32)?,
-                _ => return Err(E_INVALIDARG.into()),
-            };
-            val.cast()
-        }
-
-        fn GetSource(&self, index: u32) -> windows_core::Result<IGraphicsEffectSource> {
-            if index == 0 {
-                Ok(self.source.clone())
-            } else {
-                Err(E_INVALIDARG.into())
-            }
-        }
-
-        fn GetSourceCount(&self) -> windows_core::Result<u32> {
-            Ok(1)
-        }
-    }
+    impl_single_source_d2d1_effect!(GaussianBlurEffect_Impl, CLSID_D2D1GaussianBlur, 3, |self, index| {
+        let val = match index {
+            // D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION = 0
+            0 => PropertyValue::CreateSingle(self.std_dev)?,
+            // D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION = 1
+            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32)?,
+            // D2D1_GAUSSIANBLUR_PROP_BORDER_MODE = 2
+            2 => PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD.0 as u32)?,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        val.cast()
+    });
 
     #[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
     struct SaturationEffect {
@@ -130,57 +132,14 @@ mod imp {
         saturation: f32,
     }
 
-    impl IGraphicsEffectSource_Impl for SaturationEffect_Impl {}
-
-    impl IGraphicsEffect_Impl for SaturationEffect_Impl {
-        fn Name(&self) -> windows_core::Result<HSTRING> {
-            Ok(self.name.clone())
-        }
-
-        fn SetName(&self, _name: &HSTRING) -> windows_core::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
-        fn GetEffectId(&self) -> windows_core::Result<GUID> {
-            Ok(CLSID_D2D1Saturation)
-        }
-
-        fn GetNamedPropertyMapping(
-            &self,
-            _name: &PCWSTR,
-            _index: *mut u32,
-            _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
-        ) -> windows_core::Result<()> {
+    impl_single_source_d2d1_effect!(SaturationEffect_Impl, CLSID_D2D1Saturation, 1, |self, index| {
+        if index == 0 {
+            // D2D1_SATURATION_PROP_SATURATION = 0
+            PropertyValue::CreateSingle(self.saturation)?.cast()
+        } else {
             Err(E_INVALIDARG.into())
         }
-
-        fn GetPropertyCount(&self) -> windows_core::Result<u32> {
-            Ok(1)
-        }
-
-        fn GetProperty(&self, index: u32) -> windows_core::Result<IPropertyValue> {
-            if index == 0 {
-                // D2D1_SATURATION_PROP_SATURATION = 0
-                PropertyValue::CreateSingle(self.saturation)?.cast()
-            } else {
-                Err(E_INVALIDARG.into())
-            }
-        }
-
-        fn GetSource(&self, index: u32) -> windows_core::Result<IGraphicsEffectSource> {
-            if index == 0 {
-                Ok(self.source.clone())
-            } else {
-                Err(E_INVALIDARG.into())
-            }
-        }
-
-        fn GetSourceCount(&self) -> windows_core::Result<u32> {
-            Ok(1)
-        }
-    }
+    });
 
     struct SharedCompositor {
         opacity_prop: HSTRING,
@@ -219,19 +178,20 @@ mod imp {
 
     impl Drop for SharedCompositor {
         fn drop(&mut self) {
-            if let Some(ref anim) = self.fade_in_anim {
+            for anim in [&self.fade_in_anim, &self.fade_out_anim]
+                .into_iter()
+                .flatten()
+            {
                 let _ = anim.Close();
             }
-            if let Some(ref anim) = self.fade_out_anim {
-                let _ = anim.Close();
-            }
-            if let Some(ref anim) = self.scale_in_anim {
-                let _ = anim.Close();
-            }
-            if let Some(ref anim) = self.scale_out_anim {
-                let _ = anim.Close();
-            }
-            if let Some(ref anim) = self.offset_in_anim {
+            for anim in [
+                &self.scale_in_anim,
+                &self.scale_out_anim,
+                &self.offset_in_anim,
+            ]
+            .into_iter()
+            .flatten()
+            {
                 let _ = anim.Close();
             }
             if let Some(ref ease) = self.ease {
@@ -243,30 +203,65 @@ mod imp {
         }
     }
 
-    struct PillBackdrop {
-        pill_geo: CompositionRoundedRectangleGeometry,
-        pill_clip: CompositionGeometricClip,
-        pill_visual: SpriteVisual,
+    struct BackdropVisualCore {
+        geo: CompositionRoundedRectangleGeometry,
+        clip: CompositionGeometricClip,
+        visual: SpriteVisual,
         root: ContainerVisual,
         target: DesktopWindowTarget,
-        last_scale: f32,
-        last_pill_w_px: f32,
     }
 
-    impl Drop for PillBackdrop {
+    impl BackdropVisualCore {
+        fn create(
+            compositor: &Compositor,
+            effect_brush: &CompositionEffectBrush,
+            hwnd: HWND,
+            configure: impl FnOnce(&ContainerVisual, &SpriteVisual) -> windows_core::Result<()>,
+        ) -> windows_core::Result<Self> {
+            enable_host_backdrop_brush(hwnd)?;
+            let interop: ICompositorDesktopInterop = compositor.cast()?;
+            // `isTopmost = false` places the blurred backdrop visual strictly underneath the
+            // WebView2 child HWND (`Chrome_WidgetWin_0`), so CSS tint, text, and shadows paint on top.
+            let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false)? };
+            let root = compositor.CreateContainerVisual()?;
+            let visual = compositor.CreateSpriteVisual()?;
+            visual.SetBrush(effect_brush)?;
+            let geo = compositor.CreateRoundedRectangleGeometry()?;
+            let clip = compositor.CreateGeometricClipWithGeometry(&geo)?;
+            visual.SetClip(&clip)?;
+            configure(&root, &visual)?;
+            root.Children()?.InsertAtTop(&visual)?;
+            target.SetRoot(&root)?;
+            Ok(Self {
+                geo,
+                clip,
+                visual,
+                root,
+                target,
+            })
+        }
+    }
+
+    impl Drop for BackdropVisualCore {
         fn drop(&mut self) {
-            let _ = self.pill_visual.SetClip(None);
-            let _ = self.pill_visual.SetBrush(None);
+            let _ = self.visual.SetClip(None);
+            let _ = self.visual.SetBrush(None);
             if let Ok(children) = self.root.Children() {
                 let _ = children.RemoveAll();
             }
             let _ = self.target.SetRoot(None);
-            let _ = self.pill_clip.Close();
-            let _ = self.pill_geo.Close();
-            let _ = self.pill_visual.Close();
+            let _ = self.clip.Close();
+            let _ = self.geo.Close();
+            let _ = self.visual.Close();
             let _ = self.root.Close();
             let _ = self.target.Close();
         }
+    }
+
+    struct PillBackdrop {
+        core: BackdropVisualCore,
+        last_scale: f32,
+        last_pill_w_px: f32,
     }
 
     struct QueueBackdrop {
@@ -275,11 +270,7 @@ mod imp {
         scale_prop: HSTRING,
         offset_out_anim: Option<Vector3KeyFrameAnimation>,
         offset_out_key: Option<(u32, bool)>,
-        queue_geo: CompositionRoundedRectangleGeometry,
-        queue_clip: CompositionGeometricClip,
-        queue_visual: SpriteVisual,
-        root: ContainerVisual,
-        target: DesktopWindowTarget,
+        core: BackdropVisualCore,
         last_scale: f32,
         last_pill_w_px: f32,
         last_queue_h_px: f32,
@@ -290,23 +281,10 @@ mod imp {
 
     impl Drop for QueueBackdrop {
         fn drop(&mut self) {
-            let _ = self.root.StopAnimation(&self.offset_prop);
-            let _ = self.queue_visual.StopAnimation(&self.opacity_prop);
-            let _ = self.queue_visual.StopAnimation(&self.scale_prop);
-            let _ = self.queue_visual.SetClip(None);
-            let _ = self.queue_visual.SetBrush(None);
-            if let Ok(children) = self.root.Children() {
-                let _ = children.RemoveAll();
-            }
-            let _ = self.target.SetRoot(None);
+            self.stop_animations();
             if let Some(ref anim) = self.offset_out_anim {
                 let _ = anim.Close();
             }
-            let _ = self.queue_clip.Close();
-            let _ = self.queue_geo.Close();
-            let _ = self.queue_visual.Close();
-            let _ = self.root.Close();
-            let _ = self.target.Close();
         }
     }
 
@@ -322,6 +300,7 @@ mod imp {
         static DISPATCHER_QUEUE: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
         static ACTIVE_BACKDROP: RefCell<Option<BackdropRuntime>> = const { RefCell::new(None) };
         static BACKDROP_EPOCH: Cell<u64> = const { Cell::new(0) };
+        static QUEUE_EPOCH: Cell<u64> = const { Cell::new(0) };
     }
 
     fn ensure_dispatcher_queue() {
@@ -350,11 +329,15 @@ mod imp {
 
     fn with_active_backdrop_mut<R>(f: impl FnOnce(&mut BackdropRuntime) -> R) -> Option<R> {
         let epoch = BACKDROP_EPOCH.with(Cell::get);
+        let q_epoch = QUEUE_EPOCH.with(Cell::get);
         let mut rt = ACTIVE_BACKDROP.with(|slot| {
             slot.try_borrow_mut().ok().and_then(|mut g| g.take())
         })?;
         let res = f(&mut rt);
         if BACKDROP_EPOCH.with(Cell::get) == epoch {
+            if QUEUE_EPOCH.with(Cell::get) != q_epoch {
+                drop(rt.queue.take());
+            }
             let mut pending = Some(rt);
             let discard = ACTIVE_BACKDROP.with(|slot| {
                 slot.try_borrow_mut().ok().and_then(|mut g| {
@@ -386,24 +369,22 @@ mod imp {
         }
     }
 
-    fn create_scalar_anim(
-        compositor: &Compositor,
-        ease: Option<&CubicBezierEasingFunction>,
-        dur_ms: i64,
-        target: f32,
-    ) -> Option<ScalarKeyFrameAnimation> {
-        let anim = compositor.CreateScalarKeyFrameAnimation().ok()?;
-        anim.SetDuration(TimeSpan {
-            Duration: dur_ms * TICKS_PER_MS,
-        })
-        .ok()?;
-        if let Some(ease) = ease {
-            anim.InsertKeyFrameWithEasingFunction(1.0, target, ease)
-                .ok()?;
-        } else {
-            anim.InsertKeyFrame(1.0, target).ok()?;
-        }
-        Some(anim)
+    macro_rules! create_kf_anim {
+        ($compositor:expr, $ctor:ident, $ease:expr, $dur_ms:expr, $target:expr) => {{
+            (|| -> windows_core::Result<_> {
+                let anim = $compositor.$ctor()?;
+                anim.SetDuration(TimeSpan {
+                    Duration: $dur_ms * TICKS_PER_MS,
+                })?;
+                if let Some(ease) = $ease {
+                    anim.InsertKeyFrameWithEasingFunction(1.0, $target, ease)?;
+                } else {
+                    anim.InsertKeyFrame(1.0, $target)?;
+                }
+                Ok(anim)
+            })()
+            .ok()
+        }};
     }
 
     fn create_vec3_anim(
@@ -412,18 +393,7 @@ mod imp {
         dur_ms: i64,
         target: Vector3,
     ) -> Option<Vector3KeyFrameAnimation> {
-        let anim = compositor.CreateVector3KeyFrameAnimation().ok()?;
-        anim.SetDuration(TimeSpan {
-            Duration: dur_ms * TICKS_PER_MS,
-        })
-        .ok()?;
-        if let Some(ease) = ease {
-            anim.InsertKeyFrameWithEasingFunction(1.0, target, ease)
-                .ok()?;
-        } else {
-            anim.InsertKeyFrame(1.0, target).ok()?;
-        }
-        Some(anim)
+        create_kf_anim!(compositor, CreateVector3KeyFrameAnimation, ease, dur_ms, target)
     }
 
     fn create_shared_compositor() -> windows_core::Result<SharedCompositor> {
@@ -452,10 +422,20 @@ mod imp {
         let ease = compositor
             .CreateCubicBezierEasingFunction(Vector2::new(0.23, 1.0), Vector2::new(0.32, 1.0))
             .ok();
-        let fade_in_anim =
-            create_scalar_anim(&compositor, ease.as_ref(), QUEUE_FADE_IN_MS, 1.0);
-        let fade_out_anim =
-            create_scalar_anim(&compositor, ease.as_ref(), QUEUE_FADE_OUT_MS, 0.0);
+        let fade_in_anim = create_kf_anim!(
+            compositor,
+            CreateScalarKeyFrameAnimation,
+            ease.as_ref(),
+            QUEUE_FADE_IN_MS,
+            1.0
+        );
+        let fade_out_anim = create_kf_anim!(
+            compositor,
+            CreateScalarKeyFrameAnimation,
+            ease.as_ref(),
+            QUEUE_FADE_OUT_MS,
+            0.0
+        );
         let scale_in_anim = create_vec3_anim(
             &compositor,
             ease.as_ref(),
@@ -491,6 +471,68 @@ mod imp {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_rounded_geometry(
+        core: &BackdropVisualCore,
+        last_scale: &mut f32,
+        last_w_px: &mut f32,
+        width_logical: f64,
+        height_logical: f64,
+        pad_x: f64,
+        pad_top: f64,
+        corner_radius_logical: Option<f64>,
+        scale: f64,
+    ) -> (u8, Option<f32>) {
+        let s = crate::suspend::sanitize_scale_f32(scale);
+        let w_logical = if width_logical.is_finite() {
+            width_logical as f32
+        } else {
+            crate::window_mode::MINI_PILL_WIDTH_DEFAULT as f32
+        };
+        let inset = BLUR_INSET_LOGICAL;
+        let w_px = (w_logical - inset * 2.0).max(1.0) * s;
+
+        let scale_changed = s != *last_scale;
+        let width_changed = w_px != *last_w_px;
+        if !scale_changed && !width_changed {
+            return (0, None);
+        }
+
+        let h_px = ((height_logical as f32) - inset * 2.0).max(1.0) * s;
+        let mut writes = 0u8;
+
+        if scale_changed {
+            let x_px = (pad_x as f32 + inset) * s;
+            let y_px = (pad_top as f32 + inset) * s;
+            let r_px = match corner_radius_logical {
+                Some(r) => (r as f32 - inset).max(0.0) * s,
+                None => h_px * 0.5,
+            };
+            let _ = core.visual.SetOffset(Vector3::new(x_px, y_px, 0.0));
+            let _ = core.geo.SetCornerRadius(Vector2::new(r_px, r_px));
+            writes += 2;
+        }
+
+        let _ = core.visual.SetSize(Vector2::new(w_px, h_px));
+        let _ = core.geo.SetSize(Vector2::new(w_px, h_px));
+        writes += 2;
+
+        *last_scale = s;
+        *last_w_px = w_px;
+        (writes, Some(h_px))
+    }
+
+    #[inline]
+    fn start_anim_or<A>(
+        anim: Option<&A>,
+        start: impl FnOnce(&A) -> windows_core::Result<()>,
+        fallback: impl FnOnce(),
+    ) {
+        if anim.is_none_or(|a| start(a).is_err()) {
+            fallback();
+        }
+    }
+
     impl PillBackdrop {
         fn create(
             shared: &SharedCompositor,
@@ -498,31 +540,14 @@ mod imp {
             pill_width_logical: f64,
             scale: f64,
         ) -> windows_core::Result<Self> {
-            enable_host_backdrop_brush(hwnd)?;
-
-            let interop: ICompositorDesktopInterop = shared.compositor.cast()?;
-            // `isTopmost = false` places the blurred backdrop visual strictly underneath the
-            // WebView2 child HWND (`Chrome_WidgetWin_0`), so CSS tint, text, and shadows paint on top.
-            let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false)? };
-            let root = shared.compositor.CreateContainerVisual()?;
-
-            let pill_visual = shared.compositor.CreateSpriteVisual()?;
-            pill_visual.SetBrush(&shared.effect_brush)?;
-            let pill_geo = shared.compositor.CreateRoundedRectangleGeometry()?;
-            let pill_clip = shared
-                .compositor
-                .CreateGeometricClipWithGeometry(&pill_geo)?;
-            pill_visual.SetClip(&pill_clip)?;
-
-            root.Children()?.InsertAtTop(&pill_visual)?;
-            target.SetRoot(&root)?;
-
+            let core = BackdropVisualCore::create(
+                &shared.compositor,
+                &shared.effect_brush,
+                hwnd,
+                |_, _| Ok(()),
+            )?;
             let mut pill = Self {
-                pill_geo,
-                pill_clip,
-                pill_visual,
-                root,
-                target,
+                core,
                 last_scale: 0.0,
                 last_pill_w_px: -1.0,
             };
@@ -531,41 +556,18 @@ mod imp {
         }
 
         fn apply_geometry(&mut self, pill_width_logical: f64, scale: f64) -> u8 {
-            let s = if scale > 0.0 && scale.is_finite() {
-                scale as f32
-            } else {
-                1.0
-            };
-            let inset = BLUR_INSET_LOGICAL;
-            let pill_w = ((pill_width_logical as f32) - inset * 2.0).max(1.0) * s;
-
-            let scale_changed = s != self.last_scale;
-            let width_changed = pill_w != self.last_pill_w_px;
-            if !scale_changed && !width_changed {
-                return 0;
-            }
-
-            let pill_h = ((MINI_PILL_HEIGHT as f32) - inset * 2.0).max(1.0) * s;
-            let mut writes = 0u8;
-
-            if scale_changed {
-                let pill_x = (MINI_PAD_X as f32 + inset) * s;
-                let pill_y = (MINI_PAD_TOP as f32 + inset) * s;
-                let pill_r = pill_h * 0.5;
-                let _ = self
-                    .pill_visual
-                    .SetOffset(Vector3::new(pill_x, pill_y, 0.0));
-                let _ = self.pill_geo.SetCornerRadius(Vector2::new(pill_r, pill_r));
-                writes += 2;
-            }
-
-            let _ = self.pill_visual.SetSize(Vector2::new(pill_w, pill_h));
-            let _ = self.pill_geo.SetSize(Vector2::new(pill_w, pill_h));
-            writes += 2;
-
-            self.last_scale = s;
-            self.last_pill_w_px = pill_w;
-            writes
+            apply_rounded_geometry(
+                &self.core,
+                &mut self.last_scale,
+                &mut self.last_pill_w_px,
+                pill_width_logical,
+                MINI_PILL_HEIGHT,
+                MINI_PAD_X,
+                MINI_PAD_TOP,
+                None,
+                scale,
+            )
+            .0
         }
     }
 
@@ -576,38 +578,24 @@ mod imp {
             pill_width_logical: f64,
             scale: f64,
         ) -> windows_core::Result<Self> {
-            enable_host_backdrop_brush(hwnd)?;
-
-            let interop: ICompositorDesktopInterop = shared.compositor.cast()?;
-            let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false)? };
-            let root = shared.compositor.CreateContainerVisual()?;
-            root.SetOffset(Vector3::new(0.0, 0.0, 0.0))?;
-
-            let queue_visual = shared.compositor.CreateSpriteVisual()?;
-            queue_visual.SetBrush(&shared.effect_brush)?;
-            let queue_geo = shared.compositor.CreateRoundedRectangleGeometry()?;
-            let queue_clip = shared
-                .compositor
-                .CreateGeometricClipWithGeometry(&queue_geo)?;
-            queue_visual.SetClip(&queue_clip)?;
-            queue_visual.SetOpacity(0.0)?;
-            queue_visual.SetScale(Vector3::new(1.0, 1.0, 1.0))?;
-            queue_visual.SetIsVisible(false)?;
-
-            root.Children()?.InsertAtTop(&queue_visual)?;
-            target.SetRoot(&root)?;
-
+            let core = BackdropVisualCore::create(
+                &shared.compositor,
+                &shared.effect_brush,
+                hwnd,
+                |root, visual| {
+                    root.SetOffset(Vector3::new(0.0, 0.0, 0.0))?;
+                    visual.SetOpacity(0.0)?;
+                    visual.SetScale(Vector3::new(1.0, 1.0, 1.0))?;
+                    visual.SetIsVisible(false)
+                },
+            )?;
             let mut queue = Self {
                 opacity_prop: shared.opacity_prop.clone(),
                 offset_prop: shared.offset_prop.clone(),
                 scale_prop: shared.scale_prop.clone(),
                 offset_out_anim: None,
                 offset_out_key: None,
-                queue_geo,
-                queue_clip,
-                queue_visual,
-                root,
-                target,
+                core,
                 last_scale: 0.0,
                 last_pill_w_px: -1.0,
                 last_queue_h_px: 0.0,
@@ -621,7 +609,7 @@ mod imp {
 
         fn sync_center_point(&mut self, side_up: bool) {
             let cp_y = if side_up { self.last_queue_h_px } else { 0.0 };
-            let _ = self.queue_visual.SetCenterPoint(Vector3::new(
+            let _ = self.core.visual.SetCenterPoint(Vector3::new(
                 self.last_pill_w_px * 0.5,
                 cp_y,
                 0.0,
@@ -630,59 +618,40 @@ mod imp {
         }
 
         fn apply_geometry(&mut self, pill_width_logical: f64, scale: f64) -> u8 {
-            let s = if scale > 0.0 && scale.is_finite() {
-                scale as f32
-            } else {
-                1.0
-            };
-            let inset = BLUR_INSET_LOGICAL;
-            let queue_w = ((pill_width_logical as f32) - inset * 2.0).max(1.0) * s;
-
-            let scale_changed = s != self.last_scale;
-            let width_changed = queue_w != self.last_pill_w_px;
-            if !scale_changed && !width_changed {
-                return 0;
+            let (writes, h_px) = apply_rounded_geometry(
+                &self.core,
+                &mut self.last_scale,
+                &mut self.last_pill_w_px,
+                pill_width_logical,
+                MINI_QUEUE_PANEL_HEIGHT,
+                MINI_QUEUE_PAD_X,
+                MINI_QUEUE_PAD_TOP,
+                Some(MINI_QUEUE_CORNER_RADIUS),
+                scale,
+            );
+            if let Some(queue_h) = h_px {
+                self.last_queue_h_px = queue_h;
+                self.sync_center_point(self.last_side_up);
             }
-
-            let queue_h = ((MINI_QUEUE_PANEL_HEIGHT as f32) - inset * 2.0).max(1.0) * s;
-            let mut writes = 0u8;
-
-            if scale_changed {
-                let queue_x = (MINI_QUEUE_PAD_X as f32 + inset) * s;
-                let queue_y = (MINI_QUEUE_PAD_TOP as f32 + inset) * s;
-                let queue_r = (MINI_QUEUE_CORNER_RADIUS as f32 - inset).max(0.0) * s;
-                let _ = self
-                    .queue_visual
-                    .SetOffset(Vector3::new(queue_x, queue_y, 0.0));
-                let _ = self
-                    .queue_geo
-                    .SetCornerRadius(Vector2::new(queue_r, queue_r));
-                writes += 2;
-            }
-
-            let _ = self.queue_visual.SetSize(Vector2::new(queue_w, queue_h));
-            let _ = self.queue_geo.SetSize(Vector2::new(queue_w, queue_h));
-            writes += 2;
-
-            self.last_scale = s;
-            self.last_pill_w_px = queue_w;
-            self.last_queue_h_px = queue_h;
-            self.sync_center_point(self.last_side_up);
             writes
         }
 
         fn stop_animations(&self) {
-            let _ = self.root.StopAnimation(&self.offset_prop);
-            let _ = self.queue_visual.StopAnimation(&self.opacity_prop);
-            let _ = self.queue_visual.StopAnimation(&self.scale_prop);
+            let _ = self.core.root.StopAnimation(&self.offset_prop);
+            let _ = self.core.visual.StopAnimation(&self.opacity_prop);
+            let _ = self.core.visual.StopAnimation(&self.scale_prop);
+        }
+
+        fn set_visual_state(&self, offset_y: f32, scale: f32, opacity: f32, visible: bool) {
+            let _ = self.core.root.SetOffset(Vector3::new(0.0, offset_y, 0.0));
+            let _ = self.core.visual.SetScale(Vector3::new(scale, scale, 1.0));
+            let _ = self.core.visual.SetOpacity(opacity);
+            let _ = self.core.visual.SetIsVisible(visible);
         }
 
         fn hide_immediately(&mut self) {
             self.stop_animations();
-            let _ = self.root.SetOffset(Vector3::new(0.0, 0.0, 0.0));
-            let _ = self.queue_visual.SetScale(Vector3::new(1.0, 1.0, 1.0));
-            let _ = self.queue_visual.SetOpacity(0.0);
-            let _ = self.queue_visual.SetIsVisible(false);
+            self.set_visual_state(0.0, 1.0, 0.0, false);
             self.visible = false;
             self.target_open = false;
         }
@@ -718,79 +687,31 @@ mod imp {
             reduced_motion: bool,
         ) {
             self.sync_center_point(side_up);
-            let s = if self.last_scale > 0.0 {
+            let s = if self.last_scale.is_finite() && (0.25..=16.0).contains(&self.last_scale) {
                 self.last_scale
             } else {
                 1.0
             };
-            let closed_dy = if side_up {
-                QUEUE_OFFSET_LOGICAL * s
-            } else {
-                -QUEUE_OFFSET_LOGICAL * s
-            };
+            let closed_dy = if side_up { QUEUE_OFFSET_LOGICAL * s } else { -QUEUE_OFFSET_LOGICAL * s };
 
             if open {
                 if self.visible && self.target_open {
-                    // Already open (e.g. side flipped during live drag); CenterPoint is updated.
                     return;
                 }
                 if reduced_motion {
                     self.stop_animations();
-                    let _ = self.root.SetOffset(Vector3::new(0.0, 0.0, 0.0));
-                    let _ = self.queue_visual.SetScale(Vector3::new(1.0, 1.0, 1.0));
-                    let _ = self.queue_visual.SetOpacity(1.0);
-                    let _ = self.queue_visual.SetIsVisible(true);
+                    self.set_visual_state(0.0, 1.0, 1.0, true);
                     self.visible = true;
                     self.target_open = true;
                     return;
                 }
-
                 if !self.visible {
-                    // Fresh open from hidden: initialize displaced/scaled/transparent start state
-                    // before starting keyframe 1.0 animations so GPU motion matches CSS 1:1.
                     self.stop_animations();
-                    let _ = self.root.SetOffset(Vector3::new(0.0, closed_dy, 0.0));
-                    let _ = self.queue_visual.SetScale(Vector3::new(
-                        QUEUE_SCALE_CLOSED,
-                        QUEUE_SCALE_CLOSED,
-                        1.0,
-                    ));
-                    let _ = self.queue_visual.SetOpacity(0.0);
-                    let _ = self.queue_visual.SetIsVisible(true);
+                    self.set_visual_state(closed_dy, QUEUE_SCALE_CLOSED, 0.0, true);
                 }
-
-                if let Some(ref anim) = shared.fade_in_anim {
-                    if self
-                        .queue_visual
-                        .StartAnimation(&self.opacity_prop, anim)
-                        .is_err()
-                    {
-                        let _ = self.queue_visual.SetOpacity(1.0);
-                    }
-                } else {
-                    let _ = self.queue_visual.SetOpacity(1.0);
-                }
-
-                if let Some(ref anim) = shared.scale_in_anim {
-                    if self
-                        .queue_visual
-                        .StartAnimation(&self.scale_prop, anim)
-                        .is_err()
-                    {
-                        let _ = self.queue_visual.SetScale(Vector3::new(1.0, 1.0, 1.0));
-                    }
-                } else {
-                    let _ = self.queue_visual.SetScale(Vector3::new(1.0, 1.0, 1.0));
-                }
-
-                if let Some(ref anim) = shared.offset_in_anim {
-                    if self.root.StartAnimation(&self.offset_prop, anim).is_err() {
-                        let _ = self.root.SetOffset(Vector3::new(0.0, 0.0, 0.0));
-                    }
-                } else {
-                    let _ = self.root.SetOffset(Vector3::new(0.0, 0.0, 0.0));
-                }
-
+                start_anim_or(shared.fade_in_anim.as_ref(), |a| self.core.visual.StartAnimation(&self.opacity_prop, a), || { let _ = self.core.visual.SetOpacity(1.0); });
+                start_anim_or(shared.scale_in_anim.as_ref(), |a| self.core.visual.StartAnimation(&self.scale_prop, a), || { let _ = self.core.visual.SetScale(Vector3::new(1.0, 1.0, 1.0)); });
+                start_anim_or(shared.offset_in_anim.as_ref(), |a| self.core.root.StartAnimation(&self.offset_prop, a), || { let _ = self.core.root.SetOffset(Vector3::new(0.0, 0.0, 0.0)); });
                 self.visible = true;
                 self.target_open = true;
             } else {
@@ -805,49 +726,10 @@ mod imp {
                 if !self.target_open {
                     return;
                 }
-
                 self.ensure_offset_out_anim(shared, s, side_up, closed_dy);
-
-                if let Some(ref anim) = shared.fade_out_anim {
-                    if self
-                        .queue_visual
-                        .StartAnimation(&self.opacity_prop, anim)
-                        .is_err()
-                    {
-                        let _ = self.queue_visual.SetOpacity(0.0);
-                    }
-                } else {
-                    let _ = self.queue_visual.SetOpacity(0.0);
-                }
-
-                if let Some(ref anim) = shared.scale_out_anim {
-                    if self
-                        .queue_visual
-                        .StartAnimation(&self.scale_prop, anim)
-                        .is_err()
-                    {
-                        let _ = self.queue_visual.SetScale(Vector3::new(
-                            QUEUE_SCALE_CLOSED,
-                            QUEUE_SCALE_CLOSED,
-                            1.0,
-                        ));
-                    }
-                } else {
-                    let _ = self.queue_visual.SetScale(Vector3::new(
-                        QUEUE_SCALE_CLOSED,
-                        QUEUE_SCALE_CLOSED,
-                        1.0,
-                    ));
-                }
-
-                if let Some(ref anim) = self.offset_out_anim {
-                    if self.root.StartAnimation(&self.offset_prop, anim).is_err() {
-                        let _ = self.root.SetOffset(Vector3::new(0.0, closed_dy, 0.0));
-                    }
-                } else {
-                    let _ = self.root.SetOffset(Vector3::new(0.0, closed_dy, 0.0));
-                }
-
+                start_anim_or(shared.fade_out_anim.as_ref(), |a| self.core.visual.StartAnimation(&self.opacity_prop, a), || { let _ = self.core.visual.SetOpacity(0.0); });
+                start_anim_or(shared.scale_out_anim.as_ref(), |a| self.core.visual.StartAnimation(&self.scale_prop, a), || { let _ = self.core.visual.SetScale(Vector3::new(QUEUE_SCALE_CLOSED, QUEUE_SCALE_CLOSED, 1.0)); });
+                start_anim_or(self.offset_out_anim.as_ref(), |a| self.core.root.StartAnimation(&self.offset_prop, a), || { let _ = self.core.root.SetOffset(Vector3::new(0.0, closed_dy, 0.0)); });
                 self.target_open = false;
             }
         }
@@ -896,6 +778,7 @@ mod imp {
         // Drop any previous queue target outside any RefCell borrow so DWM never sees two targets for the same HWND.
         detach_queue_on_ui_thread();
         let mut epoch = BACKDROP_EPOCH.with(Cell::get);
+        let q_epoch = QUEUE_EPOCH.with(Cell::get);
         let inputs = match ACTIVE_BACKDROP.with(|slot| {
             slot.try_borrow()
                 .ok()
@@ -922,7 +805,9 @@ mod imp {
                     };
                     if let Some(ref existing) = *guard {
                         (Some(existing.shared.queue_inputs()), pending.take())
-                    } else if BACKDROP_EPOCH.with(Cell::get) == epoch {
+                    } else if BACKDROP_EPOCH.with(Cell::get) == epoch
+                        && QUEUE_EPOCH.with(Cell::get) == q_epoch
+                    {
                         *guard = pending.take();
                         (Some(inputs), None)
                     } else {
@@ -932,6 +817,9 @@ mod imp {
                 drop(pending);
                 drop(discard);
                 epoch = BACKDROP_EPOCH.with(Cell::get);
+                if QUEUE_EPOCH.with(Cell::get) != q_epoch {
+                    return false;
+                }
                 let Some(inputs) = installed_inputs else {
                     return false;
                 };
@@ -941,7 +829,9 @@ mod imp {
 
         match QueueBackdrop::create(&inputs, hwnd, pill_width_logical, scale) {
             Ok(queue) => {
-                if BACKDROP_EPOCH.with(Cell::get) != epoch {
+                if BACKDROP_EPOCH.with(Cell::get) != epoch
+                    || QUEUE_EPOCH.with(Cell::get) != q_epoch
+                {
                     drop(queue);
                     return false;
                 }
@@ -970,12 +860,10 @@ mod imp {
     /// Updates `mini-player` pill backdrop geometry inline if the calling thread owns the runtime.
     pub fn try_update_pill_on_current_thread(pill_width_logical: f64, scale: f64) -> bool {
         with_active_backdrop_mut(|rt| {
-            if let Some(ref mut pill) = rt.pill {
-                pill.apply_geometry(pill_width_logical, scale);
+            rt.pill.as_mut().is_some_and(|p| {
+                p.apply_geometry(pill_width_logical, scale);
                 true
-            } else {
-                false
-            }
+            })
         })
         .unwrap_or(false)
     }
@@ -987,12 +875,10 @@ mod imp {
     /// Updates `mini-queue` card backdrop geometry inline if the calling thread owns the runtime.
     pub fn try_update_queue_on_current_thread(pill_width_logical: f64, scale: f64) -> bool {
         with_active_backdrop_mut(|rt| {
-            if let Some(ref mut queue) = rt.queue {
-                queue.apply_geometry(pill_width_logical, scale);
+            rt.queue.as_mut().is_some_and(|q| {
+                q.apply_geometry(pill_width_logical, scale);
                 true
-            } else {
-                false
-            }
+            })
         })
         .unwrap_or(false)
     }
@@ -1004,16 +890,15 @@ mod imp {
     /// Updates BOTH `pill` and `queue` targets in one UI-thread pass (used during atomic resize).
     pub fn try_update_both_on_current_thread(pill_width_logical: f64, scale: f64) -> bool {
         with_active_backdrop_mut(|rt| {
-            let mut handled = false;
-            if let Some(ref mut pill) = rt.pill {
-                pill.apply_geometry(pill_width_logical, scale);
-                handled = true;
-            }
-            if let Some(ref mut queue) = rt.queue {
-                queue.apply_geometry(pill_width_logical, scale);
-                handled = true;
-            }
-            handled
+            let p = rt.pill.as_mut().is_some_and(|p| {
+                p.apply_geometry(pill_width_logical, scale);
+                true
+            });
+            let q = rt.queue.as_mut().is_some_and(|q| {
+                q.apply_geometry(pill_width_logical, scale);
+                true
+            });
+            p || q
         })
         .unwrap_or(false)
     }
@@ -1050,6 +935,7 @@ mod imp {
 
     /// Detaches and closes ONLY `mini-queue`'s `DesktopWindowTarget`, keeping `mini-player` intact.
     pub fn detach_queue_on_ui_thread() {
+        QUEUE_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
         let prev = ACTIVE_BACKDROP.with(|slot| {
             slot.try_borrow_mut()
                 .ok()
@@ -1062,10 +948,21 @@ mod imp {
     /// deterministic reverse order.
     pub fn detach_all_on_ui_thread() {
         BACKDROP_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+        QUEUE_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
         let prev = ACTIVE_BACKDROP.with(|slot| {
             slot.try_borrow_mut().ok().and_then(|mut guard| guard.take())
         });
         drop(prev);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_epoch_for_test() -> u64 {
+        QUEUE_EPOCH.with(Cell::get)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdrop_epoch_for_test() -> u64 {
+        BACKDROP_EPOCH.with(Cell::get)
     }
 
     #[cfg(test)]
@@ -1116,12 +1013,18 @@ mod imp {
                     let queue = rt.queue.as_mut().unwrap();
                     assert!(!queue.visible);
                     assert!(!queue.target_open);
-                    assert!(!queue.queue_visual.IsVisible().unwrap());
-                    assert_eq!(queue.queue_visual.Opacity().unwrap(), 0.0);
+                    assert!(!queue.core.visual.IsVisible().unwrap());
+                    assert_eq!(queue.core.visual.Opacity().unwrap(), 0.0);
 
                     // Exact duplicate geometry updates must be zero-write no-ops on BOTH targets.
                     assert_eq!(pill.apply_geometry(520.0, 1.25), 0);
                     assert_eq!(queue.apply_geometry(520.0, 1.25), 0);
+
+                    // BE-15: subnormal / extreme scales fall back cleanly to 1.0 without 0 or Inf!
+                    assert_eq!(pill.apply_geometry(520.0, 1e-45), 4);
+                    assert_eq!(pill.last_scale, 1.0);
+                    assert_eq!(pill.apply_geometry(520.0, 1e300), 0);
+                    assert_eq!(pill.apply_geometry(520.0, 1.25), 4);
 
                     // Width-only resize writes only sizes (2 COM writes each, skipping offsets & radii).
                     assert_eq!(pill.apply_geometry(600.0, 1.25), 2);
@@ -1140,7 +1043,7 @@ mod imp {
                     assert!(queue.visible);
                     assert!(queue.target_open);
                     assert!(!queue.last_side_up);
-                    let cp_down = queue.queue_visual.CenterPoint().unwrap();
+                    let cp_down = queue.core.visual.CenterPoint().unwrap();
                     assert!((cp_down.X - expected_w * 0.5).abs() < 0.01);
                     assert_eq!(cp_down.Y, 0.0);
 
@@ -1158,7 +1061,7 @@ mod imp {
                     assert!(queue.visible);
                     assert!(queue.target_open);
                     assert!(queue.last_side_up);
-                    let cp_up = queue.queue_visual.CenterPoint().unwrap();
+                    let cp_up = queue.core.visual.CenterPoint().unwrap();
                     assert!((cp_up.X - expected_w * 0.5).abs() < 0.01);
                     assert!((cp_up.Y - expected_h).abs() < 0.01);
 
@@ -1169,26 +1072,26 @@ mod imp {
                     queue.hide_immediately();
                     assert!(!queue.visible);
                     assert!(!queue.target_open);
-                    assert!(!queue.queue_visual.IsVisible().unwrap());
-                    assert_eq!(queue.queue_visual.Opacity().unwrap(), 0.0);
+                    assert!(!queue.core.visual.IsVisible().unwrap());
+                    assert_eq!(queue.core.visual.Opacity().unwrap(), 0.0);
 
                     // Fresh open Up with reduced_motion snaps straight to Opacity=1, Scale=(1,1,1), Offset=(0,0,0).
                     queue.animate(&rt.shared, true, true, true);
                     assert!(queue.visible);
                     assert!(queue.target_open);
-                    assert!(queue.queue_visual.IsVisible().unwrap());
-                    assert_eq!(queue.queue_visual.Opacity().unwrap(), 1.0);
+                    assert!(queue.core.visual.IsVisible().unwrap());
+                    assert_eq!(queue.core.visual.Opacity().unwrap(), 1.0);
                     assert_eq!(
-                        queue.queue_visual.Scale().unwrap(),
+                        queue.core.visual.Scale().unwrap(),
                         Vector3::new(1.0, 1.0, 1.0)
                     );
-                    assert_eq!(queue.root.Offset().unwrap(), Vector3::new(0.0, 0.0, 0.0));
+                    assert_eq!(queue.core.root.Offset().unwrap(), Vector3::new(0.0, 0.0, 0.0));
 
                     // Close with reduced_motion snaps immediately hidden.
                     queue.animate(&rt.shared, false, true, true);
                     assert!(!queue.visible);
                     assert!(!queue.target_open);
-                    assert!(!queue.queue_visual.IsVisible().unwrap());
+                    assert!(!queue.core.visual.IsVisible().unwrap());
                 });
 
                 // Toggle WS_EX_LAYERED | WS_EX_TRANSPARENT click-through on BOTH HWNDs while attached.
@@ -1239,3 +1142,6 @@ pub use imp::{
     set_queue_side_on_ui_thread, try_update_both_on_current_thread,
     try_update_queue_on_current_thread, update_pill_on_ui_thread, update_queue_on_ui_thread,
 };
+
+#[cfg(all(windows, test))]
+pub(crate) use imp::{backdrop_epoch_for_test, queue_epoch_for_test};

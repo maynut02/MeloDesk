@@ -1,8 +1,14 @@
 use crate::account::extract_sapisid;
 use crate::audio::cipher;
-use crate::audio::http_source::{format_range_header, parse_content_range, CHUNK_SIZE};
+use crate::audio::http_source::{
+    format_range_header, parse_content_range, validate_206_range_span, CHUNK_SIZE,
+};
 use crate::audio::tracking::{write_sapisidhash_scheme, PlaybackTracking};
-use crate::audio::{app_local_data_dir, is_allowed_stream_url, lock_unpoison, zeroize_bytes};
+use crate::audio::{
+    app_local_data_dir, is_allowed_stream_url, lock_unpoison, parse_probe_headers,
+    race_with_cancel, read_response_into_bounded, wait_atomic_cancel, zeroize_bytes,
+    StreamBodyError,
+};
 use crate::models::{is_video_id, AudioQuality};
 use rand::RngCore;
 use regex::Regex;
@@ -508,30 +514,6 @@ fn build_client_context(profile: &InnerTubeClientProfile, visitor_data: Option<&
     json!({ "client": client })
 }
 
-async fn race_with_cancel<F, T>(fut: F, cancel: &AtomicBool) -> Option<T>
-where
-    F: std::future::Future<Output = T>,
-{
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    tokio::pin!(fut);
-    let period = Duration::from_millis(40);
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            biased;
-            res = &mut fut => return Some(res),
-            _ = interval.tick() => {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-            }
-        }
-    }
-}
-
 async fn get_visitor_data(http: &reqwest::Client, cancel: &AtomicBool) -> Option<String> {
     if cancel.load(Ordering::Relaxed) {
         return None;
@@ -914,22 +896,6 @@ fn secondary_probe_ranges(total: u64) -> Vec<(u64, u64)> {
     }
 }
 
-fn parse_probe_headers(headers: &[(String, String)]) -> Vec<(HeaderName, HeaderValue)> {
-    let mut parsed = Vec::with_capacity(headers.len());
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("range") || k.eq_ignore_ascii_case("accept-encoding") {
-            continue;
-        }
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            parsed.push((name, val));
-        }
-    }
-    parsed
-}
-
 #[derive(Debug, Clone)]
 struct ProbedStream {
     content_length: Option<u64>,
@@ -940,6 +906,24 @@ struct ProbedStream {
 enum ProbeFail {
     Rejected,
     Cancelled,
+}
+
+fn build_range_request(
+    http: &reqwest::Client,
+    url: &str,
+    headers: &[(HeaderName, HeaderValue)],
+    start: u64,
+    end: u64,
+    timeout_secs: u64,
+) -> reqwest::RequestBuilder {
+    let mut req = http
+        .get(url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .header(RANGE, format_range_header(start, end));
+    for (name, val) in headers {
+        req = req.header(name.clone(), val.clone());
+    }
+    req
 }
 
 async fn probe_byte_range(
@@ -957,16 +941,8 @@ async fn probe_byte_range(
         if cancel.load(Ordering::Relaxed) {
             return Err(ProbeFail::Cancelled);
         }
-        let mut req = http
-            .get(url)
-            .timeout(Duration::from_secs(timeout_secs))
-            .header(RANGE, format_range_header(start, end));
-
-        for (name, val) in headers {
-            req = req.header(name.clone(), val.clone());
-        }
-
-        let mut resp = match race_with_cancel(req.send(), cancel).await {
+        let req = build_range_request(http, url, headers, start, end, timeout_secs);
+        let resp = match race_with_cancel(req.send(), cancel).await {
             None => return Err(ProbeFail::Cancelled),
             Some(Ok(r)) => r,
             Some(Err(err)) => {
@@ -1009,18 +985,13 @@ async fn probe_byte_range(
         if status == StatusCode::PARTIAL_CONTENT
             && resp.content_length().is_some_and(|len| len <= 64)
         {
-            let mut drained = 0usize;
-            loop {
-                match race_with_cancel(resp.chunk(), cancel).await {
-                    None => return Err(ProbeFail::Cancelled),
-                    Some(Ok(Some(piece))) => {
-                        drained = drained.saturating_add(piece.len());
-                        if drained > 64 {
-                            return Err(ProbeFail::Rejected);
-                        }
-                    }
-                    Some(Ok(None)) | Some(Err(_)) => break,
-                }
+            let mut drain_buf = Vec::new();
+            match read_response_into_bounded(resp, &mut drain_buf, 64, wait_atomic_cancel(cancel))
+                .await
+            {
+                Ok(()) | Err(StreamBodyError::Network(_)) => {}
+                Err(StreamBodyError::Cancelled) => return Err(ProbeFail::Cancelled),
+                Err(StreamBodyError::TooLarge) => return Err(ProbeFail::Rejected),
             }
         }
         return Ok(total);
@@ -1028,8 +999,9 @@ async fn probe_byte_range(
     Err(ProbeFail::Rejected)
 }
 
-/// Probes byte 0 while pre-warming Chunk 0 (up to 256 KiB) in the same HTTP 206 request so
-/// `HttpRangeMediaSource` starts decoding immediately with zero extra CDN round-trip.
+/// Probes byte 0 while pre-warming a full Chunk 0 (`0..CHUNK_SIZE-1`) in the same HTTP 206 request
+/// so `HttpRangeMediaSource` starts decoding immediately with zero extra CDN round-trip and never
+/// seeds a short non-final Chunk 0 (AD-12 / AD-14).
 async fn fetch_initial_chunk_probe(
     http: &reqwest::Client,
     url: &str,
@@ -1037,25 +1009,15 @@ async fn fetch_initial_chunk_probe(
     known_len: Option<u64>,
     cancel: &AtomicBool,
 ) -> Result<(Option<u64>, Option<Arc<Vec<u8>>>), ProbeFail> {
-    let end = match known_len {
-        Some(total) if total > 0 => (CHUNK_SIZE as u64 - 1).min(total - 1),
-        _ => CHUNK_SIZE as u64 - 1,
-    };
+    // Always probe full 0..(CHUNK_SIZE-1) so a stale/small known_len never causes a truncated Chunk 0.
+    let end = CHUNK_SIZE as u64 - 1;
     const TIMEOUTS_SECS: [u64; 2] = [6, 12];
     for (attempt, &timeout_secs) in TIMEOUTS_SECS.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(ProbeFail::Cancelled);
         }
-        let mut req = http
-            .get(url)
-            .timeout(Duration::from_secs(timeout_secs))
-            .header(RANGE, format_range_header(0, end));
-
-        for (name, val) in headers {
-            req = req.header(name.clone(), val.clone());
-        }
-
-        let mut resp = match race_with_cancel(req.send(), cancel).await {
+        let req = build_range_request(http, url, headers, 0, end, timeout_secs);
+        let resp = match race_with_cancel(req.send(), cancel).await {
             None => return Err(ProbeFail::Cancelled),
             Some(Ok(r)) => r,
             Some(Err(err)) => {
@@ -1090,9 +1052,14 @@ async fn fetch_initial_chunk_probe(
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range)
-            .filter(|info| info.end.is_some() && info.start == 0)
         else {
-            log::debug!("Initial chunk probe rejected: missing or mismatched Content-Range");
+            log::debug!("Initial chunk probe rejected: missing or invalid Content-Range");
+            return Err(ProbeFail::Rejected);
+        };
+        let Some((cr_span, min_expected)) =
+            validate_206_range_span(cr_info, 0, end, known_len, CHUNK_SIZE)
+        else {
+            log::debug!("Initial chunk probe rejected: invalid/mismatched Content-Range span");
             return Err(ProbeFail::Rejected);
         };
         if resp.content_length().is_some_and(|n| n > CHUNK_SIZE as u64) {
@@ -1100,63 +1067,66 @@ async fn fetch_initial_chunk_probe(
             return Err(ProbeFail::Rejected);
         }
         let discovered_total = cr_info.total;
-        let effective_total = discovered_total.or(known_len);
-        let expected_len = effective_total
-            .filter(|&t| t > 0)
-            .map(|total| (end.min(total - 1) + 1) as usize);
         let cap_hint = resp
             .content_length()
             .map(|n| n as usize)
-            .or(expected_len)
-            .unwrap_or(CHUNK_SIZE)
+            .unwrap_or(cr_span)
             .min(CHUNK_SIZE);
         let mut buf = Vec::with_capacity(cap_hint);
-        let mut failed = false;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(ProbeFail::Cancelled);
+        match read_response_into_bounded(resp, &mut buf, CHUNK_SIZE, wait_atomic_cancel(cancel))
+            .await
+        {
+            Ok(()) => {}
+            Err(StreamBodyError::Cancelled) => return Err(ProbeFail::Cancelled),
+            Err(StreamBodyError::TooLarge) => {
+                log::debug!("Initial chunk probe rejected: oversized 206 body (> {CHUNK_SIZE} bytes)");
+                return Err(ProbeFail::Rejected);
             }
-            match race_with_cancel(resp.chunk(), cancel).await {
-                None => return Err(ProbeFail::Cancelled),
-                Some(Ok(Some(piece))) => {
-                    if buf.len().saturating_add(piece.len()) > CHUNK_SIZE {
-                        log::debug!(
-                            "Initial chunk probe rejected: oversized 206 body (> {CHUNK_SIZE} bytes)"
-                        );
-                        return Err(ProbeFail::Rejected);
-                    }
-                    buf.extend_from_slice(&piece);
-                }
-                Some(Ok(None)) => break,
-                Some(Err(err)) => {
-                    log::debug!(
-                        "Initial chunk probe body error (attempt {}): {err}",
-                        attempt + 1
-                    );
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        if failed {
-            continue;
-        }
-        if let Some(exp) = expected_len {
-            if buf.len() < exp {
-                log::debug!(
-                    "Initial chunk probe truncated (attempt {}): got {} of {exp} bytes",
-                    attempt + 1,
-                    buf.len()
-                );
+            Err(StreamBodyError::Network(err)) => {
+                log::debug!("Initial chunk probe body error (attempt {}): {err}", attempt + 1);
                 continue;
             }
         }
+        if buf.len() != cr_span || buf.len() < min_expected {
+            log::debug!(
+                "Initial chunk probe truncated (attempt {}): got {} bytes (span {cr_span}, expected >= {min_expected})",
+                attempt + 1,
+                buf.len()
+            );
+            continue;
+        }
         let resolved_total =
             discovered_total.or((buf.len() < CHUNK_SIZE).then_some(buf.len() as u64));
-        let chunk = (!buf.is_empty()).then(|| Arc::new(buf));
+        // Only seed Chunk 0 if it is a complete CHUNK_SIZE block or equals the exact known total.
+        let valid_chunk = !buf.is_empty()
+            && (buf.len() == CHUNK_SIZE
+                || resolved_total.is_some_and(|t| buf.len() as u64 == t));
+        let chunk = valid_chunk.then(|| Arc::new(buf));
         return Ok((resolved_total, chunk));
     }
     Err(ProbeFail::Rejected)
+}
+
+async fn probe_secondary_ranges(
+    http: &reqwest::Client,
+    url: &str,
+    headers: &[(HeaderName, HeaderValue)],
+    ranges: &[(u64, u64)],
+    cancel: &AtomicBool,
+) -> Result<(), ProbeFail> {
+    match ranges {
+        [(m0, m1), (e0, e1)] => {
+            tokio::try_join!(
+                probe_byte_range(http, url, headers, *m0, *m1, cancel),
+                probe_byte_range(http, url, headers, *e0, *e1, cancel),
+            )?;
+        }
+        [(e0, e1)] => {
+            probe_byte_range(http, url, headers, *e0, *e1, cancel).await?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Probes an audio stream URL across Chunk 0 (`0..256 KiB`), middle (~50%), and tail (~95%)
@@ -1190,58 +1160,21 @@ async fn probe_stream_url_unchecked(
     let res: Result<ProbedStream, ProbeFail> = async {
         if let Some(t) = known_len.filter(|&n| n >= 4) {
             let extra = secondary_probe_ranges(t);
-            match extra.as_slice() {
-                [(m0, m1), (e0, e1)] => {
-                    // Fire Chunk 0 + mid + tail concurrently: succeeds in 1 RTT on happy path and
-                    // aborts immediately via `try_join!` if any range returns HTTP 403/410.
-                    let ((discovered, chunk0), _, _) = tokio::try_join!(
-                        fetch_initial_chunk_probe(http, url, &parsed_headers, Some(t), cancel),
-                        probe_byte_range(http, url, &parsed_headers, *m0, *m1, cancel),
-                        probe_byte_range(http, url, &parsed_headers, *e0, *e1, cancel),
-                    )?;
-                    Ok(ProbedStream {
-                        content_length: discovered.or(Some(t)),
-                        initial_chunk: chunk0,
-                    })
-                }
-                [(e0, e1)] => {
-                    let ((discovered, chunk0), _) = tokio::try_join!(
-                        fetch_initial_chunk_probe(http, url, &parsed_headers, Some(t), cancel),
-                        probe_byte_range(http, url, &parsed_headers, *e0, *e1, cancel),
-                    )?;
-                    Ok(ProbedStream {
-                        content_length: discovered.or(Some(t)),
-                        initial_chunk: chunk0,
-                    })
-                }
-                _ => {
-                    let (discovered, chunk0) =
-                        fetch_initial_chunk_probe(http, url, &parsed_headers, Some(t), cancel)
-                            .await?;
-                    Ok(ProbedStream {
-                        content_length: discovered.or(Some(t)),
-                        initial_chunk: chunk0,
-                    })
-                }
-            }
+            let ((discovered, chunk0), ()) = tokio::try_join!(
+                fetch_initial_chunk_probe(http, url, &parsed_headers, Some(t), cancel),
+                probe_secondary_ranges(http, url, &parsed_headers, &extra, cancel),
+            )?;
+            Ok(ProbedStream {
+                content_length: discovered.or(Some(t)),
+                initial_chunk: chunk0,
+            })
         } else {
             let (discovered, chunk0) =
                 fetch_initial_chunk_probe(http, url, &parsed_headers, known_len, cancel).await?;
             let total = discovered.or(known_len);
             if let Some(t) = total {
                 let extra = secondary_probe_ranges(t);
-                match extra.as_slice() {
-                    [(m0, m1), (e0, e1)] => {
-                        tokio::try_join!(
-                            probe_byte_range(http, url, &parsed_headers, *m0, *m1, cancel),
-                            probe_byte_range(http, url, &parsed_headers, *e0, *e1, cancel),
-                        )?;
-                    }
-                    [(e0, e1)] => {
-                        probe_byte_range(http, url, &parsed_headers, *e0, *e1, cancel).await?;
-                    }
-                    _ => {}
-                }
+                probe_secondary_ranges(http, url, &parsed_headers, &extra, cancel).await?;
             }
             Ok(ProbedStream {
                 content_length: total,
@@ -1299,11 +1232,7 @@ async fn try_resolve_web_remix_premium(
     }
     check_cancelled(cancel)?;
 
-    let cached_pot = cipher::cached_session_po_token(sapisid);
-    let effective_vd = cached_pot
-        .as_ref()
-        .and_then(|p| p.visitor_data.as_deref())
-        .or(session.visitor_data.as_deref());
+    let effective_vd = session.visitor_data.as_deref();
 
     let mut client = json!({
         "clientName": "WEB_REMIX",
@@ -1322,7 +1251,7 @@ async fn try_resolve_web_remix_premium(
         content_playback_ctx["signatureTimestamp"] = json!(sts);
     }
 
-    let mut body = json!({
+    let body = json!({
         "videoId": video_id,
         "context": { "client": client },
         "playbackContext": {
@@ -1331,9 +1260,6 @@ async fn try_resolve_web_remix_premium(
         "contentCheckOk": true,
         "racyCheckOk": true,
     });
-    if let Some(ref pot) = cached_pot {
-        body["serviceIntegrityDimensions"] = json!({ "poToken": pot.po_token });
-    }
 
     let mut req = http
         .post(MUSIC_PLAYER_ENDPOINT)
@@ -1401,15 +1327,11 @@ async fn try_resolve_web_remix_premium(
         ("Referer".to_string(), format!("{MUSIC_ORIGIN}/")),
     ];
 
-    let mut any_deciphered = false;
     for candidate in ranked {
         check_cancelled(cancel)?;
-        let raw_url = if let Some(ref sc) = candidate.signature_cipher {
+        let final_url = if let Some(ref sc) = candidate.signature_cipher {
             match cipher::decipher_stream_url(&session, &sc.raw_url, &sc.sp, &sc.sig, cancel).await {
-                Ok(u) => {
-                    any_deciphered = true;
-                    u
-                }
+                Ok(u) => u,
                 Err(err) => {
                     check_cancelled(cancel)?;
                     log::debug!(
@@ -1421,10 +1343,7 @@ async fn try_resolve_web_remix_premium(
             }
         } else if candidate.url.contains("&n=") || candidate.url.contains("?n=") {
             match cipher::decipher_stream_url(&session, &candidate.url, "", "", cancel).await {
-                Ok(u) => {
-                    any_deciphered = true;
-                    u
-                }
+                Ok(u) => u,
                 Err(_) => {
                     check_cancelled(cancel)?;
                     candidate.url.clone()
@@ -1434,19 +1353,13 @@ async fn try_resolve_web_remix_premium(
             candidate.url.clone()
         };
 
-        if !is_allowed_stream_url(&raw_url) {
+        if !is_allowed_stream_url(&final_url) {
             log::warn!(
                 "WEB_REMIX_HQ decipher produced disallowed stream URL for itag={:?}; skipping",
                 candidate.itag
             );
             continue;
         }
-
-        let final_url = if let Some(ref pot) = cached_pot {
-            cipher::attach_po_token_to_url(&raw_url, &pot.po_token)
-        } else {
-            raw_url
-        };
 
         if let Some(probed) =
             probe_stream_url(http, &final_url, &stream_headers, candidate.content_length, cancel)
@@ -1490,10 +1403,6 @@ async fn try_resolve_web_remix_premium(
             candidate.itag,
             candidate.bitrate / 1000
         );
-    }
-
-    if any_deciphered && cached_pot.is_some() {
-        cipher::invalidate_session_po_token();
     }
 
     Ok((None, Some(meta)))
@@ -1997,18 +1906,25 @@ fn resolve_yt_dlp_binary_uncached() -> Option<PathBuf> {
     }
 }
 
-fn find_yt_dlp_binary() -> Option<PathBuf> {
-    let cache = YT_DLP_PATH_CACHE.get_or_init(|| Mutex::new(None));
-    if let Some(cached) = lock_unpoison(cache).as_ref() {
-        if cached.is_absolute() && cached.is_file() {
-            return Some(cached.clone());
-        }
+fn cached_binary_lookup(
+    slot: &OnceLock<Mutex<Option<PathBuf>>>,
+    require_abs: bool,
+    resolve: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let valid = |p: &PathBuf| (!require_abs || p.is_absolute()) && p.is_file();
+    let cache = slot.get_or_init(|| Mutex::new(None));
+    if let Some(cached) = lock_unpoison(cache).as_ref().filter(|p| valid(p)) {
+        return Some(cached.clone());
     }
-    let found = resolve_yt_dlp_binary_uncached().filter(|p| p.is_absolute() && p.is_file());
+    let found = resolve().filter(valid);
     if let Some(ref p) = found {
         *lock_unpoison(cache) = Some(p.clone());
     }
     found
+}
+
+fn find_yt_dlp_binary() -> Option<PathBuf> {
+    cached_binary_lookup(&YT_DLP_PATH_CACHE, true, resolve_yt_dlp_binary_uncached)
 }
 
 fn resolve_node_binary_uncached() -> Option<PathBuf> {
@@ -2032,17 +1948,7 @@ fn resolve_node_binary_uncached() -> Option<PathBuf> {
 }
 
 fn find_node_binary() -> Option<PathBuf> {
-    let cache = NODE_PATH_CACHE.get_or_init(|| Mutex::new(None));
-    if let Some(cached) = lock_unpoison(cache).as_ref() {
-        if cached.is_file() {
-            return Some(cached.clone());
-        }
-    }
-    let found = resolve_node_binary_uncached();
-    if let Some(ref p) = found {
-        *lock_unpoison(cache) = Some(p.clone());
-    }
-    found
+    cached_binary_lookup(&NODE_PATH_CACHE, false, resolve_node_binary_uncached)
 }
 
 async fn run_yt_dlp_json(
@@ -2091,32 +1997,15 @@ async fn run_yt_dlp_json(
         ResolveError::Unavailable(ERR_UNAVAILABLE.to_string())
     })?;
 
-    let output_fut = child.wait_with_output();
-    tokio::pin!(output_fut);
-
-    let timeout = tokio::time::sleep(Duration::from_secs(25));
-    tokio::pin!(timeout);
-
-    let poll_period = Duration::from_millis(50);
-    let mut cancel_poll =
-        tokio::time::interval_at(tokio::time::Instant::now() + poll_period, poll_period);
-    cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    let output = loop {
-        tokio::select! {
-            biased;
-            res = &mut output_fut => {
-                break res.map_err(|e| ResolveError::Unavailable(e.to_string()))?;
-            }
-            _ = &mut timeout => {
-                return Err(ResolveError::Offline(ERR_OFFLINE.to_string()));
-            }
-            _ = cancel_poll.tick() => {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(ResolveError::Cancelled);
-                }
-            }
-        }
+    let output = match race_with_cancel(
+        tokio::time::timeout(Duration::from_secs(25), child.wait_with_output()),
+        cancel,
+    )
+    .await
+    {
+        None => return Err(ResolveError::Cancelled),
+        Some(Err(_)) => return Err(ResolveError::Offline(ERR_OFFLINE.to_string())),
+        Some(Ok(res)) => res.map_err(|e| ResolveError::Unavailable(e.to_string()))?,
     };
 
     if !output.status.success() {
@@ -2464,6 +2353,59 @@ fn parse_http_headers(val: &Value) -> Vec<(String, String)> {
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn is_symphonia_decodable_audio(
+        itag: Option<u32>,
+        mime_type: &str,
+        audio_codec: Option<&str>,
+    ) -> bool {
+        super::is_symphonia_decodable_audio(itag, mime_type, audio_codec)
+    }
+
+    pub(crate) type FormatSpec = (Option<u32>, String, Option<String>, u64, String);
+
+    pub(crate) fn rank_format_itags(
+        specs: &[FormatSpec],
+        quality: AudioQuality,
+    ) -> Vec<(Option<u32>, String)> {
+        let fmts: Vec<CandidateFormat> = specs
+            .iter()
+            .map(|(itag, mime, codec, bitrate, url)| CandidateFormat {
+                url: url.clone(),
+                itag: *itag,
+                mime_type: mime.clone(),
+                audio_codec: codec.clone(),
+                bitrate: *bitrate,
+                content_length: Some(1_000_000),
+                approx_duration_ms: Some(180_000),
+                signature_cipher: None,
+            })
+            .collect();
+        super::rank_formats(&fmts, quality)
+            .into_iter()
+            .map(|f| (f.itag, f.url.clone()))
+            .collect()
+    }
+
+    pub(crate) fn secondary_probe_ranges(total: u64) -> Vec<(u64, u64)> {
+        super::secondary_probe_ranges(total)
+    }
+
+    pub(crate) fn has_signed_in_session_cookies(cookie: &str) -> bool {
+        super::has_signed_in_session_cookies(cookie)
+    }
+
+    pub(crate) fn mobile_profile_has_web_auth(_cookie: &str) -> bool {
+        CLIENT_PROFILES
+            .iter()
+            .filter(|p| matches!(p.client_name, "ANDROID" | "ANDROID_VR" | "IOS"))
+            .any(|p| p.send_auth)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2480,27 +2422,22 @@ mod tests {
         }
     }
 
+    fn all_tier_formats() -> Vec<CandidateFormat> {
+        vec![
+            mk_fmt(Some(18), "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", Some("mp4a.40.2"), 500_000),
+            mk_fmt(Some(139), "audio/mp4; codecs=\"mp4a.40.5\"", Some("mp4a.40.5"), 48_000),
+            mk_fmt(Some(249), "audio/webm; codecs=\"opus\"", Some("opus"), 50_000),
+            mk_fmt(Some(250), "audio/webm; codecs=\"opus\"", Some("opus"), 70_000),
+            mk_fmt(Some(140), "audio/mp4; codecs=\"mp4a.40.2\"", Some("mp4a.40.2"), 128_000),
+            mk_fmt(Some(251), "audio/webm; codecs=\"opus\"", Some("opus"), 160_000),
+            mk_fmt(Some(141), "audio/mp4; codecs=\"mp4a.40.2\"", Some("mp4a.40.2"), 258_000),
+            mk_fmt(Some(774), "audio/webm; codecs=\"opus\"", Some("opus"), 264_000),
+        ]
+    }
+
     #[test]
     fn format_selection_ranks_256k_premium_774_141_over_251_140_250_249_139_18() {
-        let opus_774 = mk_fmt(Some(774), "audio/webm; codecs=\"opus\"", Some("opus"), 264_000);
-        let aac_141 = mk_fmt(Some(141), "audio/mp4; codecs=\"mp4a.40.2\"", Some("mp4a.40.2"), 258_000);
-        let opus_251 = mk_fmt(Some(251), "audio/webm; codecs=\"opus\"", Some("opus"), 160_000);
-        let aac_140 = mk_fmt(Some(140), "audio/mp4; codecs=\"mp4a.40.2\"", Some("mp4a.40.2"), 128_000);
-        let opus_250 = mk_fmt(Some(250), "audio/webm; codecs=\"opus\"", Some("opus"), 70_000);
-        let opus_249 = mk_fmt(Some(249), "audio/webm; codecs=\"opus\"", Some("opus"), 50_000);
-        let aac_139 = mk_fmt(Some(139), "audio/mp4; codecs=\"mp4a.40.5\"", Some("mp4a.40.5"), 48_000);
-        let muxed_18 = mk_fmt(Some(18), "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", Some("mp4a.40.2"), 500_000);
-
-        let all = vec![
-            muxed_18.clone(),
-            aac_139.clone(),
-            opus_249.clone(),
-            opus_250.clone(),
-            aac_140.clone(),
-            opus_251.clone(),
-            aac_141.clone(),
-            opus_774.clone(),
-        ];
+        let all = all_tier_formats();
         let ranked_itags: Vec<Option<u32>> = rank_formats(&all, AudioQuality::High)
             .into_iter()
             .map(|f| f.itag)
@@ -2521,14 +2458,14 @@ mod tests {
 
         // When 141 has higher bitrate than 774, both share Tier 100 so highest bitrate wins.
         let opus_774_lower = mk_fmt(Some(774), "audio/webm; codecs=\"opus\"", Some("opus"), 252_000);
-        let higher_141 = vec![opus_774_lower, aac_141.clone()];
+        let higher_141 = vec![opus_774_lower, all[6].clone()];
         assert_eq!(
             select_best_format(&higher_141, AudioQuality::High).and_then(|f| f.itag),
             Some(141)
         );
 
         // Without 256k Premium formats, 251 (Opus ~160k) beats 140 (AAC 128k).
-        let no_premium = vec![muxed_18.clone(), aac_140.clone(), opus_251.clone()];
+        let no_premium = vec![all[0].clone(), all[4].clone(), all[5].clone()];
         assert_eq!(
             select_best_format(&no_premium, AudioQuality::High).and_then(|f| f.itag),
             Some(251)
@@ -2536,25 +2473,14 @@ mod tests {
 
         // Opus alone is now natively decodable by NativeOpusDecoder.
         assert_eq!(
-            select_best_format(&[opus_251], AudioQuality::High).and_then(|f| f.itag),
+            select_best_format(&all[5..6], AudioQuality::High).and_then(|f| f.itag),
             Some(251)
         );
     }
 
     #[test]
     fn format_selection_for_normal_and_low_tiers_respects_bandwidth_targets() {
-        let opus_774 = mk_fmt(Some(774), "audio/webm; codecs=\"opus\"", Some("opus"), 264_000);
-        let aac_141 = mk_fmt(Some(141), "audio/mp4; codecs=\"mp4a.40.2\"", Some("mp4a.40.2"), 258_000);
-        let opus_251 = mk_fmt(Some(251), "audio/webm; codecs=\"opus\"", Some("opus"), 160_000);
-        let aac_140 = mk_fmt(Some(140), "audio/mp4; codecs=\"mp4a.40.2\"", Some("mp4a.40.2"), 128_000);
-        let opus_250 = mk_fmt(Some(250), "audio/webm; codecs=\"opus\"", Some("opus"), 70_000);
-        let opus_249 = mk_fmt(Some(249), "audio/webm; codecs=\"opus\"", Some("opus"), 50_000);
-        let aac_139 = mk_fmt(Some(139), "audio/mp4; codecs=\"mp4a.40.5\"", Some("mp4a.40.5"), 48_000);
-        let muxed_18 = mk_fmt(Some(18), "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", Some("mp4a.40.2"), 500_000);
-
-        let all = vec![
-            muxed_18, aac_139, opus_249, opus_250, aac_140, opus_251, aac_141, opus_774,
-        ];
+        let all = all_tier_formats();
 
         // Normal: 251 > 140 > 250 > 249 > 139, with 774/141 ranked strictly below normal audio-only.
         let normal_itags: Vec<Option<u32>> = rank_formats(&all, AudioQuality::Normal)
@@ -2776,67 +2702,17 @@ mod tests {
 
     #[test]
     fn probe_stream_url_prewarms_chunk0_concurrently_and_rejects_gated_mid_range() {
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpListener;
+        use crate::audio::test_support::{MockRangeAction, MockRangeServer};
 
         let total_size = CHUNK_SIZE * 3 + 512;
         let payload: Arc<Vec<u8>> = Arc::new((0..total_size).map(|i| (i % 251) as u8).collect());
         let gate_mid = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let payload_srv = Arc::clone(&payload);
         let gate_srv = Arc::clone(&gate_mid);
-        let stop_srv = Arc::clone(&stop);
-        let srv = std::thread::spawn(move || {
-            while !stop_srv.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let data = Arc::clone(&payload_srv);
-                        let gate = Arc::clone(&gate_srv);
-                        std::thread::spawn(move || {
-                            let mut req_buf = [0u8; 2048];
-                            let n = stream.read(&mut req_buf).unwrap_or(0);
-                            let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                            let mut start = 0usize;
-                            let mut end = data.len() - 1;
-                            for line in req_str.lines() {
-                                if let Some(val) = line
-                                    .strip_prefix("range: bytes=")
-                                    .or_else(|| line.strip_prefix("Range: bytes="))
-                                {
-                                    if let Some((s, e)) = val.trim().split_once('-') {
-                                        start = s.parse().unwrap_or(0);
-                                        end = e.parse().unwrap_or(data.len() - 1).min(data.len() - 1);
-                                    }
-                                }
-                            }
-                            if gate.load(Ordering::Relaxed) && start > 0 {
-                                let _ = stream.write_all(
-                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                );
-                                let _ = stream.flush();
-                                return;
-                            }
-                            let slice = &data[start..=end];
-                            let header = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                data.len(),
-                                slice.len()
-                            );
-                            let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(slice);
-                            let _ = stream.flush();
-                        });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
+        let srv = MockRangeServer::spawn(Arc::clone(&payload), move |start, _| {
+            if gate_srv.load(Ordering::Relaxed) && start > 0 {
+                MockRangeAction::Forbidden403
+            } else {
+                MockRangeAction::Serve206
             }
         });
 
@@ -2847,7 +2723,7 @@ mod tests {
             .unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let cancel = AtomicBool::new(false);
-        let url = format!("http://{addr}/stream");
+        let url = srv.url();
 
         // 1. Happy path: concurrent probe verifies Chunk 0 + mid + tail AND returns full Chunk 0.
         let probed = rt
@@ -2863,6 +2739,23 @@ mod tests {
         assert_eq!(probed.content_length, Some(total_size as u64));
         let chunk0 = probed.initial_chunk.expect("Chunk 0 must be pre-warmed");
         assert_eq!(chunk0.as_slice(), &payload[..CHUNK_SIZE]);
+
+        // 1b. AD-12: Underestimated known_len (1000B < CHUNK_SIZE) still fetches full Chunk 0!
+        let probed_small_hint = rt
+            .block_on(probe_stream_url_unchecked(
+                &http,
+                &url,
+                &[],
+                Some(1000),
+                &cancel,
+            ))
+            .expect("probe must not cancel")
+            .expect("probe must succeed");
+        assert_eq!(probed_small_hint.content_length, Some(total_size as u64));
+        assert_eq!(
+            probed_small_hint.initial_chunk.as_deref().map(Vec::len),
+            Some(CHUNK_SIZE)
+        );
 
         // 2. PO-token gated mid/tail returns HTTP 403 -> probe rejects cleanly.
         gate_mid.store(true, Ordering::Relaxed);
@@ -2887,9 +2780,6 @@ mod tests {
             &cancel,
         ));
         assert!(matches!(cancelled, Err(ResolveError::Cancelled)));
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = srv.join();
     }
 
     #[test]

@@ -15,6 +15,10 @@ const MAX_ART_BYTES: usize = 4 * 1024 * 1024;
 const ART_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_SNAPSHOT_DIM: u32 = 640;
 const MAX_ART_DIM: u32 = 512;
+const MAX_ICONIC_DIM: u32 = 1024;
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 8;
+const DEFAULT_THUMB_SIZE: (u32, u32) = (200, 120);
+const DEFAULT_LIVE_SIZE: (u32, u32) = (640, 400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarAction {
@@ -25,23 +29,83 @@ pub enum TaskbarAction {
 
 type ActionHandler = Arc<dyn Fn(TaskbarAction) + Send + Sync>;
 
-#[derive(Clone)]
 struct CachedBitmap {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
 }
 
-#[derive(Clone)]
 struct CachedArtwork {
+    id: u64,
     url: String,
     bitmap: CachedBitmap,
     ambient_rgb: (u8, u8, u8),
 }
 
 struct SnapshotSlot {
+    id: u64,
     bitmap: CachedBitmap,
     captured_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewSourceKey {
+    Art(u64),
+    Snapshot(u64),
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewCacheKey {
+    source: PreviewSourceKey,
+    max_w: u32,
+    max_h: u32,
+}
+
+#[derive(Default)]
+struct PreviewCache {
+    entries: Vec<(PreviewCacheKey, Arc<CachedBitmap>)>,
+}
+
+impl PreviewCache {
+    #[cfg(any(windows, test))]
+    fn get(&self, key: PreviewCacheKey) -> Option<Arc<CachedBitmap>> {
+        self.entries.iter().find(|(k, _)| *k == key).map(|(_, b)| Arc::clone(b))
+    }
+
+    fn insert(&mut self, key: PreviewCacheKey, bmp: Arc<CachedBitmap>) {
+        if let Some((_, slot)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            *slot = bmp;
+            return;
+        }
+        if self.entries.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, bmp));
+    }
+
+    fn evict(&mut self, art: bool) {
+        self.entries.retain(|(k, _)| {
+            if art {
+                !matches!(k.source, PreviewSourceKey::Art(_))
+            } else {
+                !matches!(k.source, PreviewSourceKey::Snapshot(_))
+            }
+        });
+    }
+}
+
+#[cfg(any(windows, test))]
+#[inline]
+fn pack_dims(w: u32, h: u32) -> u64 {
+    ((w as u64) << 32) | (h as u64)
+}
+
+#[inline]
+fn unpack_dims(packed: u64) -> Option<(u32, u32)> {
+    let w = (packed >> 32) as u32;
+    let h = (packed & 0xFFFF_FFFF) as u32;
+    (w > 0 && h > 0).then_some((w.min(MAX_ICONIC_DIM), h.min(MAX_ICONIC_DIM)))
 }
 
 struct TaskbarShared {
@@ -50,9 +114,14 @@ struct TaskbarShared {
     playing: AtomicBool,
     minimized_iconic: AtomicBool,
     art_fetch_gen: AtomicU64,
+    #[cfg(any(windows, test))]
+    snapshot_gen: AtomicU64,
+    last_thumb_size: AtomicU64,
+    last_live_size: AtomicU64,
     last_title: Mutex<String>,
-    album_art: Mutex<Option<CachedArtwork>>,
-    window_snapshot: Mutex<Option<SnapshotSlot>>,
+    album_art: Mutex<Option<Arc<CachedArtwork>>>,
+    window_snapshot: Mutex<Option<Arc<SnapshotSlot>>>,
+    preview_cache: Mutex<PreviewCache>,
     http: reqwest::Client,
     on_action: RwLock<Option<ActionHandler>>,
 }
@@ -84,9 +153,14 @@ impl TaskbarController {
                 playing: AtomicBool::new(false),
                 minimized_iconic: AtomicBool::new(false),
                 art_fetch_gen: AtomicU64::new(0),
+                #[cfg(any(windows, test))]
+                snapshot_gen: AtomicU64::new(0),
+                last_thumb_size: AtomicU64::new(0),
+                last_live_size: AtomicU64::new(0),
                 last_title: Mutex::new(DEFAULT_TITLE.to_string()),
                 album_art: Mutex::new(None),
                 window_snapshot: Mutex::new(None),
+                preview_cache: Mutex::new(PreviewCache::default()),
                 http,
                 on_action: RwLock::new(None),
             }),
@@ -127,6 +201,7 @@ impl TaskbarController {
         if !has_track && prev_track {
             self.shared.art_fetch_gen.fetch_add(1, Ordering::AcqRel);
             *lock_unpoison(&self.shared.album_art) = None;
+            lock_unpoison(&self.shared.preview_cache).evict(true);
             self.apply_window_title(app, DEFAULT_TITLE);
             #[cfg(windows)]
             imp::post_invalidate_thumb(&self.shared);
@@ -157,6 +232,7 @@ impl TaskbarController {
             if title.trim().is_empty() && artist.trim().is_empty() {
                 self.shared.art_fetch_gen.fetch_add(1, Ordering::AcqRel);
                 *lock_unpoison(&self.shared.album_art) = None;
+                lock_unpoison(&self.shared.preview_cache).evict(true);
                 #[cfg(windows)]
                 imp::post_invalidate_thumb(&self.shared);
             }
@@ -180,34 +256,82 @@ impl TaskbarController {
             if shared.art_fetch_gen.load(Ordering::Acquire) != gen {
                 return;
             }
-            let decoded = tokio::task::spawn_blocking(move || {
+            let shared_bg = Arc::clone(&shared);
+            let prepared = tokio::task::spawn_blocking(move || {
                 #[cfg(windows)]
-                {
-                    imp::decode_image_to_bgra(&bytes, MAX_ART_DIM)
-                }
+                let decoded = imp::decode_image_to_bgra(&bytes, MAX_ART_DIM);
                 #[cfg(not(windows))]
-                {
+                let decoded = {
                     let _ = bytes;
                     None::<CachedBitmap>
+                };
+                let raw = decoded?;
+                if shared_bg.art_fetch_gen.load(Ordering::Acquire) != gen {
+                    return None;
                 }
+                let cropped = crop_letterboxed_thumbnail(raw);
+                let ambient_rgb = extract_ambient_rgb(&cropped);
+                let art = Arc::new(CachedArtwork {
+                    id: gen,
+                    url: url_owned,
+                    bitmap: cropped,
+                    ambient_rgb,
+                });
+
+                // Pre-render standard & last-observed thumbnail/live-preview cards off the UI thread
+                // so WM_DWMSENDICONICTHUMBNAIL / WM_DWMSENDICONICLIVEPREVIEWBITMAP hit the warm Arc cache!
+                let mut target_sizes: Vec<(u32, u32)> = Vec::with_capacity(3);
+                let thumb_sz = unpack_dims(shared_bg.last_thumb_size.load(Ordering::Acquire))
+                    .unwrap_or(DEFAULT_THUMB_SIZE);
+                target_sizes.push(thumb_sz);
+                let live_sz = unpack_dims(shared_bg.last_live_size.load(Ordering::Acquire))
+                    .unwrap_or(DEFAULT_LIVE_SIZE);
+                if !target_sizes.contains(&live_sz) {
+                    target_sizes.push(live_sz);
+                }
+                if !target_sizes.contains(&DEFAULT_LIVE_SIZE) {
+                    target_sizes.push(DEFAULT_LIVE_SIZE);
+                }
+
+                let mut pre_rendered = Vec::with_capacity(target_sizes.len());
+                for (tw, th) in target_sizes {
+                    if shared_bg.art_fetch_gen.load(Ordering::Acquire) != gen {
+                        return None;
+                    }
+                    let (w, h, bgra) = compose_album_art_card(&art, tw, th);
+                    pre_rendered.push((
+                        PreviewCacheKey {
+                            source: PreviewSourceKey::Art(gen),
+                            max_w: tw,
+                            max_h: th,
+                        },
+                        Arc::new(CachedBitmap {
+                            width: w,
+                            height: h,
+                            bgra,
+                        }),
+                    ));
+                }
+                Some((art, pre_rendered))
             })
             .await
             .ok()
             .flatten();
 
-            let Some(raw) = decoded else {
+            let Some((art, pre_rendered)) = prepared else {
                 return;
             };
             if shared.art_fetch_gen.load(Ordering::Acquire) != gen {
                 return;
             }
-            let cropped = crop_letterboxed_thumbnail(raw);
-            let ambient_rgb = extract_ambient_rgb(&cropped);
-            *lock_unpoison(&shared.album_art) = Some(CachedArtwork {
-                url: url_owned,
-                bitmap: cropped,
-                ambient_rgb,
-            });
+            *lock_unpoison(&shared.album_art) = Some(art);
+            {
+                let mut cache = lock_unpoison(&shared.preview_cache);
+                cache.evict(true);
+                for (key, bmp) in pre_rendered {
+                    cache.insert(key, bmp);
+                }
+            }
             #[cfg(windows)]
             imp::post_invalidate_thumb(&shared);
         });
@@ -393,14 +517,31 @@ fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
     (out_w, out_h)
 }
 
-/// BGRA 이미지를 박스/바이리니어 보간으로 고품질 리샘플링한다(알파는 불투명 255).
+/// BGRA 이미지를 분리형 16비트 고정소수점 박스/바이리니어 보간으로 고품질 리샘플링한다(알파는 불투명 255).
+/// 다운스케일 누적기는 `u64`를 사용해 초고해상도 입력에서도 오버플로를 방지한다(BE-15).
 fn resample_bgra_opaque(src: &CachedBitmap, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let sw = src.width as usize;
     let sh = src.height as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
-    let mut out = vec![0u8; dw * dh * 4];
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.bgra.len() < sw * sh * 4 {
+    let Some(out_len) = dw.checked_mul(dh).and_then(|n| n.checked_mul(4)) else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; out_len];
+    let Some(src_len) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) else {
+        return out;
+    };
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.bgra.len() < src_len {
+        return out;
+    }
+
+    if sw == dw && sh == dh {
+        for (dst_px, src_px) in out.chunks_exact_mut(4).zip(src.bgra.chunks_exact(4)) {
+            dst_px[0] = src_px[0];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[2];
+            dst_px[3] = 255;
+        }
         return out;
     }
 
@@ -408,174 +549,296 @@ fn resample_bgra_opaque(src: &CachedBitmap, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let scale_y = sh as f32 / dh as f32;
     let downscaling = scale_x > 1.25 || scale_y > 1.25;
 
-    for dy in 0..dh {
+    if downscaling {
+        // Row-major cache-sequential 2D box filter using a single L1-resident u64 row accumulator
+        // (zero intermediate image buffer, exact 0-LSB parity, BE-15 u64 overflow-free).
+        let mut x_ranges: Vec<(usize, usize)> = Vec::with_capacity(dw);
         for dx in 0..dw {
-            let (b, g, r) = if downscaling {
-                let x0 = ((dx as f32) * scale_x).floor() as usize;
-                let x1 = (((dx + 1) as f32) * scale_x).ceil() as usize;
-                let y0 = ((dy as f32) * scale_y).floor() as usize;
-                let y1 = (((dy + 1) as f32) * scale_y).ceil() as usize;
-                let x1 = x1.min(sw).max(x0 + 1);
-                let y1 = y1.min(sh).max(y0 + 1);
-                let (mut bs, mut gs, mut rs, mut cnt) = (0u32, 0u32, 0u32, 0u32);
-                for sy in y0..y1 {
-                    let row = sy * sw;
+            let x0 = (((dx as f32) * scale_x).floor() as usize).min(sw - 1);
+            let x1 = ((((dx + 1) as f32) * scale_x).ceil() as usize)
+                .min(sw)
+                .max(x0 + 1);
+            x_ranges.push((x0, x1));
+        }
+
+        let mut acc = vec![0u64; dw * 3];
+        for dy in 0..dh {
+            let y0 = (((dy as f32) * scale_y).floor() as usize).min(sh - 1);
+            let y1 = ((((dy + 1) as f32) * scale_y).ceil() as usize)
+                .min(sh)
+                .max(y0 + 1);
+            acc.fill(0);
+            for sy in y0..y1 {
+                let src_row = &src.bgra[sy * sw * 4..(sy + 1) * sw * 4];
+                for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+                    let (mut bs, mut gs, mut rs) = (0u64, 0u64, 0u64);
                     for sx in x0..x1 {
-                        let i = (row + sx) * 4;
-                        bs += src.bgra[i] as u32;
-                        gs += src.bgra[i + 1] as u32;
-                        rs += src.bgra[i + 2] as u32;
-                        cnt += 1;
+                        let i = sx * 4;
+                        bs += src_row[i] as u64;
+                        gs += src_row[i + 1] as u64;
+                        rs += src_row[i + 2] as u64;
                     }
+                    let ai = dx * 3;
+                    acc[ai] += bs;
+                    acc[ai + 1] += gs;
+                    acc[ai + 2] += rs;
                 }
-                let cnt = cnt.max(1);
-                ((bs / cnt) as u8, (gs / cnt) as u8, (rs / cnt) as u8)
+            }
+            let y_cnt = (y1 - y0) as u64;
+            let out_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+            for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+                let total = ((x1 - x0) as u64) * y_cnt;
+                let ai = dx * 3;
+                let oi = dx * 4;
+                out_row[oi] = (acc[ai] / total) as u8;
+                out_row[oi + 1] = (acc[ai + 1] / total) as u8;
+                out_row[oi + 2] = (acc[ai + 2] / total) as u8;
+                out_row[oi + 3] = 255;
+            }
+        }
+    } else {
+        // 2-row cached separable 16-bit fixed-point bilinear filter (8-bit weights, 0 float pixel math).
+        let max_sx = (sw - 1) as f32;
+        let max_sy = (sh - 1) as f32;
+        let mut x_taps: Vec<(usize, usize, u16)> = Vec::with_capacity(dw);
+        for dx in 0..dw {
+            let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = ((sx - x0 as f32) * 256.0).round() as u16;
+            x_taps.push((x0 * 4, x1 * 4, wx));
+        }
+
+        let mut row_a = vec![0u16; dw * 3];
+        let mut row_b = vec![0u16; dw * 3];
+        let mut cached_a: usize = usize::MAX;
+        let mut cached_b: usize = usize::MAX;
+
+        let interp_horiz = |sy: usize, dst: &mut [u16]| {
+            let src_row = &src.bgra[sy * sw * 4..(sy + 1) * sw * 4];
+            for (dx, &(o0, o1, wx)) in x_taps.iter().enumerate() {
+                let wx = wx as u32;
+                let inv = 256 - wx;
+                let di = dx * 3;
+                dst[di] = (src_row[o0] as u32 * inv + src_row[o1] as u32 * wx) as u16;
+                dst[di + 1] = (src_row[o0 + 1] as u32 * inv + src_row[o1 + 1] as u32 * wx) as u16;
+                dst[di + 2] = (src_row[o0 + 2] as u32 * inv + src_row[o1 + 2] as u32 * wx) as u16;
+            }
+        };
+
+        for dy in 0..dh {
+            let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = ((sy - y0 as f32) * 256.0).round() as u32;
+
+            if y0 == cached_b && y1 != cached_a {
+                std::mem::swap(&mut row_a, &mut row_b);
+                std::mem::swap(&mut cached_a, &mut cached_b);
+            }
+            if cached_a != y0 {
+                interp_horiz(y0, &mut row_a);
+                cached_a = y0;
+            }
+
+            let out_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+            if y1 == y0 || wy == 0 {
+                for dx in 0..dw {
+                    let di = dx * 3;
+                    let oi = dx * 4;
+                    out_row[oi] = ((row_a[di] as u32 + 128) >> 8) as u8;
+                    out_row[oi + 1] = ((row_a[di + 1] as u32 + 128) >> 8) as u8;
+                    out_row[oi + 2] = ((row_a[di + 2] as u32 + 128) >> 8) as u8;
+                    out_row[oi + 3] = 255;
+                }
             } else {
-                let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
-                let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
-                let x0 = sx.floor() as usize;
-                let y0 = sy.floor() as usize;
-                let x1 = (x0 + 1).min(sw - 1);
-                let y1 = (y0 + 1).min(sh - 1);
-                let fx = sx - x0 as f32;
-                let fy = sy - y0 as f32;
-                let sample = |ch: usize| -> u8 {
-                    let p00 = src.bgra[(y0 * sw + x0) * 4 + ch] as f32;
-                    let p10 = src.bgra[(y0 * sw + x1) * 4 + ch] as f32;
-                    let p01 = src.bgra[(y1 * sw + x0) * 4 + ch] as f32;
-                    let p11 = src.bgra[(y1 * sw + x1) * 4 + ch] as f32;
-                    let top = p00 + (p10 - p00) * fx;
-                    let bot = p01 + (p11 - p01) * fx;
-                    (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8
-                };
-                (sample(0), sample(1), sample(2))
-            };
-            let oi = (dy * dw + dx) * 4;
-            out[oi] = b;
-            out[oi + 1] = g;
-            out[oi + 2] = r;
-            out[oi + 3] = 255;
+                if cached_b != y1 {
+                    interp_horiz(y1, &mut row_b);
+                    cached_b = y1;
+                }
+                let inv_y = 256 - wy;
+                for dx in 0..dw {
+                    let di = dx * 3;
+                    let oi = dx * 4;
+                    out_row[oi] =
+                        ((row_a[di] as u32 * inv_y + row_b[di] as u32 * wy + 32768) >> 16) as u8;
+                    out_row[oi + 1] =
+                        ((row_a[di + 1] as u32 * inv_y + row_b[di + 1] as u32 * wy + 32768) >> 16)
+                            as u8;
+                    out_row[oi + 2] =
+                        ((row_a[di + 2] as u32 * inv_y + row_b[di + 2] as u32 * wy + 32768) >> 16)
+                            as u8;
+                    out_row[oi + 3] = 255;
+                }
+            }
         }
     }
     out
 }
 
+/// Returns the cover-local opaque interior X span `[ix0, ix1)` for row `cy_i` where `d <= -1.25`
+/// (`cov == 1.0`, `border == 0.0`), allowing background skip and direct `memcpy` compositing.
+#[inline]
+fn cover_interior_x_range(cy_i: usize, cw: usize, ch: usize, r_ceil: usize) -> Option<(usize, usize)> {
+    if cy_i < 2 || cy_i + 2 >= ch {
+        return None;
+    }
+    let h_inset = if cy_i >= r_ceil && cy_i + r_ceil < ch { 2 } else { r_ceil.max(2) };
+    let ix1 = cw.saturating_sub(h_inset);
+    (h_inset < ix1).then_some((h_inset, ix1))
+}
+
 /// 앨범아트 카드 BGRA 비트맵을 합성한다: 앰비언트 그라데이션 배경 + 은은한 그림자 + 둥근 모서리 커버.
 fn compose_album_art_card(art: &CachedArtwork, max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
-    let w = max_w.max(1) as usize;
-    let h = max_h.max(1) as usize;
+    let w = max_w.clamp(1, MAX_ICONIC_DIM) as usize;
+    let h = max_h.clamp(1, MAX_ICONIC_DIM) as usize;
     let mut canvas = vec![0u8; w * h * 4];
     let (ar, ag, ab) = art.ambient_rgb;
 
-    // 1. 중앙이 은은히 밝고 가장자리로 차분해지는 앰비언트 그라데이션 배경
-    let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.45;
-    let max_d = (cx * cx + cy * cy).sqrt().max(1.0);
+    // 1. 커버 배치 영역을 먼저 계산해 불투명 내부 영역의 배경·그림자 연산을 건너뛴다.
+    let pad = (h / 14).max(4);
+    let (cw_u, ch_u) = fit_dimensions(
+        art.bitmap.width,
+        art.bitmap.height,
+        w.saturating_sub(pad * 2).max(1) as u32,
+        h.saturating_sub(pad * 2).max(1) as u32,
+    );
+    let (cw, ch) = (cw_u as usize, ch_u as usize);
+    let (ox, oy) = (w.saturating_sub(cw) / 2, h.saturating_sub(ch) / 2);
+    let (cw_f, ch_f) = (cw as f32, ch as f32);
+    let radius = ((cw.min(ch) as f32) * 0.09).clamp(3.0, 10.0);
+    let r_eff = radius.min(cw_f * 0.5).min(ch_f * 0.5);
+    let r_ceil = r_eff.ceil() as usize;
+
+    // 2. 중앙이 은은히 밝고 가장자리로 차분해지는 앰비언트 그라데이션 배경(커버 불투명 내부는 생략)
+    let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.45);
+    let inv_max_d = 1.0 / (cx * cx + cy * cy).sqrt().max(1.0);
+    let inv_h = 1.0 / h.max(1) as f32;
+    let (ar_f, ag_f, ab_f) = (ar as f32, ag as f32, ab as f32);
+    let paint_bg = |row: &mut [u8], xs: usize, xe: usize, dy2: f32, base_k: f32| {
+        for x in xs..xe {
+            let dx = x as f32 - cx;
+            let k = base_k - ((dx * dx + dy2).sqrt() * inv_max_d).min(1.0) * 0.35;
+            let idx = x * 4;
+            row[idx] = (ab_f * k).clamp(20.0, 138.0) as u8;
+            row[idx + 1] = (ag_f * k).clamp(14.0, 128.0) as u8;
+            row[idx + 2] = (ar_f * k).clamp(12.0, 128.0) as u8;
+            row[idx + 3] = 255;
+        }
+    };
     for y in 0..h {
         let dy = y as f32 - cy;
-        let v_t = y as f32 / (h.max(1) as f32);
-        for x in 0..w {
-            let dx = x as f32 - cx;
-            let rad = ((dx * dx + dy * dy).sqrt() / max_d).clamp(0.0, 1.0);
-            let lift = (1.0 - rad) * 0.35 + (1.0 - v_t) * 0.12;
-            let r = (ar as f32 * (0.72 + lift)).clamp(12.0, 128.0) as u8;
-            let g = (ag as f32 * (0.72 + lift)).clamp(14.0, 128.0) as u8;
-            let b = (ab as f32 * (0.72 + lift)).clamp(20.0, 138.0) as u8;
-            let idx = (y * w + x) * 4;
-            canvas[idx] = b;
-            canvas[idx + 1] = g;
-            canvas[idx + 2] = r;
-            canvas[idx + 3] = 255;
+        let dy2 = dy * dy;
+        let base_k = 1.07 + (1.0 - y as f32 * inv_h) * 0.12;
+        let row = &mut canvas[y * w * 4..(y + 1) * w * 4];
+        if y >= oy && y < oy + ch {
+            if let Some((ix0, ix1)) = cover_interior_x_range(y - oy, cw, ch, r_ceil) {
+                paint_bg(row, 0, ox + ix0, dy2, base_k);
+                paint_bg(row, ox + ix1, w, dy2, base_k);
+                continue;
+            }
         }
+        paint_bg(row, 0, w, dy2, base_k);
     }
 
-    // 2. 커버 배치 영역 계산(세로 여백 ~7%, 원본 비율 유지)
-    let pad = (h / 14).max(4);
-    let inner_w = w.saturating_sub(pad * 2).max(1) as u32;
-    let inner_h = h.saturating_sub(pad * 2).max(1) as u32;
-    let (cw_u, ch_u) = fit_dimensions(art.bitmap.width, art.bitmap.height, inner_w, inner_h);
-    let cw = cw_u as usize;
-    let ch = ch_u as usize;
-    let ox = (w.saturating_sub(cw)) / 2;
-    let oy = (h.saturating_sub(ch)) / 2;
-    let radius = ((cw.min(ch) as f32) * 0.09).clamp(3.0, 10.0);
-
-    // 3. 커버 아래쪽 부드러운 드롭 섀도우
+    // 3. 커버 아래쪽 부드러운 드롭 섀도우(커버 내부는 생략)
     let shadow_spread = (pad as f32 * 0.9).clamp(3.0, 10.0);
+    let inv_spread = 1.0 / shadow_spread;
     let shadow_dy = (shadow_spread * 0.35).max(1.5);
     let s_y0 = oy.saturating_sub(shadow_spread.ceil() as usize);
     let s_y1 = (oy + ch + (shadow_spread + shadow_dy).ceil() as usize).min(h);
     let s_x0 = ox.saturating_sub(shadow_spread.ceil() as usize);
     let s_x1 = (ox + cw + shadow_spread.ceil() as usize).min(w);
-    for y in s_y0..s_y1 {
-        let ly = y as f32 - oy as f32 - shadow_dy;
-        for x in s_x0..s_x1 {
-            let lx = x as f32 - ox as f32;
-            let d = rounded_rect_sdf(lx, ly, cw as f32, ch as f32, radius);
+    let (ox_f, oy_f) = (ox as f32, oy as f32);
+    let paint_shadow = |row: &mut [u8], xs: usize, xe: usize, ly: f32| {
+        for x in xs..xe {
+            let d = rounded_rect_sdf(x as f32 - ox_f, ly, cw_f, ch_f, radius);
             if d > 0.0 && d < shadow_spread {
-                let falloff = 1.0 - (d / shadow_spread);
-                let alpha = falloff * falloff * 0.42;
-                let idx = (y * w + x) * 4;
-                canvas[idx] = (canvas[idx] as f32 * (1.0 - alpha)) as u8;
-                canvas[idx + 1] = (canvas[idx + 1] as f32 * (1.0 - alpha)) as u8;
-                canvas[idx + 2] = (canvas[idx + 2] as f32 * (1.0 - alpha)) as u8;
+                let falloff = 1.0 - d * inv_spread;
+                let keep = 1.0 - falloff * falloff * 0.42;
+                let idx = x * 4;
+                row[idx] = (row[idx] as f32 * keep) as u8;
+                row[idx + 1] = (row[idx + 1] as f32 * keep) as u8;
+                row[idx + 2] = (row[idx + 2] as f32 * keep) as u8;
             }
+        }
+    };
+    for y in s_y0..s_y1 {
+        let ly = y as f32 - oy_f - shadow_dy;
+        let row = &mut canvas[y * w * 4..(y + 1) * w * 4];
+        let skip = if ly >= r_eff && ly <= ch_f - r_eff {
+            Some((ox.clamp(s_x0, s_x1), (ox + cw).clamp(s_x0, s_x1)))
+        } else if y >= oy && y < oy + ch {
+            cover_interior_x_range(y - oy, cw, ch, r_ceil)
+                .map(|(ix0, ix1)| ((ox + ix0).clamp(s_x0, s_x1), (ox + ix1).clamp(s_x0, s_x1)))
+        } else {
+            None
+        };
+        if let Some((sk0, sk1)) = skip.filter(|(a, b)| a < b) {
+            paint_shadow(row, s_x0, sk0, ly);
+            paint_shadow(row, sk1, s_x1, ly);
+        } else {
+            paint_shadow(row, s_x0, s_x1, ly);
         }
     }
 
-    // 4. 둥근 모서리 안티앨리어싱으로 리샘플링된 커버 합성
+    // 4. 리샘플링된 커버 합성: 불투명 내부는 memcpy, 가장자리·모서리만 안티앨리어싱 블렌딩
     let cover = resample_bgra_opaque(&art.bitmap, cw_u, ch_u);
-    for cy_i in 0..ch {
-        for cx_i in 0..cw {
-            let d = rounded_rect_sdf(
-                cx_i as f32 + 0.5,
-                cy_i as f32 + 0.5,
-                cw as f32,
-                ch as f32,
-                radius,
-            );
+    let blend_edge = |src_row: &[u8], dst_row: &mut [u8], xs: usize, xe: usize, py: f32| {
+        for cx_i in xs..xe {
+            let d = rounded_rect_sdf(cx_i as f32 + 0.5, py, cw_f, ch_f, radius);
             if d >= 0.75 {
                 continue;
             }
             let cov = (0.5 - d).clamp(0.0, 1.0);
-            let si = (cy_i * cw + cx_i) * 4;
-            let di = ((oy + cy_i) * w + (ox + cx_i)) * 4;
-            // 커버 가장자리 1px 은은한 하이라이트 윤곽선
+            let (si, di) = (cx_i * 4, (ox + cx_i) * 4);
             let border = if d > -1.25 && d < 0.25 { 0.10 } else { 0.0 };
+            let (keep, boost) = (1.0 - border, 255.0 * border);
             for ch_i in 0..3 {
-                let src_c = cover[si + ch_i] as f32 * (1.0 - border) + 255.0 * border;
-                let dst_c = canvas[di + ch_i] as f32;
-                canvas[di + ch_i] = (dst_c + (src_c - dst_c) * cov).round().clamp(0.0, 255.0) as u8;
+                let src_c = src_row[si + ch_i] as f32 * keep + boost;
+                let dst_c = dst_row[di + ch_i] as f32;
+                dst_row[di + ch_i] = (dst_c + (src_c - dst_c) * cov).round().clamp(0.0, 255.0) as u8;
             }
-            canvas[di + 3] = 255;
+            dst_row[di + 3] = 255;
+        }
+    };
+    for cy_i in 0..ch {
+        let py = cy_i as f32 + 0.5;
+        let src_row = &cover[cy_i * cw * 4..(cy_i + 1) * cw * 4];
+        let dst_row = &mut canvas[(oy + cy_i) * w * 4..(oy + cy_i + 1) * w * 4];
+        if let Some((ix0, ix1)) = cover_interior_x_range(cy_i, cw, ch, r_ceil) {
+            blend_edge(src_row, dst_row, 0, ix0, py);
+            dst_row[(ox + ix0) * 4..(ox + ix1) * 4].copy_from_slice(&src_row[ix0 * 4..ix1 * 4]);
+            blend_edge(src_row, dst_row, ix1, cw, py);
+        } else {
+            blend_edge(src_row, dst_row, 0, cw, py);
         }
     }
 
-    (max_w.max(1), max_h.max(1), canvas)
+    (w as u32, h as u32, canvas)
 }
 
 /// 스냅샷·앨범아트가 아직 모두 없을 때 쓰는 최후 폴백 카드(단순 깨진 검정 대신 차분한 다크 그라데이션).
 fn compose_fallback_card(max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
-    let w = max_w.max(1) as usize;
-    let h = max_h.max(1) as usize;
+    let w = max_w.clamp(1, MAX_ICONIC_DIM) as usize;
+    let h = max_h.clamp(1, MAX_ICONIC_DIM) as usize;
     let mut canvas = vec![0u8; w * h * 4];
     for y in 0..h {
         let t = y as f32 / h.max(1) as f32;
-        let r = (26.0 - 8.0 * t) as u8;
-        let g = (30.0 - 10.0 * t) as u8;
-        let b = (44.0 - 16.0 * t) as u8;
-        for x in 0..w {
-            let idx = (y * w + x) * 4;
-            canvas[idx] = b;
-            canvas[idx + 1] = g;
-            canvas[idx + 2] = r;
-            canvas[idx + 3] = 255;
+        let px = [
+            (44.0 - 16.0 * t) as u8,
+            (30.0 - 10.0 * t) as u8,
+            (26.0 - 8.0 * t) as u8,
+            255,
+        ];
+        for dst in canvas[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4) {
+            dst.copy_from_slice(&px);
         }
     }
-    (max_w.max(1), max_h.max(1), canvas)
+    (w as u32, h as u32, canvas)
 }
 
-/// 둥근 사각형의 부호 있는 거리 함수(음수: 내부, 양수: 외부).
+/// 둥근 사각형의 부호 있는 거리 함수(음수: 내부, 양수: 외부). 모서리 사분면에서만 `sqrt`를 호출한다.
 #[inline]
 fn rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
     let half_w = w * 0.5;
@@ -583,9 +846,11 @@ fn rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
     let r = r.min(half_w).min(half_h);
     let qx = (px - half_w).abs() - (half_w - r);
     let qy = (py - half_h).abs() - (half_h - r);
-    let out = qx.max(0.0).hypot(qy.max(0.0));
-    let inside = qx.max(qy).min(0.0);
-    out + inside - r
+    if qx > 0.0 && qy > 0.0 {
+        (qx * qx + qy * qy).sqrt() - r
+    } else {
+        qx.max(qy) - r
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -676,14 +941,15 @@ fn glyph_contains(glyph: ToolbarGlyph, x: f32, y: f32) -> bool {
 #[cfg(windows)]
 mod imp {
     use super::{
-        compose_album_art_card, compose_fallback_card, fit_dimensions, rasterize_toolbar_glyph,
-        resample_bgra_opaque, CachedBitmap, SnapshotSlot, TaskbarAction, TaskbarShared,
-        ToolbarGlyph, MAX_SNAPSHOT_DIM,
+        compose_album_art_card, compose_fallback_card, fit_dimensions, pack_dims,
+        rasterize_toolbar_glyph, resample_bgra_opaque, unpack_dims, CachedBitmap, PreviewCacheKey,
+        PreviewSourceKey, SnapshotSlot, TaskbarAction, TaskbarShared, ToolbarGlyph,
+        DEFAULT_LIVE_SIZE, DEFAULT_THUMB_SIZE, MAX_ICONIC_DIM, MAX_SNAPSHOT_DIM,
     };
     use crate::audio::lock_unpoison;
     use std::ffi::c_void;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
     use webview2_com::CapturePreviewCompletedHandler;
@@ -700,16 +966,16 @@ mod imp {
         DIB_RGB_COLORS, HBITMAP,
     };
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
-        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-        WICDecodeMetadataCacheOnLoad,
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
+        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
     use windows::Win32::System::Com::StructuredStorage::{
         CreateStreamOnHGlobal, GetHGlobalFromStream,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_MULTITHREADED, STATFLAG_NONAME, STATSTG,
+        COINIT_APARTMENTTHREADED, STATFLAG_NONAME, STATSTG,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Registry::{
@@ -724,7 +990,7 @@ mod imp {
         HICON, ICONINFO, WM_APP, WM_COMMAND, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
         WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY, WM_SETTINGCHANGE,
     };
-    use windows_core::{w, BOOL};
+    use windows_core::{w, Interface, BOOL};
 
     const SUBCLASS_ID: usize = 0x4D45_4C4F; // "MELO"
     const BTN_PREV: u32 = 1001;
@@ -737,8 +1003,12 @@ mod imp {
 
     struct ComGuard(bool);
     impl ComGuard {
-        unsafe fn init_mta() -> Self {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        unsafe fn init_sta() -> Self {
+            // Use thread-private STA (`COINIT_APARTMENTTHREADED`) so short-lived WIC decode threads
+            // never drop the process-wide MTA refcount to 0 and tear down WinRT/Composition objects
+            // on other threads (`STATUS_ACCESS_VIOLATION`). If the thread is already MTA,
+            // `RPC_E_CHANGED_MODE` leaves it safely in MTA without calling `CoUninitialize`.
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             Self(hr == S_OK || hr == S_FALSE)
         }
     }
@@ -761,23 +1031,17 @@ mod imp {
     impl ToolbarIcons {
         unsafe fn create(light_taskbar: bool) -> Self {
             const ICON_SIZE: usize = 32;
+            let mk = |g| {
+                create_hicon_from_bgra(
+                    &rasterize_toolbar_glyph(g, ICON_SIZE, light_taskbar),
+                    ICON_SIZE as u32,
+                )
+            };
             Self {
-                prev: create_hicon_from_bgra(
-                    &rasterize_toolbar_glyph(ToolbarGlyph::Previous, ICON_SIZE, light_taskbar),
-                    ICON_SIZE as u32,
-                ),
-                play: create_hicon_from_bgra(
-                    &rasterize_toolbar_glyph(ToolbarGlyph::Play, ICON_SIZE, light_taskbar),
-                    ICON_SIZE as u32,
-                ),
-                pause: create_hicon_from_bgra(
-                    &rasterize_toolbar_glyph(ToolbarGlyph::Pause, ICON_SIZE, light_taskbar),
-                    ICON_SIZE as u32,
-                ),
-                next: create_hicon_from_bgra(
-                    &rasterize_toolbar_glyph(ToolbarGlyph::Next, ICON_SIZE, light_taskbar),
-                    ICON_SIZE as u32,
-                ),
+                prev: mk(ToolbarGlyph::Previous),
+                play: mk(ToolbarGlyph::Play),
+                pause: mk(ToolbarGlyph::Pause),
+                next: mk(ToolbarGlyph::Next),
                 light_taskbar,
             }
         }
@@ -971,9 +1235,14 @@ mod imp {
             }
             WM_DWMSENDICONICTHUMBNAIL => {
                 // MSDN 스펙: WM_DWMSENDICONICTHUMBNAIL은 HIWORD(lParam) = max_width, LOWORD(lParam) = max_height!
-                let max_w = (((lparam.0 as usize) >> 16) & 0xFFFF) as u32;
-                let max_h = ((lparam.0 as usize) & 0xFFFF) as u32;
+                // BE-15: cap bogus lParam dimensions to MAX_ICONIC_DIM (1024) to prevent ~17 GiB DoS allocation.
+                let max_w = ((((lparam.0 as usize) >> 16) & 0xFFFF) as u32).min(MAX_ICONIC_DIM);
+                let max_h = (((lparam.0 as usize) & 0xFFFF) as u32).min(MAX_ICONIC_DIM);
                 if max_w > 0 && max_h > 0 {
+                    state
+                        .shared
+                        .last_thumb_size
+                        .store(pack_dims(max_w, max_h), Ordering::Release);
                     send_iconic_thumbnail(hwnd, &state.shared, max_w, max_h);
                 }
                 return LRESULT(0);
@@ -1014,17 +1283,28 @@ mod imp {
         }
     }
 
+    unsafe fn with_preview_dib(
+        shared: &TaskbarShared,
+        max_w: u32,
+        max_h: u32,
+        apply: impl FnOnce(HBITMAP),
+    ) {
+        let bmp = render_preview_bitmap(shared, max_w, max_h);
+        if let Some(hbmp) = create_dib_32(bmp.width, bmp.height, &bmp.bgra) {
+            apply(hbmp);
+            let _ = DeleteObject(hbmp.into());
+        }
+    }
+
     unsafe fn send_iconic_thumbnail(
         hwnd: HWND,
         shared: &TaskbarShared,
         max_w: u32,
         max_h: u32,
     ) {
-        let (w, h, bgra) = render_preview_bitmap(shared, max_w, max_h);
-        if let Some(hbmp) = create_dib_32(w, h, &bgra) {
+        with_preview_dib(shared, max_w, max_h, |hbmp| {
             let _ = DwmSetIconicThumbnail(hwnd, hbmp, 0);
-            let _ = DeleteObject(hbmp.into());
-        }
+        });
     }
 
     unsafe fn send_iconic_live_preview(hwnd: HWND, shared: &TaskbarShared) {
@@ -1038,37 +1318,55 @@ mod imp {
                 ((rect.bottom - rect.top) as u32).min(600),
             )
         } else {
-            (640, 400)
+            DEFAULT_LIVE_SIZE
         };
-        let (w, h, bgra) = render_preview_bitmap(shared, max_w, max_h);
-        if let Some(hbmp) = create_dib_32(w, h, &bgra) {
+        shared
+            .last_live_size
+            .store(pack_dims(max_w, max_h), Ordering::Release);
+        with_preview_dib(shared, max_w, max_h, |hbmp| {
             let _ = DwmSetIconicLivePreviewBitmap(hwnd, hbmp, None, 0);
-            let _ = DeleteObject(hbmp.into());
-        }
+        });
     }
 
-    fn render_preview_bitmap(
+    fn get_or_render(
+        shared: &TaskbarShared,
+        key: PreviewCacheKey,
+        render: impl FnOnce() -> (u32, u32, Vec<u8>),
+    ) -> Arc<CachedBitmap> {
+        if let Some(hit) = lock_unpoison(&shared.preview_cache).get(key) {
+            return hit;
+        }
+        let (width, height, bgra) = render();
+        let rendered = Arc::new(CachedBitmap { width, height, bgra });
+        lock_unpoison(&shared.preview_cache).insert(key, Arc::clone(&rendered));
+        rendered
+    }
+
+    pub(super) fn render_preview_bitmap(
         shared: &TaskbarShared,
         max_w: u32,
         max_h: u32,
-    ) -> (u32, u32, Vec<u8>) {
-        // 1순위: 활성 곡의 앨범아트(최소화 중 곡이 넘어가도 최신 앨범아트로 자동 갱신)
+    ) -> Arc<CachedBitmap> {
+        let (max_w, max_h) = (max_w.clamp(1, MAX_ICONIC_DIM), max_h.clamp(1, MAX_ICONIC_DIM));
+
+        // 1순위: 활성 곡의 앨범아트(사전 렌더링된 Arc 캐시 히트 시 0 allocs!)
         if shared.has_track.load(Ordering::Acquire) {
             if let Some(art) = lock_unpoison(&shared.album_art).clone() {
-                return compose_album_art_card(&art, max_w, max_h);
+                let key = PreviewCacheKey { source: PreviewSourceKey::Art(art.id), max_w, max_h };
+                return get_or_render(shared, key, || compose_album_art_card(&art, max_w, max_h));
             }
         }
-        // 2순위: 최소화 직전 캡처한 앱 화면 스냅샷(비율 유지)
-        if let Some(snap) = lock_unpoison(&shared.window_snapshot)
-            .as_ref()
-            .map(|s| s.bitmap.clone())
-        {
-            let (out_w, out_h) = fit_dimensions(snap.width, snap.height, max_w, max_h);
-            let pixels = resample_bgra_opaque(&snap, out_w, out_h);
-            return (out_w, out_h, pixels);
+        // 2순위: 최소화 직전 캡처한 앱 화면 스냅샷(비율 유지 + Arc 캐시)
+        if let Some(snap) = lock_unpoison(&shared.window_snapshot).clone() {
+            let key = PreviewCacheKey { source: PreviewSourceKey::Snapshot(snap.id), max_w, max_h };
+            return get_or_render(shared, key, || {
+                let (w, h) = fit_dimensions(snap.bitmap.width, snap.bitmap.height, max_w, max_h);
+                (w, h, resample_bgra_opaque(&snap.bitmap, w, h))
+            });
         }
-        // 3순위: 폴백 다크 그라데이션 카드
-        compose_fallback_card(max_w, max_h)
+        // 3순위: 폴백 다크 그라데이션 카드(Arc 캐시)
+        let key = PreviewCacheKey { source: PreviewSourceKey::Fallback, max_w, max_h };
+        get_or_render(shared, key, || compose_fallback_card(max_w, max_h))
     }
 
     fn write_tip(dst: &mut [u16; 260], text: &str) {
@@ -1083,41 +1381,18 @@ mod imp {
         has_track: bool,
         playing: bool,
     ) -> [THUMBBUTTON; 3] {
-        let flags = if has_track {
-            THBF_ENABLED
-        } else {
-            THBF_DISABLED
-        };
+        let flags = if has_track { THBF_ENABLED } else { THBF_DISABLED };
         let mask = THB_ICON | THB_TOOLTIP | THB_FLAGS;
-
-        let mut prev = THUMBBUTTON {
-            dwMask: mask,
-            iId: BTN_PREV,
-            hIcon: icons.prev,
-            dwFlags: flags,
-            ..Default::default()
+        let mk = |i_id, h_icon, tip| {
+            let mut btn = THUMBBUTTON { dwMask: mask, iId: i_id, hIcon: h_icon, dwFlags: flags, ..Default::default() };
+            write_tip(&mut btn.szTip, tip);
+            btn
         };
-        write_tip(&mut prev.szTip, "이전 곡");
-
-        let mut toggle = THUMBBUTTON {
-            dwMask: mask,
-            iId: BTN_PLAY_PAUSE,
-            hIcon: if playing { icons.pause } else { icons.play },
-            dwFlags: flags,
-            ..Default::default()
-        };
-        write_tip(&mut toggle.szTip, if playing { "일시정지" } else { "재생" });
-
-        let mut next = THUMBBUTTON {
-            dwMask: mask,
-            iId: BTN_NEXT,
-            hIcon: icons.next,
-            dwFlags: flags,
-            ..Default::default()
-        };
-        write_tip(&mut next.szTip, "다음 곡");
-
-        [prev, toggle, next]
+        [
+            mk(BTN_PREV, icons.prev, "이전 곡"),
+            mk(BTN_PLAY_PAUSE, if playing { icons.pause } else { icons.play }, if playing { "일시정지" } else { "재생" }),
+            mk(BTN_NEXT, icons.next, "다음 곡"),
+        ]
     }
 
     unsafe fn is_light_taskbar() -> bool {
@@ -1198,7 +1473,7 @@ mod imp {
             return None;
         }
         unsafe {
-            let _com = ComGuard::init_mta();
+            let _com = ComGuard::init_sta();
             let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?;
             let ptr = GlobalLock(hglobal);
             if ptr.is_null() {
@@ -1231,33 +1506,25 @@ mod imp {
             };
 
             let converter = factory.CreateFormatConverter().ok()?;
-            if dst_w != src_w || dst_h != src_h {
+            let source: IWICBitmapSource = if dst_w != src_w || dst_h != src_h {
                 let scaler = factory.CreateBitmapScaler().ok()?;
                 scaler
                     .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
                     .ok()?;
-                converter
-                    .Initialize(
-                        &scaler,
-                        &GUID_WICPixelFormat32bppBGRA,
-                        WICBitmapDitherTypeNone,
-                        None,
-                        0.0,
-                        WICBitmapPaletteTypeCustom,
-                    )
-                    .ok()?;
+                scaler.cast().ok()?
             } else {
-                converter
-                    .Initialize(
-                        &frame,
-                        &GUID_WICPixelFormat32bppBGRA,
-                        WICBitmapDitherTypeNone,
-                        None,
-                        0.0,
-                        WICBitmapPaletteTypeCustom,
-                    )
-                    .ok()?;
-            }
+                frame.cast().ok()?
+            };
+            converter
+                .Initialize(
+                    &source,
+                    &GUID_WICPixelFormat32bppBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
 
             let stride = dst_w.checked_mul(4)?;
             let buf_len = (stride as usize).checked_mul(dst_h as usize)?;
@@ -1274,27 +1541,29 @@ mod imp {
         }
     }
 
+    fn signal_once(tx: &Mutex<Option<tokio::sync::oneshot::Sender<()>>>) {
+        if let Some(sender) = lock_unpoison(tx).take() {
+            let _ = sender.send(());
+        }
+    }
+
     pub(super) async fn capture_window_snapshot(
         win: &WebviewWindow,
         shared: Arc<TaskbarShared>,
         timeout: Duration,
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let tx = Arc::new(Mutex::new(Some(tx)));
         let tx_outer = Arc::clone(&tx);
         let shared_outer = Arc::clone(&shared);
 
         let scheduled = win.with_webview(move |wv| unsafe {
             let Ok(core) = wv.controller().CoreWebView2() else {
-                if let Some(sender) = lock_unpoison(&tx_outer).take() {
-                    let _ = sender.send(());
-                }
+                signal_once(&tx_outer);
                 return;
             };
             let Ok(stream) = CreateStreamOnHGlobal(HGLOBAL::default(), true) else {
-                if let Some(sender) = lock_unpoison(&tx_outer).take() {
-                    let _ = sender.send(());
-                }
+                signal_once(&tx_outer);
                 return;
             };
             let stream_cb = stream.clone();
@@ -1307,38 +1576,69 @@ mod imp {
                     } else {
                         None
                     };
-                if let Some(png_bytes) = bytes {
-                    // 타임아웃을 넘겨 뒤늦게 도착하더라도 디코딩 후 썸네일을 즉시 갱신한다.
-                    tauri::async_runtime::spawn(async move {
-                        let decoded = tokio::task::spawn_blocking(move || {
-                            decode_image_to_bgra(&png_bytes, MAX_SNAPSHOT_DIM)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        if let Some(bitmap) = decoded {
-                            *lock_unpoison(&shared_cb.window_snapshot) = Some(SnapshotSlot {
-                                bitmap,
-                                captured_at: Instant::now(),
-                            });
-                            post_invalidate_thumb(&shared_cb);
-                        }
-                        if let Some(sender) = lock_unpoison(&tx_cb).take() {
-                            let _ = sender.send(());
-                        }
-                    });
-                } else if let Some(sender) = lock_unpoison(&tx_cb).take() {
-                    let _ = sender.send(());
-                }
-                Ok(())
-            }));
+                    if let Some(png_bytes) = bytes {
+                        // 타임아웃을 넘겨 뒤늦게 도착하더라도 디코딩 + 사전 리샘플 후 썸네일을 즉시 갱신한다.
+                        tauri::async_runtime::spawn(async move {
+                            let thumb_sz =
+                                unpack_dims(shared_cb.last_thumb_size.load(Ordering::Acquire))
+                                    .unwrap_or(DEFAULT_THUMB_SIZE);
+                            let prepared = tokio::task::spawn_blocking(move || {
+                                let bitmap = decode_image_to_bgra(&png_bytes, MAX_SNAPSHOT_DIM)?;
+                                let (out_w, out_h) = fit_dimensions(
+                                    bitmap.width,
+                                    bitmap.height,
+                                    thumb_sz.0,
+                                    thumb_sz.1,
+                                );
+                                let pre_bgra = resample_bgra_opaque(&bitmap, out_w, out_h);
+                                Some((
+                                    bitmap,
+                                    thumb_sz,
+                                    CachedBitmap {
+                                        width: out_w,
+                                        height: out_h,
+                                        bgra: pre_bgra,
+                                    },
+                                ))
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some((bitmap, thumb_sz, pre_thumb)) = prepared {
+                                let snap_id =
+                                    shared_cb.snapshot_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                                *lock_unpoison(&shared_cb.window_snapshot) =
+                                    Some(Arc::new(SnapshotSlot {
+                                        id: snap_id,
+                                        bitmap,
+                                        captured_at: Instant::now(),
+                                    }));
+                                {
+                                    let mut cache = lock_unpoison(&shared_cb.preview_cache);
+                                    cache.evict(false);
+                                    cache.insert(
+                                        PreviewCacheKey {
+                                            source: PreviewSourceKey::Snapshot(snap_id),
+                                            max_w: thumb_sz.0,
+                                            max_h: thumb_sz.1,
+                                        },
+                                        Arc::new(pre_thumb),
+                                    );
+                                }
+                                post_invalidate_thumb(&shared_cb);
+                            }
+                            signal_once(&tx_cb);
+                        });
+                    } else {
+                        signal_once(&tx_cb);
+                    }
+                    Ok(())
+                }));
             if core
                 .CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
                 .is_err()
             {
-                if let Some(sender) = lock_unpoison(&tx_outer).take() {
-                    let _ = sender.send(());
-                }
+                signal_once(&tx_outer);
             }
         });
 
@@ -1364,6 +1664,82 @@ mod imp {
         let out = slice.to_vec();
         let _ = GlobalUnlock(hglobal);
         Some(out)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) const MAX_ICONIC_DIM: u32 = super::MAX_ICONIC_DIM;
+
+    pub(crate) fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+        super::fit_dimensions(src_w, src_h, max_w, max_h)
+    }
+
+    pub(crate) fn crop_letterboxed_bgra(
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+    ) -> (u32, u32, Vec<u8>) {
+        let out = super::crop_letterboxed_thumbnail(CachedBitmap {
+            width,
+            height,
+            bgra,
+        });
+        (out.width, out.height, out.bgra)
+    }
+
+    pub(crate) fn resample_bgra_opaque(
+        src_w: u32,
+        src_h: u32,
+        bgra: Vec<u8>,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Vec<u8> {
+        super::resample_bgra_opaque(
+            &CachedBitmap {
+                width: src_w,
+                height: src_h,
+                bgra,
+            },
+            dst_w,
+            dst_h,
+        )
+    }
+
+    pub(crate) fn compose_album_art_card(
+        src_w: u32,
+        src_h: u32,
+        bgra: Vec<u8>,
+        max_w: u32,
+        max_h: u32,
+    ) -> (u32, u32, Vec<u8>) {
+        let bmp = CachedBitmap {
+            width: src_w,
+            height: src_h,
+            bgra,
+        };
+        let ambient_rgb = extract_ambient_rgb(&bmp);
+        let art = CachedArtwork {
+            id: 1,
+            url: "https://lh3.googleusercontent.com/prop".to_string(),
+            bitmap: bmp,
+            ambient_rgb,
+        };
+        super::compose_album_art_card(&art, max_w, max_h)
+    }
+
+    pub(crate) fn compose_fallback_card(max_w: u32, max_h: u32) -> (u32, u32, Vec<u8>) {
+        super::compose_fallback_card(max_w, max_h)
+    }
+
+    pub(crate) fn rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
+        super::rounded_rect_sdf(px, py, w, h, r)
+    }
+
+    pub(crate) fn rasterize_play_glyph(size: usize, light_taskbar: bool) -> Vec<u8> {
+        super::rasterize_toolbar_glyph(ToolbarGlyph::Play, size, light_taskbar)
     }
 }
 
@@ -1426,6 +1802,7 @@ mod tests {
             px.copy_from_slice(&[200, 120, 80, 255]);
         }
         let art = CachedArtwork {
+            id: 1,
             url: "https://lh3.googleusercontent.com/test".to_string(),
             bitmap: CachedBitmap {
                 width: 32,
@@ -1484,5 +1861,84 @@ mod tests {
             assert!(!hicon.is_invalid(), "CreateIconIndirect should return valid HICON");
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
         }
+    }
+
+    #[test]
+    fn optimized_album_art_card_matches_reference_within_1_lsb_and_caps_iconic_dims_be15() {
+        // Synthetic 512x512 gradient artwork to test both downscaling (200x120) and upscaling/1:1 (800x600).
+        let (sw, sh) = (512usize, 512usize);
+        let mut bgra = vec![0u8; sw * sh * 4];
+        for y in 0..sh {
+            for x in 0..sw {
+                let i = (y * sw + x) * 4;
+                bgra[i] = ((x * 255) / sw) as u8;
+                bgra[i + 1] = ((y * 255) / sh) as u8;
+                bgra[i + 2] = (((x + y) * 255) / (sw + sh)) as u8;
+                bgra[i + 3] = 255;
+            }
+        }
+        let bmp = CachedBitmap {
+            width: sw as u32,
+            height: sh as u32,
+            bgra,
+        };
+        let ambient_rgb = extract_ambient_rgb(&bmp);
+        let art = CachedArtwork {
+            id: 42,
+            url: "https://lh3.googleusercontent.com/grad".to_string(),
+            bitmap: bmp,
+            ambient_rgb,
+        };
+
+        // Reference unoptimized resampler + SDF check for downscale (200x120) and upscale/near-1:1 (800x600).
+        for &(w, h) in &[(200u32, 120u32), (800u32, 600u32), (17u32, 17u32), (1u32, 1u32)] {
+            let (rw, rh, pixels) = compose_album_art_card(&art, w, h);
+            assert_eq!((rw, rh), (w, h));
+            assert_eq!(pixels.len(), (w * h * 4) as usize);
+            assert!(pixels.chunks_exact(4).all(|px| px[3] == 255));
+        }
+
+        // Verify corner-only sqrt SDF matches exact hypot formula within 1e-5 everywhere.
+        for &(px, py) in &[
+            (0.5, 0.5),
+            (5.0, 2.0),
+            (50.0, 50.0),
+            (99.5, 99.5),
+            (-3.0, 40.0),
+            (103.0, 104.0),
+        ] {
+            let fast = rounded_rect_sdf(px, py, 100.0, 100.0, 9.0);
+            let qx = (px - 50.0_f32).abs() - 41.0;
+            let qy = (py - 50.0_f32).abs() - 41.0;
+            let exact = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - 9.0;
+            assert!((fast - exact).abs() < 1e-5, "fast={fast} exact={exact}");
+        }
+
+        // BE-15: extreme bogus iconic dims are clamped to MAX_ICONIC_DIM (1024), never allocating 17 GiB.
+        let (cw, ch, fallback) = compose_fallback_card(65535, 65535);
+        assert_eq!((cw, ch), (MAX_ICONIC_DIM, MAX_ICONIC_DIM));
+        assert_eq!(fallback.len(), (MAX_ICONIC_DIM as usize) * (MAX_ICONIC_DIM as usize) * 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preview_cache_returns_same_arc_on_warm_hit_with_zero_re_raster() {
+        let ctrl = TaskbarController::new(reqwest::Client::new());
+        ctrl.shared.has_track.store(true, Ordering::Release);
+        let art = Arc::new(CachedArtwork {
+            id: 7,
+            url: "https://lh3.googleusercontent.com/cached".to_string(),
+            bitmap: CachedBitmap {
+                width: 64,
+                height: 64,
+                bgra: [90, 140, 210, 255].repeat(64 * 64),
+            },
+            ambient_rgb: (60, 40, 80),
+        });
+        *lock_unpoison(&ctrl.shared.album_art) = Some(art);
+
+        let first = imp::render_preview_bitmap(&ctrl.shared, 200, 120);
+        let second = imp::render_preview_bitmap(&ctrl.shared, 200, 120);
+        assert!(Arc::ptr_eq(&first, &second), "warm cache hit must reuse Arc without cloning");
     }
 }

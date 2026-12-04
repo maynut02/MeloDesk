@@ -5,11 +5,12 @@ use rand::Rng;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::ptp::{at_instant, PtpClock};
+use super::ZeroizingKey;
 
 pub const AIRPLAY_SAMPLE_RATE: u32 = 44_100;
 pub const AIRPLAY_CHANNELS: usize = 2;
@@ -76,7 +77,7 @@ pub struct AirPlayTransport {
     audio_socket: UdpSocket,
     timing_port: u16,
     control_port: u16,
-    cipher_key: Option<[u8; 32]>,
+    cipher_key: Option<ZeroizingKey>,
     lead_frames: u32,
     ssrc: u32,
     ptp: Option<Arc<PtpClock>>,
@@ -165,7 +166,7 @@ impl AirPlayTransport {
         &mut self,
         data_port: u16,
         control_port: u16,
-        key: [u8; 32],
+        key: ZeroizingKey,
         lead_frames: u32,
         ssrc: u32,
         ptp: Option<Arc<PtpClock>>,
@@ -173,9 +174,6 @@ impl AirPlayTransport {
         self.lead_frames = lead_frames;
         self.ssrc = ssrc;
         self.ptp = ptp;
-        if let Some(ref mut old_key) = self.cipher_key {
-            zeroize_bytes(old_key);
-        }
         self.cipher_key = Some(key);
 
         let receiver = self.shared.receiver;
@@ -247,9 +245,6 @@ impl AirPlayTransport {
 impl Drop for AirPlayTransport {
     fn drop(&mut self) {
         self.stop();
-        if let Some(ref mut key) = self.cipher_key {
-            zeroize_bytes(key);
-        }
     }
 }
 
@@ -259,13 +254,43 @@ fn bind_ephemeral_udp(local: IpAddr) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
+struct NtpOrigin {
+    instant: Instant,
+    ntp: u64,
+}
+
+fn ntp_origin() -> &'static NtpOrigin {
+    static ORIGIN: OnceLock<NtpOrigin> = OnceLock::new();
+    ORIGIN.get_or_init(|| {
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = dur.as_secs().wrapping_add(NTP_EPOCH_OFFSET_SECS);
+        let frac = ((dur.subsec_nanos() as u64) << 32) / 1_000_000_000;
+        NtpOrigin {
+            instant: Instant::now(),
+            ntp: (secs << 32) | frac,
+        }
+    })
+}
+
+/// Computes an NTP 32.32 fixed-point timestamp anchored to a monotonic `NtpOrigin`,
+/// keeping `run_timing_loop` and `send_sync` immune to OS wall-clock steps.
+fn ntp_at_instant(origin: &NtpOrigin, instant: Instant) -> u64 {
+    let elapsed = instant.saturating_duration_since(origin.instant);
+    let delta_secs = elapsed.as_secs();
+    let delta_frac = ((elapsed.subsec_nanos() as u64) << 32) / 1_000_000_000;
+    origin.ntp.wrapping_add((delta_secs << 32) | delta_frac)
+}
+
 fn now_ntp() -> u64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = dur.as_secs().wrapping_add(NTP_EPOCH_OFFSET_SECS);
-    let frac = ((dur.subsec_nanos() as u64) << 32) / 1_000_000_000;
-    (secs << 32) | frac
+    ntp_at_instant(ntp_origin(), Instant::now())
+}
+
+#[inline]
+fn frames_to_duration(frames: u64) -> Duration {
+    let ns = (frames as u128 * 1_000_000_000u128) / AIRPLAY_SAMPLE_RATE as u128;
+    Duration::new((ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32)
 }
 
 fn run_timing_loop(shared: Arc<TransportShared>, socket: UdpSocket) {
@@ -382,14 +407,14 @@ fn run_rtp_pump(
     shared: Arc<TransportShared>,
     audio_sock: UdpSocket,
     control_sock: UdpSocket,
-    mut key: [u8; 32],
+    key: ZeroizingKey,
     lead: u32,
     ssrc: u32,
     ptp: Option<Arc<PtpClock>>,
     mut pull_pcm: PcmPullFn,
 ) {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-    zeroize_bytes(&mut key);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key));
+    drop(key);
     let _mmcss = MmcssGuard::enter();
     let timer = HighResTimer::new();
 
@@ -402,7 +427,6 @@ fn run_rtp_pump(
     retransmit_frame[1] = 0xD6;
 
     let start_instant = Instant::now();
-    let start_ntp = now_ntp();
     let mut frames_sent: u64 = 0;
     let mut next_sync: u64 = 0;
     let mut silent_frames: u64 = 0;
@@ -416,15 +440,11 @@ fn run_rtp_pump(
     } else {
         0
     };
-    let advance_dur = Duration::from_nanos(
-        (advance_frames as u64) * 1_000_000_000 / AIRPLAY_SAMPLE_RATE as u64,
-    );
-    let lead_dur =
-        Duration::from_nanos((lead as u64) * 1_000_000_000 / AIRPLAY_SAMPLE_RATE as u64);
+    let advance_dur = frames_to_duration(advance_frames as u64);
+    let lead_dur = frames_to_duration(lead as u64);
 
     while !shared.stop.load(Ordering::Acquire) {
-        let nominal_offset =
-            Duration::from_nanos(frames_sent * 1_000_000_000 / AIRPLAY_SAMPLE_RATE as u64);
+        let nominal_offset = frames_to_duration(frames_sent);
         let scheduled = start_instant + nominal_offset;
         let send_target = scheduled.checked_sub(advance_dur).unwrap_or(start_instant);
         let actual_now = Instant::now();
@@ -445,8 +465,8 @@ fn run_rtp_pump(
         }
 
         let actual_advance = scheduled.saturating_duration_since(actual_now);
-        let early_frames = ((actual_advance.as_nanos() as u64 * AIRPLAY_SAMPLE_RATE as u64)
-            / 1_000_000_000) as u32;
+        let early_frames = ((actual_advance.as_nanos() * AIRPLAY_SAMPLE_RATE as u128)
+            / 1_000_000_000u128) as u32;
 
         // Pull 352 stereo f32 frames directly from NativeAudioEngine's DSP/crossfade/EQ callback
         // and encode big-endian PCM directly into `rtp_buf` (avoiding intermediate 1408B copy).
@@ -484,8 +504,6 @@ fn run_rtp_pump(
                 lead,
                 actual_now,
                 scheduled,
-                start_instant,
-                start_ntp,
             );
             next_sync = frames_sent + AIRPLAY_SAMPLE_RATE as u64;
         }
@@ -564,8 +582,6 @@ fn send_sync(
     lead: u32,
     actual_now: Instant,
     scheduled: Instant,
-    start_instant: Instant,
-    start_ntp: u64,
 ) {
     sync[0] = if first { 0x90 } else { 0x80 };
     if let Some(clock) = ptp {
@@ -577,9 +593,7 @@ fn send_sync(
     sync[1] = 0xD4;
     sync[2..4].copy_from_slice(&7u16.to_be_bytes());
     sync[4..8].copy_from_slice(&rtp_ts.wrapping_sub(lead).to_be_bytes());
-    let elapsed_ns = scheduled.saturating_duration_since(start_instant).as_nanos();
-    let delta_ntp = ((elapsed_ns << 32) / 1_000_000_000u128) as u64;
-    let stamp = start_ntp.wrapping_add(delta_ntp);
+    let stamp = ntp_at_instant(ntp_origin(), scheduled);
     sync[8..16].copy_from_slice(&stamp.to_be_bytes());
     sync[16..20].copy_from_slice(&rtp_ts.to_be_bytes());
     let _ = control_sock.send(&sync[..20]);
@@ -717,6 +731,54 @@ impl MmcssGuard {
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    pub(crate) fn frames_to_duration(frames: u64) -> Duration {
+        super::frames_to_duration(frames)
+    }
+
+    pub(crate) fn encode_pcm_be_i16(pcm_f32: &[f32], dst_be: &mut [u8]) -> bool {
+        super::encode_pcm_be_i16(pcm_f32, dst_be)
+    }
+
+    pub(crate) fn ntp_monotonic_delta(base_ntp: u64, delta: Duration) -> (u64, u64) {
+        let now = Instant::now();
+        let origin = NtpOrigin {
+            instant: now,
+            ntp: base_ntp,
+        };
+        let t0 = super::ntp_at_instant(&origin, now);
+        let t1 = super::ntp_at_instant(&origin, now + delta);
+        (t0, t1)
+    }
+
+    pub(crate) fn retransmit_history_wrap_check(start_seq: u16, count: usize) -> Result<(), String> {
+        let mut hist = RetransmitHistory::new();
+        for i in 0..count {
+            let seq = start_seq.wrapping_add(i as u16);
+            let slot = (seq as usize) & HISTORY_MASK;
+            hist.seqs[slot] = i32::from(seq);
+            hist.packets[slot][0] = (seq & 0xff) as u8;
+            hist.packets[slot][1] = (seq >> 8) as u8;
+        }
+        // Last min(count, HISTORY_SLOTS) entries must be retrievable verbatim across u16 wrap.
+        let keep = count.min(HISTORY_SLOTS);
+        for offset in (count - keep)..count {
+            let seq = start_seq.wrapping_add(offset as u16);
+            let slot = (seq as usize) & HISTORY_MASK;
+            if hist.seqs[slot] != i32::from(seq)
+                || hist.packets[slot][0] != (seq & 0xff) as u8
+                || hist.packets[slot][1] != (seq >> 8) as u8
+            {
+                return Err(format!("AP-15: retransmit slot corrupted for seq {seq}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -763,5 +825,30 @@ mod tests {
             .map(|&c| i16::from_be_bytes(c))
             .collect();
         assert_eq!(decoded, vec![-32767, -32767, -16384, 0, 16384, 32767, 32767]);
+    }
+
+    #[test]
+    fn ap14_pacer_frames_to_duration_avoids_u64_overflow_past_4_84_days() {
+        // Exact AP-14 counterexample: packet #52,405,523 (frames_sent = 18_446_744_096) overflowed u64 * 1e9.
+        let prev = frames_to_duration(18_446_744_096 - RTP_FRAMES as u64);
+        let boundary = frames_to_duration(18_446_744_096);
+        assert!(boundary > prev);
+        assert_eq!(boundary.as_secs(), 418_293);
+        // Must also stay panic-free at u64::MAX.
+        let max_dur = frames_to_duration(u64::MAX);
+        assert!(max_dur > boundary);
+    }
+
+    #[test]
+    fn ap16b_ntp_monotonic_origin_stays_consistent_and_wraps_era0() {
+        let t0 = Instant::now();
+        let origin = NtpOrigin {
+            instant: t0,
+            ntp: (u32::MAX as u64) << 32,
+        };
+        assert_eq!(ntp_at_instant(&origin, t0), (u32::MAX as u64) << 32);
+        // +5s crosses Era 0 cleanly and stays locked to Instant delta (immune to wall-clock steps).
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(ntp_at_instant(&origin, t1), 4u64 << 32);
     }
 }

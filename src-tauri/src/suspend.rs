@@ -25,7 +25,13 @@ fn is_allowed_github_repo_path(path: &str) -> bool {
     }
     for seg in segments {
         let lower = seg.to_ascii_lowercase();
-        if seg == ".." || lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        if seg == ".."
+            || seg == "."
+            || lower.contains("%2e")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+            || lower.contains("%00")
+        {
             return false;
         }
     }
@@ -33,7 +39,7 @@ fn is_allowed_github_repo_path(path: &str) -> bool {
 }
 
 pub(crate) fn is_safe_external_url(raw: &str) -> Option<String> {
-    if raw.bytes().any(|b| b.is_ascii_control()) {
+    if raw.bytes().any(|b| b.is_ascii_control() || b == b'\\') {
         return None;
     }
     let url = Url::parse(raw).ok()?;
@@ -45,17 +51,104 @@ pub(crate) fn is_safe_external_url(raw: &str) -> Option<String> {
         return None;
     }
     let host = url.host_str()?;
+    let is_github = host.eq_ignore_ascii_case(GITHUB_HOST);
+    if is_github {
+        // Reject raw dot-segment traversal before Url::parse normalizes `/a/../b`.
+        let raw_path = raw
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+            .unwrap_or("")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        if raw_path.split('/').any(|s| s == ".." || s == ".") {
+            return None;
+        }
+    }
     let allowed = EXTERNAL_HOSTS.contains(&host)
-        || (host.eq_ignore_ascii_case(GITHUB_HOST) && is_allowed_github_repo_path(url.path()));
+        || (is_github && is_allowed_github_repo_path(url.path()));
     if !allowed {
         return None;
     }
     let canonical = url.as_str();
-    if canonical.bytes().any(|b| b.is_ascii_control()) {
+    if canonical.bytes().any(|b| b.is_ascii_control())
+        || canonical.as_bytes().windows(3).any(|w| w == b"%00")
+    {
         return None;
     }
     Some(canonical.to_string())
 }
+
+/// Validates a display DPI scale factor in the finite range `0.25..=16.0`, falling back to `1.0`.
+pub(crate) fn sanitize_scale(scale: f64) -> f64 {
+    if scale.is_finite() && (0.25..=16.0).contains(&scale) {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Validates a display DPI scale factor as a finite `f32` in `0.25..=16.0`, falling back to `1.0`.
+#[cfg(windows)]
+pub(crate) fn sanitize_scale_f32(scale: f64) -> f32 {
+    let s = scale as f32;
+    if scale.is_finite() && s.is_finite() && (0.25..=16.0).contains(&s) {
+        s
+    } else {
+        1.0
+    }
+}
+
+/// Returns the monitor work area `(left, top, right, bottom)` in physical pixels for the monitor nearest `(x, y)`.
+#[cfg(windows)]
+pub(crate) fn monitor_work_area_for_point(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let r = info.rcWork;
+            Some((r.left, r.top, r.right, r.bottom))
+        } else {
+            None
+        }
+    }
+}
+
+/// Raises a window to the topmost Z-order without moving/resizing it, optionally focusing it.
+#[cfg(windows)]
+pub(crate) fn raise_window_topmost(win: &WebviewWindow, focus: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if focus {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn raise_window_topmost(_win: &WebviewWindow, _focus: bool) {}
 
 #[cfg(windows)]
 pub(crate) fn open_external_url(url: &str) -> bool {
@@ -179,6 +272,240 @@ pub(crate) unsafe fn harden_core_webview2(
     }
 }
 
+/// Configures a transparent auxiliary app WebView2 (`tray.html`, `mini.html`, `mini-queue.html`):
+/// sets transparent background, applies common hardening, blocks new windows, restricts top-level
+/// navigation to `allowed_path`, and wires `ProcessFailed`.
+#[cfg(windows)]
+pub(crate) fn configure_transparent_app_webview(
+    win: &WebviewWindow,
+    allowed_path: &'static str,
+    on_process_failed: impl Fn() + Send + Sync + 'static,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller2, ICoreWebView2NavigationStartingEventArgs,
+        ICoreWebView2NewWindowRequestedEventArgs, COREWEBVIEW2_COLOR,
+    };
+    use webview2_com::{
+        NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    };
+    use windows_core::{Interface, PWSTR};
+
+    let _ = win.with_webview(move |wv| unsafe {
+        let controller = wv.controller();
+        if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+            let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                A: 0,
+                R: 0,
+                G: 0,
+                B: 0,
+            });
+        }
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+        harden_core_webview2(&core);
+        let mut nt = 0i64;
+        let _ = core.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(
+                move |_, args: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
+                    if let Some(args) = args {
+                        let _ = args.SetHandled(true);
+                    }
+                    Ok(())
+                },
+            )),
+            &mut nt,
+        );
+        let mut nav_token = 0i64;
+        let _ = core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(
+                move |_, args: Option<ICoreWebView2NavigationStartingEventArgs>| {
+                    if let Some(args) = args {
+                        let mut uri_ptr = PWSTR::null();
+                        if args.Uri(&mut uri_ptr).is_ok() {
+                            let uri = webview2_com::take_pwstr(uri_ptr);
+                            if !crate::is_allowed_app_page_navigation(&uri, allowed_path) {
+                                let _ = args.SetCancel(true);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )),
+            &mut nav_token,
+        );
+        let mut pf_token = 0i64;
+        let _ = core.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, _| {
+                on_process_failed();
+                Ok(())
+            })),
+            &mut pf_token,
+        );
+    });
+}
+
+#[cfg(windows)]
+unsafe fn set_memory_target_level(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    low: bool,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+
+    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        let _ = core19.SetMemoryUsageTargetLevel(level);
+    }
+}
+
+/// Shared WebView2 helper: hides controller and lowers memory target when `should_inactivate()` holds.
+#[cfg(windows)]
+pub(crate) fn mark_webview_inactive_if(
+    win: &WebviewWindow,
+    should_inactivate: impl Fn() -> bool + Send + 'static,
+) {
+    let _ = win.with_webview(move |wv| unsafe {
+        if !should_inactivate() {
+            return;
+        }
+        let controller = wv.controller();
+        let _ = controller.SetIsVisible(false);
+        if let Ok(core) = controller.CoreWebView2() {
+            set_memory_target_level(&core, true);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub(crate) fn mark_webview_inactive_if(_: &WebviewWindow, _: impl Fn() -> bool + Send + 'static) {}
+
+/// Shared WebView2 `ICoreWebView2_3::TrySuspend()` helper with generation-token race protection:
+/// verifies `can_suspend()` both inside `with_webview` AND inside `TrySuspendCompletedHandler`.
+/// If a concurrent wakeup/generation bump invalidated the suspend while in flight, immediately
+/// calls `Resume()` + `SetMemoryUsageTargetLevel(NORMAL)` + `SetIsVisible(true)`.
+#[cfg(windows)]
+pub(crate) fn try_suspend_webview_guarded(
+    win: &WebviewWindow,
+    suspended_flag: Arc<AtomicBool>,
+    can_suspend: impl Fn() -> bool + Send + Sync + 'static,
+    should_resume_on_stale: impl Fn() -> bool + Send + Sync + 'static,
+    on_suspended: impl Fn() + Send + 'static,
+    on_resumed_stale: impl Fn() + Send + 'static,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+
+    let can_suspend = Arc::new(can_suspend);
+    let _ = win.with_webview(move |wv| unsafe {
+        if !can_suspend() {
+            return;
+        }
+        let controller = wv.controller();
+        // WebView2 requires IsVisible == false before TrySuspend succeeds.
+        let _ = controller.SetIsVisible(false);
+        let Ok(core) = controller.CoreWebView2() else {
+            return;
+        };
+        set_memory_target_level(&core, true);
+        let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
+            return;
+        };
+        let can_cb = Arc::clone(&can_suspend);
+        let controller_cb = controller.clone();
+        let core3_cb = core3.clone();
+        let core_cb = core.clone();
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, is_successful| {
+            if hr.is_ok() && is_successful {
+                if can_cb() {
+                    suspended_flag.store(true, Ordering::SeqCst);
+                    on_suspended();
+                } else {
+                    suspended_flag.store(false, Ordering::SeqCst);
+                    if should_resume_on_stale() {
+                        let _ = core3_cb.Resume();
+                        set_memory_target_level(&core_cb, false);
+                        let _ = controller_cb.SetIsVisible(true);
+                        on_resumed_stale();
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let _ = core3.TrySuspend(&handler);
+    });
+}
+
+#[cfg(not(windows))]
+pub(crate) fn try_suspend_webview_guarded(
+    _: &WebviewWindow,
+    _: Arc<AtomicBool>,
+    _: impl Fn() -> bool + Send + Sync + 'static,
+    _: impl Fn() -> bool + Send + Sync + 'static,
+    _: impl Fn() + Send + 'static,
+    _: impl Fn() + Send + 'static,
+) {
+}
+
+/// Shared WebView2 `ICoreWebView2_3::Resume()` helper; runs `after` on the WebView2 UI thread
+/// after updating visibility, memory level, and `suspended_flag`.
+#[cfg(windows)]
+pub(crate) fn resume_webview_with(
+    win: &WebviewWindow,
+    suspended_flag: Arc<AtomicBool>,
+    make_visible: bool,
+    focus: bool,
+    after: impl FnOnce() + Send + 'static,
+) -> bool {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_3, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    };
+    use windows_core::Interface;
+
+    win.with_webview(move |wv| unsafe {
+        let controller = wv.controller();
+        if let Ok(core) = controller.CoreWebView2() {
+            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                let _ = core3.Resume();
+            }
+            if make_visible {
+                set_memory_target_level(&core, false);
+            }
+        }
+        if make_visible {
+            let _ = controller.SetIsVisible(true);
+            let _ = controller.NotifyParentWindowPositionChanged();
+            if focus {
+                let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        }
+        suspended_flag.store(false, Ordering::SeqCst);
+        after();
+    })
+    .is_ok()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn resume_webview_with(
+    _: &WebviewWindow,
+    suspended_flag: Arc<AtomicBool>,
+    _: bool,
+    _: bool,
+    after: impl FnOnce() + Send + 'static,
+) -> bool {
+    suspended_flag.store(false, Ordering::SeqCst);
+    after();
+    true
+}
+
 /// Configures security, external link allowlist, download blocking, and WebView2 context-menu/DevTools settings on the main window.
 #[cfg(windows)]
 pub fn configure_main_webview(win: &WebviewWindow) {
@@ -281,6 +608,7 @@ impl SuspendController {
         self.quitting.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
     pub fn is_hidden(&self) -> bool {
         self.hidden_in_tray.load(Ordering::SeqCst)
     }
@@ -291,6 +619,10 @@ impl SuspendController {
 
     fn is_inactive(&self) -> bool {
         self.hidden_in_tray.load(Ordering::SeqCst) || self.minimized.load(Ordering::SeqCst)
+    }
+
+    fn can_suspend_for_gen(&self, gen: u64) -> bool {
+        self.suspend_gen.load(Ordering::SeqCst) == gen && self.is_inactive() && !self.is_quitting()
     }
 
     pub fn is_suspended(&self) -> bool {
@@ -371,138 +703,41 @@ impl SuspendController {
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(delay).await;
-            if ctrl.suspend_gen.load(Ordering::SeqCst) != gen {
-                return;
-            }
-            if !ctrl.is_inactive() || ctrl.quitting.load(Ordering::SeqCst) {
+            if !ctrl.can_suspend_for_gen(gen) {
                 return;
             }
             if let Some(win) = app_handle.get_webview_window("main") {
-                ctrl.try_suspend_webview(&win);
+                ctrl.try_suspend_webview(&win, gen);
             }
         });
     }
 
-    #[cfg(windows)]
     fn mark_webview_inactive(&self, win: &WebviewWindow) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-        };
-        use windows_core::Interface;
-
         let ctrl = self.clone();
-        let _ = win.with_webview(move |wv| unsafe {
-            if !ctrl.is_inactive() || ctrl.is_quitting() {
-                return;
-            }
-            let controller = wv.controller();
-            let _ = controller.SetIsVisible(false);
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                    let _ = core19
-                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-                }
-            }
-        });
+        mark_webview_inactive_if(win, move || ctrl.is_inactive() && !ctrl.is_quitting());
     }
 
-    #[cfg(not(windows))]
-    fn mark_webview_inactive(&self, _win: &WebviewWindow) {}
-
-    #[cfg(windows)]
-    fn try_suspend_webview(&self, win: &WebviewWindow) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_13, ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        };
-        use webview2_com::TrySuspendCompletedHandler;
-        use windows_core::Interface;
-
-        let ctrl = self.clone();
-        let _ = win.with_webview(move |wv| unsafe {
-            if !ctrl.is_inactive() || ctrl.is_quitting() {
-                return;
-            }
-            let controller = wv.controller();
-            // WebView2 requires IsVisible == false before TrySuspend succeeds.
-            let _ = controller.SetIsVisible(false);
-            let Ok(core) = controller.CoreWebView2() else {
-                return;
-            };
-            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                let _ =
-                    core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-            }
-            let Ok(core13) = core.cast::<ICoreWebView2_13>() else {
-                return;
-            };
-            let ctrl_cb = ctrl.clone();
-            let controller_cb = controller.clone();
-            let core13_cb = core13.clone();
-            let core_cb = core.clone();
-            let handler = TrySuspendCompletedHandler::create(Box::new(
-                move |hr, is_successful| {
-                    if hr.is_ok() && is_successful {
-                        if ctrl_cb.is_inactive() && !ctrl_cb.is_quitting() {
-                            ctrl_cb.is_suspended.store(true, Ordering::SeqCst);
-                            log::info!("Main WebView2 suspended for low-RAM/CPU background playback");
-                        } else {
-                            // Window became active while TrySuspend was in flight — immediately resume!
-                            let _ = core13_cb.Resume();
-                            if let Ok(core19) = core_cb.cast::<ICoreWebView2_19>() {
-                                let _ = core19.SetMemoryUsageTargetLevel(
-                                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-                                );
-                            }
-                            let _ = controller_cb.SetIsVisible(true);
-                            ctrl_cb.is_suspended.store(false, Ordering::SeqCst);
-                        }
-                    }
-                    Ok(())
-                },
-            ));
-            let _ = core13.TrySuspend(&handler);
-        });
+    fn try_suspend_webview(&self, win: &WebviewWindow, gen: u64) {
+        let ctrl_can = self.clone();
+        let ctrl_resume = self.clone();
+        try_suspend_webview_guarded(
+            win,
+            Arc::clone(&self.is_suspended),
+            move || ctrl_can.can_suspend_for_gen(gen),
+            move || !ctrl_resume.is_quitting(),
+            || log::info!("Main WebView2 suspended for low-RAM/CPU background playback"),
+            || {},
+        );
     }
 
-    #[cfg(not(windows))]
-    fn try_suspend_webview(&self, _win: &WebviewWindow) {}
-
-    #[cfg(windows)]
     fn resume_webview(&self, win: &WebviewWindow, make_visible: bool) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_13, ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-            COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-        };
-        use windows_core::Interface;
-
-        let suspended_flag = self.is_suspended.clone();
-        let _ = win.with_webview(move |wv| unsafe {
-            let controller = wv.controller();
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
-                    let _ = core13.Resume();
-                }
-                if make_visible {
-                    if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                        let _ = core19.SetMemoryUsageTargetLevel(
-                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-                        );
-                    }
-                }
-            }
-            if make_visible {
-                let _ = controller.SetIsVisible(true);
-                let _ = controller.NotifyParentWindowPositionChanged();
-                let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-            }
-            suspended_flag.store(false, Ordering::SeqCst);
-        });
-    }
-
-    #[cfg(not(windows))]
-    fn resume_webview(&self, _win: &WebviewWindow, _make_visible: bool) {
-        self.is_suspended.store(false, Ordering::SeqCst);
+        let _ = resume_webview_with(
+            win,
+            Arc::clone(&self.is_suspended),
+            make_visible,
+            make_visible,
+            || {},
+        );
     }
 
     pub fn show_and_resume(&self, app: &AppHandle, latest_state: Option<PlayerState>) {
@@ -562,6 +797,77 @@ impl SuspendController {
                 self.schedule_suspend(app, Duration::from_millis(3500));
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
+
+    /// Exercises B51 (`is_inactive == minimized || hidden_in_tray`) and BE-13 (`suspend_gen`
+    /// generation guard invalidating in-flight `TrySuspend` on concurrent wakeup).
+    pub(crate) fn run_suspend_state_machine(ops: &[u8]) -> Result<(), String> {
+        let ctrl = SuspendController::new();
+        let mut exp_min = false;
+        let mut exp_hid = false;
+        let mut exp_quit = false;
+        let mut cur_gen = 0u64;
+        let mut inflight_gen: Option<u64> = None;
+
+        for &op in ops {
+            match op % 6 {
+                0 => {
+                    exp_min = true;
+                    ctrl.minimized.store(true, Ordering::SeqCst);
+                }
+                1 => {
+                    exp_min = false;
+                    ctrl.minimized.store(false, Ordering::SeqCst);
+                }
+                2 => {
+                    exp_hid = true;
+                    ctrl.hidden_in_tray.store(true, Ordering::SeqCst);
+                }
+                3 => {
+                    exp_hid = false;
+                    ctrl.hidden_in_tray.store(false, Ordering::SeqCst);
+                }
+                4 => {
+                    // Schedule TrySuspend with fresh gen token
+                    cur_gen = ctrl.suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    inflight_gen = Some(cur_gen);
+                }
+                _ => {
+                    // Simulate deliver_to_main wakeup bumping suspend_gen while TrySuspend is in flight
+                    cur_gen = ctrl.suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(ig) = inflight_gen {
+                        if ig != cur_gen && ctrl.can_suspend_for_gen(ig) {
+                            return Err("BE-13: stale TrySuspend gen still allowed after wakeup".into());
+                        }
+                    }
+                }
+            }
+            // B51 invariant: is_inactive() == (minimized || hidden_in_tray)
+            if ctrl.is_inactive() != (exp_min || exp_hid) {
+                return Err(format!(
+                    "B51: is_inactive()={} != (min={exp_min} || hid={exp_hid})",
+                    ctrl.is_inactive()
+                ));
+            }
+            if let Some(ig) = inflight_gen {
+                let expected_can = (exp_min || exp_hid) && !exp_quit && ig == cur_gen;
+                if ctrl.can_suspend_for_gen(ig) != expected_can {
+                    return Err("BE-13: can_suspend_for_gen disagreed with model".into());
+                }
+            }
+        }
+        exp_quit = true;
+        ctrl.mark_quitting();
+        if ctrl.can_suspend_for_gen(cur_gen) {
+            return Err("BE-13: suspend allowed after mark_quitting".into());
+        }
+        let _ = exp_quit;
+        Ok(())
     }
 }
 
@@ -678,5 +984,58 @@ mod tests {
             is_safe_external_url("https://evil-github.com/maynut02/MeloDesk"),
             None
         );
+        // Backslash traversal, raw dot-segments, and NUL-encoded segments must be rejected (BE-08).
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk/releases\\..\\evil"),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com/other/repo/../../maynut02/MeloDesk"),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("https://github.com/maynut02/MeloDesk/releases%00"),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("https://www.youtube.com/watch?v=abc%00"),
+            None
+        );
+        assert_eq!(
+            is_safe_external_url("https://www.youtube.com\\@evil.com/"),
+            None
+        );
+    }
+
+    #[test]
+    fn suspend_gen_invalidates_inflight_suspend_on_concurrent_wakeup_be13() {
+        let ctrl = SuspendController::new();
+        ctrl.minimized.store(true, Ordering::SeqCst);
+        let gen = ctrl.suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(ctrl.can_suspend_for_gen(gen));
+
+        // Simulate deliver_to_main bumping suspend_gen while minimized and TrySuspend is in flight:
+        // even though the window is STILL inactive, the stale generation token MUST NOT suspend!
+        ctrl.suspend_gen.fetch_add(1, Ordering::SeqCst);
+        assert!(ctrl.is_inactive());
+        assert!(!ctrl.can_suspend_for_gen(gen));
+    }
+
+    #[test]
+    fn sanitize_scale_rejects_non_finite_and_out_of_range_values() {
+        assert_eq!(sanitize_scale(1.25), 1.25);
+        assert_eq!(sanitize_scale(0.0), 1.0);
+        assert_eq!(sanitize_scale(-1.0), 1.0);
+        assert_eq!(sanitize_scale(f64::NAN), 1.0);
+        assert_eq!(sanitize_scale(f64::INFINITY), 1.0);
+        assert_eq!(sanitize_scale(1e10), 1.0);
+        assert_eq!(sanitize_scale(1e-45), 1.0);
+        #[cfg(windows)]
+        {
+            assert_eq!(sanitize_scale_f32(1.5), 1.5);
+            assert_eq!(sanitize_scale_f32(1e-45), 1.0);
+            assert_eq!(sanitize_scale_f32(1e300), 1.0);
+            assert_eq!(sanitize_scale_f32(f64::NAN), 1.0);
+        }
     }
 }

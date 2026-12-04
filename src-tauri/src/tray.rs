@@ -27,7 +27,10 @@ const OPEN_RETRY_DELAY: Duration = Duration::from_millis(35);
 const OPEN_FALLBACK_DELAY: Duration = Duration::from_millis(80);
 
 pub(crate) fn is_tray_window_label(label: &str) -> bool {
-    label == TRAY_MENU_LABEL || label.starts_with(TRAY_MENU_LABEL_PREFIX)
+    label == TRAY_MENU_LABEL
+        || label
+            .strip_prefix(TRAY_MENU_LABEL_PREFIX)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -155,37 +158,6 @@ impl TrayController {
 
     fn is_active_window(&self, label: &str) -> bool {
         self.lock_slot().label.as_deref() == Some(label)
-    }
-
-    /// Returns the persistent tray popup window label when it is currently open/requested.
-    pub fn active_window_label(&self) -> Option<String> {
-        if !self.want_open.load(Ordering::SeqCst) {
-            return None;
-        }
-        self.lock_slot().label.clone()
-    }
-
-    /// Returns the persistent tray popup window label whether open or hidden/pre-warmed.
-    pub fn persistent_window_label(&self) -> Option<String> {
-        self.lock_slot().label.clone()
-    }
-
-    pub fn is_warmed(&self) -> bool {
-        self.lock_slot().warmed
-    }
-
-    pub fn is_shown(&self) -> bool {
-        self.shown.load(Ordering::SeqCst)
-    }
-
-    pub fn is_suspended(&self) -> bool {
-        self.is_suspended.load(Ordering::SeqCst)
-    }
-
-    /// Opens the tray popup at physical screen coordinates `(x, y)` using the exact same
-    /// path as a right-click on the system tray icon.
-    pub fn open_at(&self, app: &AppHandle, x: f64, y: f64) {
-        self.open(app, ScreenAnchor { x, y });
     }
 
     pub fn setup(
@@ -477,7 +449,7 @@ impl TrayController {
         }
 
         let anchor = *self.lock_anchor();
-        let scale = scale_factor_for(app, anchor);
+        let scale = scale_factor_for(app, anchor).unwrap_or(1.0);
         let initial = compute_placement(anchor, DEFAULT_WIDTH, DEFAULT_HEIGHT, scale);
 
         let mut popup_builder = WebviewWindowBuilder::new(
@@ -633,9 +605,9 @@ impl TrayController {
         };
 
         let anchor = *self.lock_anchor();
-        let scale = popup
-            .scale_factor()
-            .unwrap_or_else(|_| scale_factor_for(app, anchor));
+        let scale = scale_factor_for(app, anchor)
+            .or_else(|| popup.scale_factor().ok().map(crate::suspend::sanitize_scale))
+            .unwrap_or(1.0);
         let bounds = compute_placement(anchor, width, height, scale);
 
         let _ = popup.set_size(Size::Logical(LogicalSize::new(bounds.width, bounds.height)));
@@ -644,8 +616,7 @@ impl TrayController {
         let already_shown = self.shown.load(Ordering::SeqCst);
         if !already_shown {
             let _ = popup.show();
-            #[cfg(windows)]
-            raise_and_focus_popup(&popup);
+            crate::suspend::raise_window_topmost(&popup, true);
             let _ = popup.set_focus();
             // Arm blur-to-close only after show/topmost/foreground/focus complete so Windows 11
             // tray overflow activation cannot immediately dismiss the popup before reveal.
@@ -664,10 +635,10 @@ impl TrayController {
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(delay).await;
-            if ctrl.suspend_gen.load(Ordering::SeqCst) != gen {
-                return;
-            }
-            if ctrl.want_open.load(Ordering::SeqCst) || ctrl.quitting.load(Ordering::SeqCst) {
+            if ctrl.suspend_gen.load(Ordering::SeqCst) != gen
+                || ctrl.want_open.load(Ordering::SeqCst)
+                || ctrl.quitting.load(Ordering::SeqCst)
+            {
                 return;
             }
             let label = {
@@ -679,147 +650,68 @@ impl TrayController {
             };
             if let Some(label) = label {
                 if let Some(popup) = app_handle.get_webview_window(&label) {
-                    ctrl.try_suspend_tray_webview(&app_handle, &popup, label);
+                    ctrl.try_suspend_tray_webview(&app_handle, &popup, label, gen);
                 }
             }
         });
     }
 
-    #[cfg(windows)]
     fn mark_tray_inactive(&self, win: &WebviewWindow) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-        };
-        use windows_core::Interface;
-
         let ctrl = self.clone();
-        let _ = win.with_webview(move |wv| unsafe {
-            if ctrl.want_open.load(Ordering::SeqCst) || ctrl.quitting.load(Ordering::SeqCst) {
-                return;
-            }
-            let controller = wv.controller();
-            let _ = controller.SetIsVisible(false);
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                    let _ = core19
-                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-                }
-            }
+        crate::suspend::mark_webview_inactive_if(win, move || {
+            !ctrl.want_open.load(Ordering::SeqCst) && !ctrl.quitting.load(Ordering::SeqCst)
         });
     }
 
-    #[cfg(not(windows))]
-    fn mark_tray_inactive(&self, _win: &WebviewWindow) {}
-
-    #[cfg(windows)]
-    fn try_suspend_tray_webview(&self, app: &AppHandle, win: &WebviewWindow, label: String) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_13, ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        };
-        use webview2_com::TrySuspendCompletedHandler;
-        use windows_core::Interface;
-
-        let ctrl = self.clone();
-        let app_for_cb = app.clone();
-        let _ = win.with_webview(move |wv| unsafe {
-            if ctrl.want_open.load(Ordering::SeqCst) || ctrl.quitting.load(Ordering::SeqCst) {
-                return;
-            }
-            let controller = wv.controller();
-            let _ = controller.SetIsVisible(false);
-            let Ok(core) = controller.CoreWebView2() else {
-                return;
-            };
-            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                let _ =
-                    core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-            }
-            let Ok(core13) = core.cast::<ICoreWebView2_13>() else {
-                return;
-            };
-            let ctrl_cb = ctrl.clone();
-            let controller_cb = controller.clone();
-            let core13_cb = core13.clone();
-            let core_cb = core.clone();
-            let app_cb = app_for_cb.clone();
-            let label_cb = label.clone();
-            let handler = TrySuspendCompletedHandler::create(Box::new(
-                move |hr, is_successful| {
-                    if hr.is_ok() && is_successful {
-                        if !ctrl_cb.want_open.load(Ordering::SeqCst)
-                            && !ctrl_cb.quitting.load(Ordering::SeqCst)
-                        {
-                            ctrl_cb.is_suspended.store(true, Ordering::SeqCst);
-                            log::debug!("Tray popup WebView2 suspended for low idle RAM/CPU");
-                        } else {
-                            // User right-clicked while TrySuspend was in flight — resume & open immediately!
-                            let _ = core13_cb.Resume();
-                            if let Ok(core19) = core_cb.cast::<ICoreWebView2_19>() {
-                                let _ = core19.SetMemoryUsageTargetLevel(
-                                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-                                );
-                            }
-                            let _ = controller_cb.SetIsVisible(true);
-                            ctrl_cb.is_suspended.store(false, Ordering::SeqCst);
-                            if ctrl_cb.want_open.load(Ordering::SeqCst)
-                                && !ctrl_cb.shown.load(Ordering::SeqCst)
-                            {
-                                let seq = ctrl_cb.open_seq.load(Ordering::SeqCst);
-                                let playing = ctrl_cb.current_playing();
-                                if let Some(p) = app_cb.get_webview_window(&label_cb) {
-                                    let _ = p.emit(
-                                        TRAY_OPEN_EVENT,
-                                        TrayOpenPayload { seq, playing },
-                                    );
-                                }
-                            }
-                        }
+    fn try_suspend_tray_webview(
+        &self,
+        app: &AppHandle,
+        win: &WebviewWindow,
+        label: String,
+        gen: u64,
+    ) {
+        let ctrl_can = self.clone();
+        let ctrl_resume = self.clone();
+        let ctrl_stale = self.clone();
+        let app_cb = app.clone();
+        crate::suspend::try_suspend_webview_guarded(
+            win,
+            Arc::clone(&self.is_suspended),
+            move || {
+                ctrl_can.suspend_gen.load(Ordering::SeqCst) == gen
+                    && !ctrl_can.want_open.load(Ordering::SeqCst)
+                    && !ctrl_can.quitting.load(Ordering::SeqCst)
+            },
+            move || !ctrl_resume.quitting.load(Ordering::SeqCst),
+            || log::debug!("Tray popup WebView2 suspended for low idle RAM/CPU"),
+            move || {
+                if ctrl_stale.want_open.load(Ordering::SeqCst)
+                    && !ctrl_stale.shown.load(Ordering::SeqCst)
+                {
+                    let seq = ctrl_stale.open_seq.load(Ordering::SeqCst);
+                    let playing = ctrl_stale.current_playing();
+                    if let Some(p) = app_cb.get_webview_window(&label) {
+                        let _ = p.emit(TRAY_OPEN_EVENT, TrayOpenPayload { seq, playing });
                     }
-                    Ok(())
-                },
-            ));
-            let _ = core13.TrySuspend(&handler);
-        });
+                }
+            },
+        );
     }
 
-    #[cfg(not(windows))]
-    fn try_suspend_tray_webview(&self, _app: &AppHandle, _win: &WebviewWindow, _label: String) {}
-
-    #[cfg(windows)]
     fn resume_and_emit_open(&self, win: &WebviewWindow, seq: u64, playing: bool) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_13, ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        };
-        use windows_core::Interface;
-
-        let suspended_flag = Arc::clone(&self.is_suspended);
         let open_seq_ref = Arc::clone(&self.open_seq);
         let win_for_emit = win.clone();
-        let _ = win.with_webview(move |wv| unsafe {
-            let controller = wv.controller();
-            if let Ok(core) = controller.CoreWebView2() {
-                if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
-                    let _ = core13.Resume();
+        let _ = crate::suspend::resume_webview_with(
+            win,
+            Arc::clone(&self.is_suspended),
+            true,
+            false,
+            move || {
+                if open_seq_ref.load(Ordering::SeqCst) == seq {
+                    let _ = win_for_emit.emit(TRAY_OPEN_EVENT, TrayOpenPayload { seq, playing });
                 }
-                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                    let _ = core19
-                        .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
-                }
-            }
-            let _ = controller.SetIsVisible(true);
-            let _ = controller.NotifyParentWindowPositionChanged();
-            suspended_flag.store(false, Ordering::SeqCst);
-            if open_seq_ref.load(Ordering::SeqCst) == seq {
-                let _ = win_for_emit.emit(TRAY_OPEN_EVENT, TrayOpenPayload { seq, playing });
-            }
-        });
-    }
-
-    #[cfg(not(windows))]
-    fn resume_and_emit_open(&self, win: &WebviewWindow, seq: u64, playing: bool) {
-        self.is_suspended.store(false, Ordering::SeqCst);
-        let _ = win.emit(TRAY_OPEN_EVENT, TrayOpenPayload { seq, playing });
+            },
+        );
     }
 
     pub fn run_action(
@@ -898,28 +790,30 @@ fn load_tray_icon(app: &AppHandle) -> tauri::Result<tauri::image::Image<'static>
         .ok_or_else(|| tauri::Error::AssetNotFound("default window icon".into()))
 }
 
-fn scale_factor_for(app: &AppHandle, anchor: ScreenAnchor) -> f64 {
-    if let Ok(monitors) = app.available_monitors() {
-        let x = anchor.x.round() as i32;
-        let y = anchor.y.round() as i32;
-        for m in monitors {
-            let pos = m.position();
-            let size = m.size();
-            if x >= pos.x
-                && x < pos.x + (size.width as i32)
-                && y >= pos.y
-                && y < pos.y + (size.height as i32)
-            {
-                let sf = m.scale_factor();
-                if sf > 0.0 {
-                    return sf;
+fn scale_factor_for(app: &AppHandle, anchor: ScreenAnchor) -> Option<f64> {
+    if anchor.x.is_finite() && anchor.y.is_finite() {
+        if let Ok(monitors) = app.available_monitors() {
+            let x = anchor.x.round() as i64;
+            let y = anchor.y.round() as i64;
+            for m in monitors {
+                let pos = m.position();
+                let size = m.size();
+                let left = i64::from(pos.x);
+                let top = i64::from(pos.y);
+                let right = left + i64::from(size.width);
+                let bottom = top + i64::from(size.height);
+                if x >= left && x < right && y >= top && y < bottom {
+                    let sf = m.scale_factor();
+                    if sf.is_finite() && (0.25..=16.0).contains(&sf) {
+                        return Some(sf);
+                    }
                 }
             }
         }
     }
     app.get_webview_window("main")
         .and_then(|w| w.scale_factor().ok())
-        .unwrap_or(1.0)
+        .map(crate::suspend::sanitize_scale)
 }
 
 #[cfg(windows)]
@@ -947,33 +841,17 @@ fn current_cursor_pos() -> Option<ScreenAnchor> {
 
 fn work_area_logical(anchor: ScreenAnchor, scale: f64) -> (f64, f64, f64, f64) {
     #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-        };
-
-        unsafe {
-            let monitor = MonitorFromPoint(
-                POINT {
-                    x: anchor.x.round() as i32,
-                    y: anchor.y.round() as i32,
-                },
-                MONITOR_DEFAULTTONEAREST,
+    if anchor.x.is_finite() && anchor.y.is_finite() {
+        if let Some((left, top, right, bottom)) = crate::suspend::monitor_work_area_for_point(
+            anchor.x.round() as i32,
+            anchor.y.round() as i32,
+        ) {
+            return (
+                (left as f64) / scale,
+                (top as f64) / scale,
+                ((i64::from(right) - i64::from(left)) as f64) / scale,
+                ((i64::from(bottom) - i64::from(top)) as f64) / scale,
             );
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let r = info.rcWork;
-                return (
-                    (r.left as f64) / scale,
-                    (r.top as f64) / scale,
-                    ((r.right - r.left) as f64) / scale,
-                    ((r.bottom - r.top) as f64) / scale,
-                );
-            }
         }
     }
     let _ = (anchor, scale);
@@ -983,10 +861,20 @@ fn work_area_logical(anchor: ScreenAnchor, scale: f64) -> (f64, f64, f64, f64) {
 /// Computes logical window bounds placing the inner menu's bottom-right corner at the cursor,
 /// clamped inside the monitor work area (above the Windows taskbar).
 fn compute_placement(anchor_phys: ScreenAnchor, width: f64, height: f64, scale: f64) -> Placement {
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    let at_x = anchor_phys.x / scale;
-    let at_y = anchor_phys.y / scale;
-    let (area_x, area_y, area_w, area_h) = work_area_logical(anchor_phys, scale);
+    let scale = crate::suspend::sanitize_scale(scale);
+    let ax = if anchor_phys.x.is_finite() {
+        anchor_phys.x
+    } else {
+        0.0
+    };
+    let ay = if anchor_phys.y.is_finite() {
+        anchor_phys.y
+    } else {
+        0.0
+    };
+    let at_x = ax / scale;
+    let at_y = ay / scale;
+    let (area_x, area_y, area_w, area_h) = work_area_logical(ScreenAnchor { x: ax, y: ay }, scale);
 
     let inner_w = width - 2.0 * TRAY_MENU_MARGIN;
     let inner_h = height - 2.0 * TRAY_MENU_MARGIN;
@@ -1008,17 +896,9 @@ fn configure_tray_popup(
     app: AppHandle,
     label: String,
 ) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2Controller2, ICoreWebView2NavigationStartingEventArgs,
-        ICoreWebView2NewWindowRequestedEventArgs, COREWEBVIEW2_COLOR,
-    };
-    use webview2_com::{
-        NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
-    };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
     };
-    use windows_core::{Interface, PWSTR};
 
     if let Ok(hwnd) = win.hwnd() {
         unsafe {
@@ -1027,80 +907,24 @@ fn configure_tray_popup(
         }
     }
 
-    let _ = win.with_webview(move |wv| unsafe {
-        let controller = wv.controller();
-        if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
-            let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                A: 0,
-                R: 0,
-                G: 0,
-                B: 0,
-            });
-        }
-        let Ok(core) = controller.CoreWebView2() else {
-            return;
-        };
-        crate::suspend::harden_core_webview2(&core);
-        let mut nt = 0i64;
-        let _ = core.add_NewWindowRequested(
-            &NewWindowRequestedEventHandler::create(Box::new(
-                move |_, args: Option<ICoreWebView2NewWindowRequestedEventArgs>| {
-                    if let Some(args) = args {
-                        let _ = args.SetHandled(true);
-                    }
-                    Ok(())
-                },
-            )),
-            &mut nt,
-        );
-        let mut nav_token = 0i64;
-        let _ = core.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(
-                move |_, args: Option<ICoreWebView2NavigationStartingEventArgs>| {
-                    if let Some(args) = args {
-                        let mut uri_ptr = PWSTR::null();
-                        if args.Uri(&mut uri_ptr).is_ok() {
-                            let uri = webview2_com::take_pwstr(uri_ptr);
-                            if !crate::is_allowed_app_page_navigation(&uri, "/tray.html") {
-                                let _ = args.SetCancel(true);
-                            }
-                        }
-                    }
-                    Ok(())
-                },
-            )),
-            &mut nav_token,
-        );
-        let mut pf_token = 0i64;
-        let _ = core.add_ProcessFailed(
-            &ProcessFailedEventHandler::create(Box::new(move |_, _| {
-                ctrl.on_process_failed(&app, &label);
-                Ok(())
-            })),
-            &mut pf_token,
-        );
+    crate::suspend::configure_transparent_app_webview(win, "/tray.html", move || {
+        ctrl.on_process_failed(&app, &label);
     });
 }
 
-#[cfg(windows)]
-fn raise_and_focus_popup(win: &WebviewWindow) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    };
+#[cfg(test)]
+pub(crate) mod prop_bridge {
+    use super::*;
 
-    if let Ok(hwnd) = win.hwnd() {
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let _ = SetForegroundWindow(hwnd);
-        }
+    pub(crate) fn compute_tray_placement(
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        scale: f64,
+    ) -> (f64, f64, f64, f64) {
+        let p = super::compute_placement(ScreenAnchor { x, y }, width, height, scale);
+        (p.x, p.y, p.width, p.height)
     }
 }
 

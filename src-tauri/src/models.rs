@@ -48,7 +48,10 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const MAX_RFC3339_UNIX_MS: u64 = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+
 fn format_unix_ms_iso(unix_ms: u64) -> String {
+    let unix_ms = unix_ms.min(MAX_RFC3339_UNIX_MS);
     let total_secs = unix_ms / 1_000;
     let millis = unix_ms % 1_000;
     let days = (total_secs / 86_400) as i64;
@@ -237,19 +240,6 @@ pub struct LyricsSearchRequest {
     pub query: LrclibSearch,
     pub provider: LyricsProviderFilter,
     pub video_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LrclibCandidate {
-    pub id: i64,
-    pub track_name: String,
-    pub artist_name: String,
-    pub album_name: Option<String>,
-    pub duration_sec: f64,
-    pub synced: bool,
-    pub line_count: usize,
-    pub preview: Vec<LyricLine>,
 }
 
 #[derive(Debug, Clone)]
@@ -775,6 +765,15 @@ pub struct AccountStatus {
 }
 
 #[cfg(test)]
+pub(crate) mod prop_bridge {
+    pub(crate) const MAX_RFC3339_UNIX_MS: u64 = super::MAX_RFC3339_UNIX_MS;
+
+    pub(crate) fn format_unix_ms_iso(unix_ms: u64) -> String {
+        super::format_unix_ms_iso(unix_ms)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -801,6 +800,16 @@ mod tests {
             format_unix_ms_iso(4_107_542_400_000),
             "2100-03-01T00:00:00.000Z"
         );
+        // BE-07: year >= 10000 clamps to 9999-12-31T23:59:59.999Z preserving 4-digit RFC 3339 & lexical sort.
+        assert_eq!(
+            format_unix_ms_iso(253_402_300_799_999),
+            "9999-12-31T23:59:59.999Z"
+        );
+        assert_eq!(
+            format_unix_ms_iso(253_402_300_800_000),
+            "9999-12-31T23:59:59.999Z"
+        );
+        assert_eq!(format_unix_ms_iso(u64::MAX), "9999-12-31T23:59:59.999Z");
     }
 
     #[test]
