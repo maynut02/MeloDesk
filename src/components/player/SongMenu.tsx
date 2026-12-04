@@ -93,6 +93,18 @@ export const SongMenu = memo(function SongMenu({ song, onEditLyrics, onAdjustSyn
   /** 플레이리스트에 담을 곡 */
   const track = useSongTrack(song);
   const info = useTrackMenuInfo(track.videoId, floating.session, open);
+  const fallbackAlbumId = song.info?.albumId ?? null;
+  const fallbackArtistId = useMemo(() => {
+    const ids = song.info?.artistIds;
+    if (!ids) return null;
+    for (const name of song.artists) {
+      if (Object.hasOwn(ids, name) && ids[name]) return ids[name];
+    }
+    for (const id of Object.values(ids)) {
+      if (id) return id;
+    }
+    return null;
+  }, [song.artists, song.info?.artistIds]);
 
   return (
     <>
@@ -207,7 +219,14 @@ export const SongMenu = memo(function SongMenu({ song, onEditLyrics, onAdjustSyn
                       </button>
                     </>
                   ) : null}
-                  <TrackGoItems track={track} info={info} order={hasLyrics ? 10 : unsynced ? 8 : 7} onDone={close} />
+                  <TrackGoItems
+                    track={track}
+                    info={info}
+                    order={hasLyrics ? 10 : unsynced ? 8 : 7}
+                    onDone={close}
+                    fallbackAlbumId={fallbackAlbumId}
+                    fallbackArtistId={fallbackArtistId}
+                  />
                 </div>
               </div>
               <PlaylistPicker track={track} drill={drill} onDone={close} />

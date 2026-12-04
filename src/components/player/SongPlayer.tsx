@@ -886,7 +886,7 @@ export const SongPlayer = memo(function SongPlayer({
                     data-enter={drawerEnter}
                     hidden={drawerTab !== "queue"}
                   >
-                    <EmbeddedQueue active={active && drawerOpen && drawerTab === "queue"} onNavigate={onCollapse} />
+                    <EmbeddedQueue active={active && drawerOpen && drawerTab === "queue"} />
                   </div>
                   <div
                     role="tabpanel"

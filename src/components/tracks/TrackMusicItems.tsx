@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { BookmarkIcon, DiscIcon, LinkIcon, PinIcon, ThumbDownIcon, UserIcon } from "@/components/icons";
 import { revealOrder } from "@/components/topbar/reveal";
 import topbar from "@/components/topbar/TopBar.module.css";
+import { useAccountStatus } from "@/lib/account";
 import { api } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { sendFeedback, setDisliked } from "@/lib/library";
@@ -97,24 +98,26 @@ function itemProps(order: number, disabled: boolean, run: () => void, onDone: ()
  * 보관함 항목은 YouTube Music이 그 곡의 메뉴에 실어 줄 때만 켜진다(좋아요로 이미 보관함에 있는 곡에는 없다).
  */
 export function TrackAccountItems({ track, info, order, onDone }: Props) {
-  const library = info?.library ?? null;
-  const loading = info === null;
+  const connected = useAccountStatus()?.connected === true;
+  const library = connected ? (info?.library ?? null) : null;
+  const loading = connected && info === null;
+  const disliked = connected && info?.disliked === true;
   return (
     <>
       <button
         {...itemProps(
           order,
-          loading,
+          !connected || loading,
           () => {
             menuInfoCache.delete(track.videoId);
-            void setDisliked(track, !info?.disliked);
+            void setDisliked(track, !disliked);
           },
           onDone,
         )}
         aria-busy={loading || undefined}
       >
-        <ThumbDownIcon solid={info?.disliked} className={topbar.itemIcon} />
-        <span className={topbar.itemLabel}>{loading ? "불러오는 중…" : info.disliked ? "싫어요 취소" : "싫어요"}</span>
+        <ThumbDownIcon solid={disliked} className={topbar.itemIcon} />
+        <span className={topbar.itemLabel}>{loading ? "불러오는 중…" : disliked ? "싫어요 취소" : "싫어요"}</span>
       </button>
       <button
         {...itemProps(
@@ -139,10 +142,22 @@ export function TrackAccountItems({ track, info, order, onDone }: Props) {
  * 곡 메뉴의 아래쪽 묶음: 앨범으로 이동, 아티스트 페이지로 이동, 공유, 다시 듣기에 고정. 곡 줄의 메뉴(TrackMenu)와
  * 재생 화면의 곡 메뉴(SongMenu)가 함께 쓴다. 곡을 어디에 넣는 위쪽 항목들과 하는 일이 달라 구분선으로 가른다.
  */
-export function TrackGoItems({ track, info, order, onDone, onNavigate }: Props & { onNavigate?: () => void }) {
+export function TrackGoItems({
+  track,
+  info,
+  order,
+  onDone,
+  onNavigate,
+  fallbackAlbumId,
+  fallbackArtistId,
+}: Props & { onNavigate?: () => void; fallbackAlbumId?: string | null; fallbackArtistId?: string | null }) {
   const router = useRouter();
-  const pin = info?.pin ?? null;
-  const go = (kind: "album" | "artist", id: string | null | undefined) =>
+  const connected = useAccountStatus()?.connected === true;
+  const loading = info === null;
+  const albumId = info?.albumId ?? fallbackAlbumId ?? null;
+  const artistId = info?.artistId ?? fallbackArtistId ?? null;
+  const pin = connected ? (info?.pin ?? null) : null;
+  const go = (kind: "album" | "artist", id: string | null) =>
     itemProps(
       order + (kind === "album" ? 1 : 2),
       !id,
@@ -157,11 +172,11 @@ export function TrackGoItems({ track, info, order, onDone, onNavigate }: Props &
   return (
     <>
       <div role="separator" className={`${topbar.menuDivider} ${topbar.reveal}`} style={revealOrder(order)} />
-      <button {...go("album", info?.albumId)}>
+      <button {...go("album", albumId)} aria-busy={(loading && !albumId) || undefined}>
         <DiscIcon className={topbar.itemIcon} />
         <span className={topbar.itemLabel}>앨범으로 이동</span>
       </button>
-      <button {...go("artist", info?.artistId)}>
+      <button {...go("artist", artistId)} aria-busy={(loading && !artistId) || undefined}>
         <UserIcon className={topbar.itemIcon} />
         <span className={topbar.itemLabel}>아티스트 페이지로 이동</span>
       </button>

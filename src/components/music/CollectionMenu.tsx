@@ -85,7 +85,14 @@ function useCollectionInfo(target: CollectionMenuTarget | null, session: number,
  * 둘은 같은 패널 안의 하위 화면이고 계정에 그대로 적힌다.
  * 곡 줄의 메뉴(TrackMenu)와 같은 패널을 최상위 층에 띄운다(useFloating). 목록에 하나만 두고 연 것에 따라 내용을 바꾼다.
  */
-export const CollectionMenu = memo(function CollectionMenu({ ref }: { ref: Ref<CollectionMenuHandle> }) {
+export const CollectionMenu = memo(function CollectionMenu({
+  ref,
+  onNavigate,
+}: {
+  ref: Ref<CollectionMenuHandle>;
+  /** 아티스트 화면으로 갈 때 부른다. 이 메뉴를 띄운 패널(검색칸 목록)을 닫는 데 쓴다. */
+  onNavigate?: () => void;
+}) {
   const { playTracks, queueLast } = useNowPlaying();
   const router = useRouter();
   const menu = useMenu();
@@ -184,7 +191,7 @@ export const CollectionMenu = memo(function CollectionMenu({ ref }: { ref: Ref<C
               </button>
               {/* 받는 중이면 꺼 둔다. 그런 항목도 화살표로는 지나갈 수 있게 disabled 대신 aria-disabled로 둔다. */}
               {savable ? (
-                <button {...item(4, () => void setSaved(kind, id, !saved), saved === null)}>
+                <button {...item(4, () => void setSaved(kind, id, !saved), saved === null)} aria-busy={info === null || undefined}>
                   <BookmarkIcon solid={saved === true} className={topbar.itemIcon} />
                   <span className={topbar.itemLabel}>{saved ? "보관함에서 삭제" : "보관함에 저장"}</span>
                 </button>
@@ -195,10 +202,13 @@ export const CollectionMenu = memo(function CollectionMenu({ ref }: { ref: Ref<C
                   {...item(
                     5,
                     () => {
-                      if (artistId) router.push(musicHref({ kind: "artist", id: artistId }));
+                      if (!artistId) return;
+                      onNavigate?.();
+                      router.push(musicHref({ kind: "artist", id: artistId }));
                     },
                     artistId === null,
                   )}
+                  aria-busy={info === null || undefined}
                 >
                   <UserIcon className={topbar.itemIcon} />
                   <span className={topbar.itemLabel}>아티스트 페이지로 이동</span>

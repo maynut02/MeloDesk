@@ -450,6 +450,10 @@ export const SearchBox = memo(function SearchBox({ initialValue = "", compact = 
   const handleTrackMenuNavigate = useCallback(() => {
     setValue(initialValue);
     setDismissed(true);
+    setCompactOpen(false);
+    setFocused(false);
+    setHistoryRequested(false);
+    inputRef.current?.blur();
   }, [initialValue]);
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
@@ -801,7 +805,7 @@ export const SearchBox = memo(function SearchBox({ initialValue = "", compact = 
       {hasOpened ? (
         <>
           <TrackMenu ref={menuRef} onNavigate={handleTrackMenuNavigate} />
-          <CollectionMenu ref={collectionMenuRef} />
+          <CollectionMenu ref={collectionMenuRef} onNavigate={handleTrackMenuNavigate} />
         </>
       ) : null}
     </div>

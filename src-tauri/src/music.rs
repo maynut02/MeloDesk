@@ -566,9 +566,7 @@ impl MusicService {
             .cached_entry(sid, &key, || async {
                 self.wait_settled().await;
 
-                if !id.starts_with("MPR")
-                    && !id.starts_with("FEmusic_library_privately_owned_release")
-                {
+                if !is_album_browse_id(id) {
                     return Err(AppError::user("앨범을 불러올 수 없습니다."));
                 }
 
@@ -776,17 +774,14 @@ impl MusicService {
     }
 
     pub(crate) async fn fetch_artist(&self, id: &str) -> AppResult<Arc<MusicArtist>> {
+        let Some(id) = normalize_artist_browse_id(id) else {
+            return Err(AppError::user("아티스트를 불러올 수 없습니다."));
+        };
         let key = format!("artist:{id}");
         let sid = self.yt.session_id().await;
         let entry = self
             .cached_entry(sid, &key, || async {
                 self.wait_settled().await;
-
-                if !id.starts_with("UC")
-                    && !id.starts_with("FEmusic_library_privately_owned_artist")
-                {
-                    return Err(AppError::user("아티스트를 불러올 수 없습니다."));
-                }
 
                 let data = self
                     .yt
@@ -1090,39 +1085,17 @@ impl MusicService {
     }
 
     pub(crate) async fn fetch_track_menu(&self, video_id: &str) -> AppResult<TrackMenuInfo> {
-        self.yt.require_account()?;
+        let logged_in = self.yt.is_logged_in();
+        if !logged_in {
+            let data = self.yt.execute_next_video(video_id).await?;
+            return Ok(parse_track_menu(&data, video_id, false));
+        }
         self.wait_settled().await;
         let data = self
             .yt
             .execute(ClientKind::YtMusic, "/next", json!({ "videoId": video_id }))
             .await?;
-
-        let video = find_first_matching(&data, "playlistPanelVideoRenderer", &|c| {
-            c.get("videoId").and_then(Value::as_str) == Some(video_id)
-        });
-        let menu = video
-            .and_then(|v| v.get("menu"))
-            .and_then(|m| m.get("menuRenderer"))
-            .and_then(|r| r.get("items"))
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-
-        Ok(TrackMenuInfo {
-            album_id: browse_target_of(menu, "ALBUM"),
-            artist_id: browse_target_of(menu, "ARTIST"),
-            disliked: like_status_of(&data).as_deref() == Some("DISLIKE"),
-            library: toggle_of(
-                menu,
-                &[
-                    ("BOOKMARK_BORDER", false),
-                    ("BOOKMARK", true),
-                    ("LIBRARY_ADD", false),
-                    ("LIBRARY_SAVED", true),
-                ],
-            ),
-            pin: toggle_of(menu, &[("KEEP", false), ("KEEP_OFF", true)]),
-        })
+        Ok(parse_track_menu(&data, video_id, true))
     }
 
     pub(crate) async fn fetch_history(&self) -> AppResult<Vec<HistorySection>> {
@@ -2327,9 +2300,15 @@ fn parse_artist_runs(runs: Option<&Vec<Value>>) -> Vec<ArtistRun> {
             let id = ep.and_then(|e| e.get("browseId")).and_then(Value::as_str);
             let page_type = ep.and_then(browse_page_type);
             let artist_id = match (id, page_type) {
-                (Some(bid), Some("MUSIC_PAGE_TYPE_ARTIST")) if is_music_id(bid) => {
-                    Some(bid.to_string())
-                }
+                (
+                    Some(bid),
+                    Some(
+                        "MUSIC_PAGE_TYPE_ARTIST"
+                        | "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+                        | "MUSIC_PAGE_TYPE_USER_CHANNEL",
+                    )
+                    | None,
+                ) => normalize_artist_browse_id(bid).map(str::to_string),
                 _ => None,
             };
             Some(ArtistRun {
@@ -2621,29 +2600,289 @@ fn toggle_of(menu: &[Value], icons: &[(&str, bool)]) -> Option<MenuToggle> {
     None
 }
 
-fn browse_target_of(menu: &[Value], icon: &str) -> Option<String> {
+pub(crate) fn is_album_browse_id(id: &str) -> bool {
+    is_music_id(id)
+        && (id.starts_with("MPR") || id.starts_with("FEmusic_library_privately_owned_release"))
+}
+
+pub(crate) fn normalize_artist_browse_id(id: &str) -> Option<&str> {
+    let clean = id
+        .strip_prefix("MPLA")
+        .filter(|rest| rest.starts_with("UC"))
+        .unwrap_or(id);
+    if is_music_id(clean)
+        && (clean.starts_with("UC") || clean.starts_with("FEmusic_library_privately_owned_artist"))
+    {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+fn wrapper_panel_renderers(wrapper: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    if let Some(primary) = wrapper
+        .get("primaryRenderer")
+        .and_then(|p| p.get("playlistPanelVideoRenderer"))
+    {
+        out.push(primary);
+    }
+    if let Some(counterparts) = wrapper.get("counterpart").and_then(Value::as_array) {
+        for cp in counterparts {
+            if let Some(r) = cp
+                .get("counterpartRenderer")
+                .and_then(|c| c.get("playlistPanelVideoRenderer"))
+            {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// Resolves candidate `playlistPanelVideoRenderer` nodes for `video_id` from a `/next` payload.
+///
+/// Ordering guarantees `candidates[0]` is the exact-matching renderer when present (preserving
+/// per-video library/pin toggles), followed by sibling renderers inside the same
+/// `playlistPanelVideoWrapperRenderer` (so an OMV counterpart can inherit its ATV's official
+/// album/artist target). Falls back to the first panel item when YouTube remaps `video_id`.
+pub(crate) fn resolve_panel_videos<'a>(data: &'a Value, video_id: &str) -> Vec<&'a Value> {
+    if let Some(contents) = find_first(data, "playlistPanelRenderer")
+        .and_then(|panel| panel.get("contents"))
+        .and_then(Value::as_array)
+    {
+        for item in contents {
+            if let Some(wrapper) = item.get("playlistPanelVideoWrapperRenderer") {
+                let mut renderers = wrapper_panel_renderers(wrapper);
+                if let Some(pos) = renderers
+                    .iter()
+                    .position(|r| r.get("videoId").and_then(Value::as_str) == Some(video_id))
+                {
+                    if pos > 0 {
+                        let matched = renderers.remove(pos);
+                        renderers.insert(0, matched);
+                    }
+                    return renderers;
+                }
+            } else if let Some(video) = item.get("playlistPanelVideoRenderer") {
+                if video.get("videoId").and_then(Value::as_str) == Some(video_id) {
+                    return vec![video];
+                }
+            }
+        }
+    }
+
+    if let Some(video) = find_first_matching(data, "playlistPanelVideoRenderer", &|c| {
+        c.get("videoId").and_then(Value::as_str) == Some(video_id)
+    }) {
+        return vec![video];
+    }
+
+    if let Some(contents) = find_first(data, "playlistPanelRenderer")
+        .and_then(|panel| panel.get("contents"))
+        .and_then(Value::as_array)
+    {
+        for item in contents {
+            if let Some(wrapper) = item.get("playlistPanelVideoWrapperRenderer") {
+                let renderers = wrapper_panel_renderers(wrapper);
+                if !renderers.is_empty() {
+                    return renderers;
+                }
+            } else if let Some(video) = item.get("playlistPanelVideoRenderer") {
+                return vec![video];
+            }
+        }
+    }
+
+    find_first(data, "playlistPanelVideoRenderer")
+        .into_iter()
+        .collect()
+}
+
+fn renderer_menu_items(video: &Value) -> &[Value] {
+    video
+        .get("menu")
+        .and_then(|m| m.get("menuRenderer"))
+        .and_then(|r| r.get("items"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn renderer_byline_runs(video: &Value) -> impl Iterator<Item = &Value> {
+    let long = video
+        .get("longBylineText")
+        .and_then(|b| b.get("runs"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let short = video
+        .get("shortBylineText")
+        .and_then(|b| b.get("runs"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    long.chain(short)
+}
+
+fn album_browse_from_menu(menu: &[Value]) -> Option<String> {
     for entry in menu {
         let Some(item) = entry.get("menuNavigationItemRenderer") else {
             continue;
         };
-        if item
-            .get("icon")
-            .and_then(|i| i.get("iconType"))
-            .and_then(Value::as_str)
-            != Some(icon)
-        {
-            continue;
-        }
-        let id = item
+        let Some(ep) = item
             .get("navigationEndpoint")
             .and_then(|n| n.get("browseEndpoint"))
-            .and_then(|b| b.get("browseId"))
+        else {
+            continue;
+        };
+        let Some(bid) = ep.get("browseId").and_then(Value::as_str) else {
+            continue;
+        };
+        let icon = item
+            .get("icon")
+            .and_then(|i| i.get("iconType"))
             .and_then(Value::as_str);
-        if let Some(bid) = id.filter(|s| is_music_id(s)) {
+        let page_type = browse_page_type(ep);
+        if (icon == Some("ALBUM") || page_type == Some("MUSIC_PAGE_TYPE_ALBUM"))
+            && is_album_browse_id(bid)
+        {
             return Some(bid.to_string());
         }
     }
     None
+}
+
+fn artist_browse_from_menu(menu: &[Value]) -> Option<String> {
+    for entry in menu {
+        let Some(item) = entry.get("menuNavigationItemRenderer") else {
+            continue;
+        };
+        let Some(ep) = item
+            .get("navigationEndpoint")
+            .and_then(|n| n.get("browseEndpoint"))
+        else {
+            continue;
+        };
+        let Some(bid) = ep.get("browseId").and_then(Value::as_str) else {
+            continue;
+        };
+        let icon = item
+            .get("icon")
+            .and_then(|i| i.get("iconType"))
+            .and_then(Value::as_str);
+        let page_type = browse_page_type(ep);
+        let is_artist_item = icon == Some("ARTIST")
+            || matches!(
+                page_type,
+                Some(
+                    "MUSIC_PAGE_TYPE_ARTIST"
+                        | "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+                        | "MUSIC_PAGE_TYPE_USER_CHANNEL"
+                )
+            );
+        if is_artist_item {
+            if let Some(clean) = normalize_artist_browse_id(bid) {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_album_id_from_renderer(video: &Value) -> Option<String> {
+    if let Some(id) = album_browse_from_menu(renderer_menu_items(video)) {
+        return Some(id);
+    }
+    for run in renderer_byline_runs(video) {
+        let Some(ep) = run
+            .get("navigationEndpoint")
+            .and_then(|n| n.get("browseEndpoint"))
+        else {
+            continue;
+        };
+        let Some(bid) = ep.get("browseId").and_then(Value::as_str) else {
+            continue;
+        };
+        if (browse_page_type(ep) == Some("MUSIC_PAGE_TYPE_ALBUM") || is_album_browse_id(bid))
+            && is_album_browse_id(bid)
+        {
+            return Some(bid.to_string());
+        }
+    }
+    None
+}
+
+fn extract_artist_id_from_renderer(video: &Value) -> Option<String> {
+    if let Some(id) = artist_browse_from_menu(renderer_menu_items(video)) {
+        return Some(id);
+    }
+    let mut channel_fallback: Option<String> = None;
+    for run in renderer_byline_runs(video) {
+        let Some(ep) = run
+            .get("navigationEndpoint")
+            .and_then(|n| n.get("browseEndpoint"))
+        else {
+            continue;
+        };
+        let Some(bid) = ep.get("browseId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(clean) = normalize_artist_browse_id(bid) else {
+            continue;
+        };
+        match browse_page_type(ep) {
+            Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_LIBRARY_ARTIST") => {
+                return Some(clean.to_string());
+            }
+            Some("MUSIC_PAGE_TYPE_USER_CHANNEL") | None if channel_fallback.is_none() => {
+                channel_fallback = Some(clean.to_string());
+            }
+            _ => {}
+        }
+    }
+    channel_fallback
+}
+
+fn parse_track_menu(data: &Value, video_id: &str, logged_in: bool) -> TrackMenuInfo {
+    let candidates = resolve_panel_videos(data, video_id);
+    let primary_menu = candidates
+        .first()
+        .map(|v| renderer_menu_items(v))
+        .unwrap_or(&[]);
+
+    let album_id = candidates
+        .iter()
+        .find_map(|v| extract_album_id_from_renderer(v));
+    let artist_id = candidates
+        .iter()
+        .find_map(|v| extract_artist_id_from_renderer(v));
+
+    if !logged_in {
+        return TrackMenuInfo {
+            album_id,
+            artist_id,
+            disliked: false,
+            library: None,
+            pin: None,
+        };
+    }
+
+    TrackMenuInfo {
+        album_id,
+        artist_id,
+        disliked: like_status_of(data).as_deref() == Some("DISLIKE"),
+        library: toggle_of(
+            primary_menu,
+            &[
+                ("BOOKMARK_BORDER", false),
+                ("BOOKMARK", true),
+                ("LIBRARY_ADD", false),
+                ("LIBRARY_SAVED", true),
+            ],
+        ),
+        pin: toggle_of(primary_menu, &[("KEEP", false), ("KEEP_OFF", true)]),
+    }
 }
 
 fn like_status_of(data: &Value) -> Option<String> {
@@ -3133,5 +3372,217 @@ mod tests {
             assert!(Arc::ptr_eq(&arcs[0], a), "all callers must share the same Arc");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_track_menu_handles_wrapper_counterpart_mplauc_iconless_and_byline_fallback() {
+        // 1. ATV/OMV wrapper where user plays the OMV counterpart (lacking ALBUM) while primary ATV has both.
+        let wrapper_payload = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [{
+                                                        "playlistPanelVideoWrapperRenderer": {
+                                                            "primaryRenderer": {
+                                                                "playlistPanelVideoRenderer": {
+                                                                    "videoId": "atvVideo001",
+                                                                    "menu": {
+                                                                        "menuRenderer": {
+                                                                            "items": [
+                                                                                {
+                                                                                    "menuNavigationItemRenderer": {
+                                                                                        "icon": { "iconType": "MUSIC_ALBUM_ALT" },
+                                                                                        "navigationEndpoint": {
+                                                                                            "browseEndpoint": {
+                                                                                                "browseId": "MPREb_officialAlbum",
+                                                                                                "browseEndpointContextSupportedConfigs": {
+                                                                                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                },
+                                                                                {
+                                                                                    "menuNavigationItemRenderer": {
+                                                                                        "icon": { "iconType": "ARTIST" },
+                                                                                        "navigationEndpoint": {
+                                                                                            "browseEndpoint": {
+                                                                                                "browseId": "MPLAUCartistChannel123",
+                                                                                                "browseEndpointContextSupportedConfigs": {
+                                                                                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_LIBRARY_ARTIST" }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            ]
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                            "counterpart": [{
+                                                                "counterpartRenderer": {
+                                                                    "playlistPanelVideoRenderer": {
+                                                                        "videoId": "omvVideo002",
+                                                                        "menu": {
+                                                                            "menuRenderer": {
+                                                                                "items": [
+                                                                                    {
+                                                                                        "toggleMenuServiceItemRenderer": {
+                                                                                            "defaultIcon": { "iconType": "KEEP" },
+                                                                                            "defaultServiceEndpoint": { "feedbackEndpoint": { "feedbackToken": "pin_on" } },
+                                                                                            "toggledServiceEndpoint": { "feedbackEndpoint": { "feedbackToken": "pin_off" } }
+                                                                                        }
+                                                                                    }
+                                                                                ]
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }]
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let info = parse_track_menu(&wrapper_payload, "omvVideo002", true);
+        assert_eq!(info.album_id.as_deref(), Some("MPREb_officialAlbum"));
+        assert_eq!(info.artist_id.as_deref(), Some("UCartistChannel123"));
+        assert!(info.pin.is_some(), "pin toggle must still come from the matched OMV renderer");
+
+        // 2. Non-OAC / user-channel upload: empty menu, artist only in longBylineText, plus logged-out mode strips account fields.
+        let user_channel_payload = json!({
+            "playerOverlays": {
+                "playerOverlayRenderer": {
+                    "actions": [{ "likeButtonRenderer": { "likeStatus": "DISLIKE" } }]
+                }
+            },
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [{
+                        "playlistPanelVideoRenderer": {
+                            "videoId": "remapped001",
+                            "longBylineText": {
+                                "runs": [
+                                    {
+                                        "text": "Indie Channel",
+                                        "navigationEndpoint": {
+                                            "browseEndpoint": {
+                                                "browseId": "UC5nc_ZtjKW1htCVZVRxlQAQ",
+                                                "browseEndpointContextSupportedConfigs": {
+                                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_USER_CHANNEL" }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    { "text": " • " },
+                                    {
+                                        "text": "Indie EP",
+                                        "navigationEndpoint": {
+                                            "browseEndpoint": {
+                                                "browseId": "MPREb_indieEp",
+                                                "browseEndpointContextSupportedConfigs": {
+                                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                ]
+                            },
+                            "menu": { "menuRenderer": { "items": [] } }
+                        }
+                    }]
+                }
+            }
+        });
+        // Even with a remapped videoId mismatch, fallback panel item resolves album + channel artist.
+        let anon_info = parse_track_menu(&user_channel_payload, "requested99", false);
+        assert_eq!(anon_info.album_id.as_deref(), Some("MPREb_indieEp"));
+        assert_eq!(anon_info.artist_id.as_deref(), Some("UC5nc_ZtjKW1htCVZVRxlQAQ"));
+        assert!(!anon_info.disliked, "logged-out menu must not claim disliked state");
+        assert!(anon_info.library.is_none());
+        assert!(anon_info.pin.is_none());
+
+        // 3. Podcast browseId (MPSP...) must never be misclassified as album or artist.
+        let podcast_payload = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [{
+                        "playlistPanelVideoRenderer": {
+                            "videoId": "podcast0001",
+                            "menu": {
+                                "menuRenderer": {
+                                    "items": [{
+                                        "menuNavigationItemRenderer": {
+                                            "icon": { "iconType": "ALBUM" },
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": {
+                                                    "browseId": "MPSPPL12345",
+                                                    "browseEndpointContextSupportedConfigs": {
+                                                        "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let pod_info = parse_track_menu(&podcast_payload, "podcast0001", true);
+        assert_eq!(pod_info.album_id, None);
+        assert_eq!(pod_info.artist_id, None);
+    }
+
+    #[test]
+    fn parse_artist_runs_normalizes_library_artist_and_user_channel() {
+        let runs = vec![
+            json!({
+                "text": "LibArtist",
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "MPLAUC1234567890",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_LIBRARY_ARTIST" }
+                        }
+                    }
+                }
+            }),
+            json!({ "text": ", " }),
+            json!({
+                "text": "ChannelArtist",
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": "UC0987654321",
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_USER_CHANNEL" }
+                        }
+                    }
+                }
+            }),
+        ];
+        let parsed = parse_artist_runs(Some(&runs));
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id.as_deref(), Some("UC1234567890"));
+        assert_eq!(parsed[1].id, None);
+        assert_eq!(parsed[2].id.as_deref(), Some("UC0987654321"));
     }
 }

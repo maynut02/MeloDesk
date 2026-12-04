@@ -1358,7 +1358,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .item:hover {
+  .item:not([aria-disabled="true"]):hover {
     background-color: var(--glass);
   }
 }
@@ -1387,7 +1387,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .itemDanger:hover {
+  .itemDanger:not([aria-disabled="true"]):hover {
     background-color: var(--danger-glass);
   }
 }

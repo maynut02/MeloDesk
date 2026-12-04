@@ -1,7 +1,11 @@
 use crate::cache::{LookupCache, LOOKUP_TTL_MS};
 use crate::error::{AppError, AppResult};
-use crate::innertube::{browse_page_type, find_first_matching, runs_text, ClientKind, InnerTube};
-use crate::models::{is_music_id, Credit, TrackInfo, ART_TRACK_DESCRIPTION};
+use crate::innertube::{browse_page_type, runs_text, ClientKind, InnerTube};
+use crate::models::{Credit, TrackInfo, ART_TRACK_DESCRIPTION};
+use crate::music::{
+    extract_album_id_from_renderer, is_album_browse_id, normalize_artist_browse_id,
+    resolve_panel_videos,
+};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -119,9 +123,8 @@ fn split_name_with_alias(text: &str) -> Option<(&str, &str)> {
 
 async fn fetch_music_listing(yt: &InnerTube, video_id: &str) -> AppResult<Option<MusicListing>> {
     let data = yt.execute_next_video(video_id).await?;
-    let Some(video) = find_first_matching(&data, "playlistPanelVideoRenderer", &|r| {
-        r.get("videoId").and_then(Value::as_str) == Some(video_id)
-    }) else {
+    let candidates = resolve_panel_videos(&data, video_id);
+    let Some(&video) = candidates.first() else {
         return Ok(None);
     };
 
@@ -146,13 +149,13 @@ async fn fetch_music_listing(yt: &InnerTube, video_id: &str) -> AppResult<Option
                 in_artists = false;
             } else if !in_artists {
                 if album_id.is_none() {
-                    album_id = page_id_of(run, "MUSIC_PAGE_TYPE_ALBUM");
+                    album_id = album_id_of(run);
                 }
             } else if !text.is_empty() && !is_artist_separator(text) {
                 if !artists.iter().any(|existing| existing == text) {
                     artists.push(text.to_string());
                 }
-                if let Some(id) = page_id_of(run, "MUSIC_PAGE_TYPE_ARTIST") {
+                if let Some(id) = artist_id_of(run) {
                     artist_ids.insert(text.to_string(), id.clone());
                     if let Some((primary, alias)) = split_name_with_alias(text) {
                         for part in [primary.trim(), alias] {
@@ -164,6 +167,12 @@ async fn fetch_music_listing(yt: &InnerTube, video_id: &str) -> AppResult<Option
                 }
             }
         }
+    }
+
+    if album_id.is_none() {
+        album_id = candidates
+            .iter()
+            .find_map(|v| extract_album_id_from_renderer(v));
     }
 
     for name in &artists {
@@ -184,11 +193,30 @@ async fn fetch_music_listing(yt: &InnerTube, video_id: &str) -> AppResult<Option
     }))
 }
 
-fn page_id_of(run: &Value, page_type: &str) -> Option<String> {
+fn album_id_of(run: &Value) -> Option<String> {
     let endpoint = run.get("navigationEndpoint")?.get("browseEndpoint")?;
     let id = endpoint.get("browseId")?.as_str()?;
-    if is_music_id(id) && browse_page_type(endpoint) == Some(page_type) {
+    if is_album_browse_id(id)
+        && matches!(browse_page_type(endpoint), Some("MUSIC_PAGE_TYPE_ALBUM") | None)
+    {
         Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn artist_id_of(run: &Value) -> Option<String> {
+    let endpoint = run.get("navigationEndpoint")?.get("browseEndpoint")?;
+    let id = endpoint.get("browseId")?.as_str()?;
+    if matches!(
+        browse_page_type(endpoint),
+        Some(
+            "MUSIC_PAGE_TYPE_ARTIST"
+                | "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+                | "MUSIC_PAGE_TYPE_USER_CHANNEL"
+        ) | None
+    ) {
+        normalize_artist_browse_id(id).map(str::to_string)
     } else {
         None
     }

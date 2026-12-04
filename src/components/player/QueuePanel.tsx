@@ -251,7 +251,7 @@ const DockedQueue = memo(function DockedQueue() {
  * 재생 화면 왼쪽 서랍(SongPlayer)에 내장되는 현재 재생목록.
  * 탭 헤더에 "현재 재생목록" 이름이 이미 있으므로 내부 제목은 생략하고 요약 줄·스크롤 목록·하단 작업 막대만 채운다.
  */
-export const EmbeddedQueue = memo(function EmbeddedQueue({ active, onNavigate }: { active: boolean; onNavigate?: () => void }) {
+export const EmbeddedQueue = memo(function EmbeddedQueue({ active }: { active: boolean }) {
   const [session, setSession] = useState(0);
   const [wasActive, setWasActive] = useState(active);
   if (active !== wasActive) {
@@ -262,8 +262,8 @@ export const EmbeddedQueue = memo(function EmbeddedQueue({ active, onNavigate }:
   const openTrackMenu = useCallback((track: Track, origin: MenuOrigin) => trackMenuRef.current?.open(track, origin), []);
   return (
     <div className={styles.embeddedHost} data-player-drawer="">
-      <QueueBody key={session} active={active} embedded showTitle={false} onNavigate={onNavigate} onMenu={openTrackMenu} />
-      <TrackMenu ref={trackMenuRef} fromQueue onNavigate={onNavigate} />
+      <QueueBody key={session} active={active} embedded showTitle={false} onMenu={openTrackMenu} />
+      <TrackMenu ref={trackMenuRef} fromQueue />
     </div>
   );
 });
