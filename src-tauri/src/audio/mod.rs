@@ -5,7 +5,7 @@ pub mod eq;
 mod http_source;
 mod opus_decoder;
 mod resolver;
-mod smtc;
+pub(crate) mod smtc;
 mod tracking;
 
 use std::path::PathBuf;

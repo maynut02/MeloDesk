@@ -19,6 +19,7 @@ mod oembed;
 pub mod search;
 mod songs;
 pub mod suspend;
+pub mod taskbar;
 mod track_info;
 pub mod tray;
 pub mod updater;
@@ -40,6 +41,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use suspend::{configure_main_webview, SuspendController};
+use taskbar::{TaskbarAction, TaskbarController};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 use tray::TrayController;
 use updater::UpdateManager;
@@ -331,6 +333,7 @@ pub fn run() {
             }
             let search = Arc::new(SearchService::new(yt.clone()));
             let suspend = SuspendController::new();
+            let taskbar = TaskbarController::new(http.clone());
             let tray = TrayController::new();
             let updater = UpdateManager::new();
             let window_state_path = data_dir.join(WINDOW_STATE_FILE);
@@ -341,6 +344,7 @@ pub fn run() {
 
             let app_handle = app.handle().clone();
             let suspend_for_player = suspend.clone();
+            let taskbar_for_player = taskbar.clone();
             let tray_for_player = tray.clone();
             let wm_for_player = window_mode.clone();
             let app_for_key = app.handle().clone();
@@ -356,7 +360,10 @@ pub fn run() {
                 AudioEngineCallbacks {
                     read_cookie: Arc::new(move || account_for_cookie.read_cookie()),
                     on_state: Arc::new(move |state| {
+                        let has_track = state.video_id.is_some()
+                            && !matches!(state.status, PlayerStatus::Idle);
                         let playing = state.status.is_playing();
+                        taskbar_for_player.on_playback_state(&app_handle, has_track, playing);
                         tray_for_player.notify_playing(&app_handle, playing);
 
                         if wm_for_player.is_mini() {
@@ -541,11 +548,46 @@ pub fn run() {
 
             configure_main_webview(&main_win);
 
-            // Attach native Windows SMTC to main window HWND
+            // Attach native Windows SMTC and taskbar preview/toolbar to main window HWND
             #[cfg(windows)]
             if let Ok(hwnd) = main_win.hwnd() {
                 player.attach_smtc(hwnd.0 as isize);
             }
+            let app_for_meta = app.handle().clone();
+            let taskbar_for_meta = taskbar.clone();
+            player.set_metadata_listener(Arc::new(move |title, artist, thumbnail_url| {
+                taskbar_for_meta.on_metadata(
+                    &app_for_meta,
+                    &title,
+                    &artist,
+                    thumbnail_url.as_deref(),
+                );
+            }));
+            let player_for_tb = player.clone();
+            let app_for_tb = app.handle().clone();
+            let suspend_for_tb = suspend.clone();
+            taskbar.attach(
+                &main_win,
+                Arc::new(move |action| match action {
+                    TaskbarAction::Previous => {
+                        suspend_for_tb.deliver_to_main(&app_for_tb, |h| {
+                            let _ = h.emit_to("main", "player:key", PlayerKey::Previous);
+                        });
+                    }
+                    TaskbarAction::TogglePlayPause => {
+                        if player_for_tb.state().status.is_playing() {
+                            player_for_tb.pause();
+                        } else {
+                            player_for_tb.play();
+                        }
+                    }
+                    TaskbarAction::Next => {
+                        suspend_for_tb.deliver_to_main(&app_for_tb, |h| {
+                            let _ = h.emit_to("main", "player:key", PlayerKey::Next);
+                        });
+                    }
+                }),
+            );
 
             // Emit window:maximized on resize state transitions, persist bounds, & intercept CloseRequested
             let save_seq = Arc::new(AtomicU64::new(0));
@@ -555,6 +597,7 @@ pub fn run() {
             let app_ev = app.handle().clone();
             let player_ev = player.clone();
             let suspend_ev = suspend.clone();
+            let taskbar_ev = taskbar.clone();
             let tray_ev = tray.clone();
             let wm_ev = window_mode.clone();
             let state_path_ev = window_state_path.clone();
@@ -602,9 +645,30 @@ pub fn run() {
                 tauri::WindowEvent::Resized(_) => {
                     let is_min = win_ev.is_minimized().unwrap_or(false);
                     if is_min {
-                        suspend_ev.on_minimized(&app_ev);
-                    } else if suspend_ev.is_minimized() {
-                        suspend_ev.on_unminimized(&app_ev, Some(player_ev.state()));
+                        if !suspend_ev.is_minimized() {
+                            let app_min = app_ev.clone();
+                            let suspend_min = suspend_ev.clone();
+                            let taskbar_min = taskbar_ev.clone();
+                            taskbar_ev.capture_then(
+                                win_ev.clone(),
+                                std::time::Duration::from_millis(160),
+                                move || {
+                                    if app_min
+                                        .get_webview_window("main")
+                                        .and_then(|w| w.is_minimized().ok())
+                                        .unwrap_or(false)
+                                    {
+                                        taskbar_min.set_minimized_preview(true);
+                                        suspend_min.on_minimized(&app_min);
+                                    }
+                                },
+                            );
+                        }
+                    } else {
+                        taskbar_ev.set_minimized_preview(false);
+                        if suspend_ev.is_minimized() {
+                            suspend_ev.on_unminimized(&app_ev, Some(player_ev.state()));
+                        }
                     }
                     if !wm_ev.is_mini() {
                         if let Ok(max) = win_ev.is_maximized() {
@@ -618,6 +682,11 @@ pub fn run() {
                     if !is_min {
                         wm_ev.capture_bounds(&win_ev);
                         schedule_bounds_save();
+                    }
+                }
+                tauri::WindowEvent::Focused(true) => {
+                    if !win_ev.is_minimized().unwrap_or(false) {
+                        taskbar_ev.set_minimized_preview(false);
                     }
                 }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -660,6 +729,7 @@ pub fn run() {
                 search,
                 player,
                 suspend,
+                taskbar,
                 tray,
                 window_mode,
                 updater,

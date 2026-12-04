@@ -32,6 +32,7 @@ use crate::music_lyrics::fetch_music_lyrics;
 use crate::search::{SearchService, MAX_RESULTS};
 use crate::songs::{find_song, find_songs, find_songs_with_lyrics};
 use crate::suspend::{is_safe_external_url, open_external_url, SuspendController};
+use crate::taskbar::TaskbarController;
 use crate::tray::{is_tray_window_label, TrayController};
 use crate::updater::{self, AppInfo, UpdateCheckResult, UpdateManager};
 use crate::window_mode::{
@@ -58,6 +59,7 @@ pub struct AppState {
     pub search: Arc<SearchService>,
     pub player: Arc<NativeAudioEngine>,
     pub suspend: SuspendController,
+    pub taskbar: TaskbarController,
     pub tray: TrayController,
     pub window_mode: WindowModeController,
     pub updater: UpdateManager,
@@ -976,7 +978,14 @@ async fn dispatch(
         }
         "window:minimize" => {
             if let Some(win) = app.get_webview_window("main") {
-                state.suspend.on_minimized(app);
+                // 재생 곡이 없어 앱 화면을 미리보기로 써야 하면, 창을 내리기 직전 WebView2 화면을 먼저 캡처한다.
+                if !state.taskbar.has_ready_album_art() {
+                    state
+                        .taskbar
+                        .capture_window_snapshot(&win, std::time::Duration::from_millis(160))
+                        .await;
+                }
+                state.taskbar.set_minimized_preview(true);
                 let _ = win.minimize();
             }
             Ok(IpcData::Null)

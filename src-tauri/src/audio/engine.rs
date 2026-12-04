@@ -686,6 +686,8 @@ impl EngineState {
     }
 }
 
+pub type MetadataListener = Arc<dyn Fn(String, String, Option<String>) + Send + Sync>;
+
 struct EngineInner {
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
@@ -699,6 +701,7 @@ struct EngineInner {
     eq_gains_bits: Arc<[AtomicU32; EQ_BAND_COUNT]>,
     eq_generation: Arc<AtomicU64>,
     smtc: Mutex<Option<SmtcController>>,
+    metadata_listener: Mutex<Option<MetadataListener>>,
     airplay: Mutex<Option<Arc<AirPlayManager>>>,
     output: Arc<AudioOutputHost>,
 }
@@ -772,6 +775,13 @@ impl EngineInner {
         }
         if let Some(smtc) = lock_unpoison(&self.smtc).as_ref() {
             smtc.set_metadata(title, artist, thumbnail_url);
+        }
+        if let Some(cb) = lock_unpoison(&self.metadata_listener).clone() {
+            cb(
+                title.to_string(),
+                artist.to_string(),
+                thumbnail_url.map(ToString::to_string),
+            );
         }
         self.notify_airplay_media();
     }
@@ -1405,6 +1415,11 @@ impl EngineInner {
         } else {
             SmtcStatus::Closed
         });
+        if next.video_id.is_none() {
+            if let Some(cb) = lock_unpoison(&self.metadata_listener).clone() {
+                cb(String::new(), String::new(), None);
+            }
+        }
     }
 
     fn fail_generation(self: &Arc<Self>, generation: u64, message: String) {
@@ -5329,6 +5344,7 @@ impl NativeAudioEngine {
                 eq_gains_bits,
                 eq_generation,
                 smtc: Mutex::new(None),
+                metadata_listener: Mutex::new(None),
                 airplay: Mutex::new(None),
                 output,
             }),
@@ -5430,6 +5446,10 @@ impl NativeAudioEngine {
         if let Some(ap) = ap {
             ap.shutdown();
         }
+    }
+
+    pub fn set_metadata_listener(&self, cb: MetadataListener) {
+        *lock_unpoison(&self.inner.metadata_listener) = Some(cb);
     }
 
     #[cfg(windows)]
