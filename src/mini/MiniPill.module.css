@@ -29,8 +29,9 @@ body {
   inset: 0;
 }
 
-/* Windows 11 네이티브 Composition 가우시안 블러가 활성화되면 배경 불투명도를 낮춰 실제 바탕화면·창 흐림을 드러낸다. */
-:root[data-native-blur] .stage {
+/* Windows 11 네이티브 Composition 가우시안 블러가 실제로 커밋된 뒤(data-blur-live)에만 배경 불투명도를 0.94 → 0.66으로
+ * 동기화해 낮춘다. 블러가 늦게 따라오더라도 투명 구멍이 생기지 않고, 블러가 먼저 떠도 빈 블러가 보이지 않는다. */
+:root[data-native-blur] .stage[data-blur-live] {
   --pill-bg: oklch(from var(--surface) calc(l - 0.04) calc(c * 1.08) h / 0.66);
 }
 
@@ -74,7 +75,9 @@ body {
   transition: none;
 }
 
-/* 독립 알약 바탕(.pillSurface): 재생목록 열림 여부와 무관하게 항상 64px 캡슐 형태를 유지한다. */
+/* 독립 알약 바탕(.pillSurface): 재생목록 열림 여부와 무관하게 항상 64px 캡슐 형태를 유지한다.
+ * 진입(data-blur-live) 시 PillBackdrop(16ms 지연 + 180ms ease-in-out)과 같은 타이밍으로 0.94 → 0.66으로 녹아들고,
+ * 퇴장 시에는 PillBackdrop(140ms)과 같은 속도로 되돌아가 빈 블러나 투명 구멍을 구조적으로 차단한다. */
 .pillSurface {
   position: absolute;
   inset: 0;
@@ -83,11 +86,16 @@ body {
   background-color: var(--pill-bg);
   box-shadow: var(--floating-shadow);
   pointer-events: none;
-  transition: background-color var(--dur-xl) var(--ease-out);
+  transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.stage[data-blur-live] .pillSurface {
+  transition: background-color 180ms cubic-bezier(0.42, 0, 0.2, 1) 16ms;
 }
 
 .stage[data-phase="prewarm"] .pillSurface,
-.stage[data-phase="primed"] .pillSurface {
+.stage[data-phase="primed"] .pillSurface,
+.stage[data-reduced-motion] .pillSurface {
   transition: none;
 }
 
@@ -281,7 +289,8 @@ body {
 
 @media (prefers-reduced-transparency: reduce) {
   .stage,
-  :root[data-native-blur] .stage {
+  :root[data-native-blur] .stage,
+  :root[data-native-blur] .stage[data-blur-live] {
     --pill-bg: oklch(from var(--surface) calc(l - 0.05) c h / 1);
     --track-off: oklch(from var(--surface) calc(l + 0.1) c h / 1);
   }
@@ -349,6 +358,7 @@ body {
   }
 
   .pillSurface,
+  .stage[data-blur-live] .pillSurface,
   .dragSurface,
   .pill > .inlineVolBadge,
   .resizeHandle::after {

@@ -40,6 +40,7 @@ export function MiniQueueApp() {
   const [mounted, setMounted] = useState(false);
   const [logicalOpen, setLogicalOpen] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
+  const [blurLive, setBlurLive] = useState(false);
   const [side, setSide] = useState<MiniQueueSide>("down");
 
   const panelRef = useRef<HTMLElement>(null);
@@ -92,6 +93,7 @@ export function MiniQueueApp() {
       clearPendingMotion();
       setLogicalOpen(false);
       setPanelOpen(false);
+      setBlurLive(false);
 
       const effectiveReduced = reduced || prefersReducedMotion();
       const finish = () => {
@@ -170,16 +172,25 @@ export function MiniQueueApp() {
         if (effectiveReduced) {
           panelOpenRef.current = true;
           setPanelOpen(true);
-          void invoke("mini_set_queue_open", {
+          setBlurLive(false);
+          void invoke<MiniQueueState>("mini_set_queue_open", {
             open: true,
             animateOnly: true,
             reducedMotion: true,
-          }).catch(() => {});
+          }).then(
+            (state) => {
+              if (op === opRef.current && state.open) {
+                setBlurLive(true);
+              }
+            },
+            () => {},
+          );
           return;
         }
 
         panelOpenRef.current = false;
         setPanelOpen(false);
+        setBlurLive(false);
         raf1Ref.current = window.requestAnimationFrame(() => {
           raf1Ref.current = 0;
           if (op !== opRef.current) return;
@@ -188,11 +199,18 @@ export function MiniQueueApp() {
             if (op !== opRef.current) return;
             panelOpenRef.current = true;
             setPanelOpen(true);
-            void invoke("mini_set_queue_open", {
+            void invoke<MiniQueueState>("mini_set_queue_open", {
               open: true,
               animateOnly: true,
               reducedMotion: false,
-            }).catch(() => {});
+            }).then(
+              (state) => {
+                if (op === opRef.current && state.open) {
+                  setBlurLive(true);
+                }
+              },
+              () => {},
+            );
           });
         });
       } else if (isOpenRef.current) {
@@ -328,6 +346,7 @@ export function MiniQueueApp() {
           aria-label="현재 재생목록"
           data-side={side}
           data-open={panelOpen || undefined}
+          data-blur-live={blurLive || undefined}
           inert={!panelOpen}
         >
           <div className={`${styles.resizeHandle} ${styles.resizeLeft}`} onPointerDown={onResizeLeft} />

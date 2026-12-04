@@ -45,6 +45,11 @@ const MAIN_FADE_OUT_MS: u64 = 190;
 const MAIN_FADE_IN_MS: u64 = 200;
 const MINI_FADE_OUT_MS: u64 = 190;
 const MINI_PREPARE_FALLBACK: Duration = Duration::from_millis(1500);
+const MINI_PARK_SUSPEND_DELAY: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const MINI_POST_RESUME_SETTLE: Duration = Duration::from_millis(20);
+#[cfg(windows)]
+const MINI_POST_RESUME_RETRY: Duration = Duration::from_millis(80);
 const QUEUE_PREWARM_DELAY: Duration = Duration::from_millis(250);
 const QUEUE_READY_TIMEOUT: Duration = Duration::from_millis(600);
 const QUEUE_PREWARM_SUSPEND_DELAY: Duration = Duration::from_secs(3);
@@ -94,6 +99,13 @@ pub struct MiniReadyStatus {
 #[serde(rename_all = "camelCase")]
 pub struct MiniRevealEvent {
     pub reduced_motion: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MiniPrepareEvent {
+    pub reduced_motion: bool,
+    pub seq: u64,
 }
 
 /// Smooth C1 cosine ease-in-out progress in `[0.0, 1.0]` for window opacity fades.
@@ -508,6 +520,9 @@ struct WindowModeInner {
     mini_uncloaked: AtomicBool,
     mini_commit_acked: AtomicBool,
     mini_reduced_motion: AtomicBool,
+    mini_hwnd: AtomicIsize,
+    mini_suspended: Arc<AtomicBool>,
+    mini_suspend_gen: AtomicU64,
     building: Arc<AtomicBool>,
     resizing: Arc<AtomicBool>,
     queue_open: AtomicBool,
@@ -553,6 +568,9 @@ impl WindowModeController {
                 mini_uncloaked: AtomicBool::new(false),
                 mini_commit_acked: AtomicBool::new(false),
                 mini_reduced_motion: AtomicBool::new(false),
+                mini_hwnd: AtomicIsize::new(0),
+                mini_suspended: Arc::new(AtomicBool::new(false)),
+                mini_suspend_gen: AtomicU64::new(0),
                 building: Arc::new(AtomicBool::new(false)),
                 resizing: Arc::new(AtomicBool::new(false)),
                 queue_open: AtomicBool::new(false),
@@ -758,15 +776,21 @@ impl WindowModeController {
         });
     }
 
-    fn reset_queue_flags(&self) {
+    /// Resets per-open queue session state while preserving the warm parked `mini-queue` HWND,
+    /// `queue_ready`, and `queue_suspended` flags across `Main <-> Mini` re-entries.
+    fn reset_queue_session_flags(&self) {
         self.inner.queue_open.store(false, Ordering::SeqCst);
         self.inner.queue_closing.store(false, Ordering::SeqCst);
+        self.inner.queue_animate_acked.store(false, Ordering::SeqCst);
+        self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn reset_queue_flags(&self) {
+        self.reset_queue_session_flags();
         self.inner.queue_side_up.store(false, Ordering::SeqCst);
         self.inner.queue_ready.store(false, Ordering::SeqCst);
         self.inner.queue_suspended.store(false, Ordering::SeqCst);
-        self.inner.queue_animate_acked.store(false, Ordering::SeqCst);
         self.inner.queue_hwnd.store(0, Ordering::SeqCst);
-        self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -966,7 +990,8 @@ impl WindowModeController {
             let side = self.queue_side();
             if self.is_queue_open() {
                 self.inner.queue_animate_acked.store(true, Ordering::SeqCst);
-                self.animate_queue_backdrop(app, true, side == QueueSide::Up, reduced_motion);
+                self.animate_queue_backdrop_sync(app, true, side == QueueSide::Up, reduced_motion)
+                    .await;
                 return MiniQueueState { open: true, side };
             }
             return MiniQueueState { open: false, side };
@@ -1177,6 +1202,11 @@ impl WindowModeController {
     }
 
     fn schedule_queue_prewarm(&self, app: &AppHandle, gen: u64) {
+        if self.inner.queue_hwnd.load(Ordering::SeqCst) != 0
+            && app.get_webview_window(MINI_QUEUE_WINDOW_LABEL).is_some()
+        {
+            return;
+        }
         let ctrl = self.clone();
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -1347,8 +1377,10 @@ impl WindowModeController {
         self.set_queue_side(init_side);
 
         #[cfg(windows)]
+        let q_h_phys = (MINI_QUEUE_WINDOW_HEIGHT * scale).round() as i32;
+
+        #[cfg(windows)]
         let q_hwnd_raw = if let Ok(hwnd) = q_win.hwnd() {
-            let q_h_phys = (MINI_QUEUE_WINDOW_HEIGHT * scale).round() as i32;
             set_hwnd_bounds(hwnd, mx, init_q_y, mw, q_h_phys);
             set_hwnd_click_through(hwnd, true);
             self.inner.queue_hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -1363,10 +1395,13 @@ impl WindowModeController {
         };
 
         #[cfg(windows)]
-        configure_mini_queue_webview(&q_win, self.clone(), app.clone(), gen);
+        configure_mini_queue_webview(&q_win, self.clone(), app.clone(), q_hwnd_raw);
 
         #[cfg(windows)]
         self.attach_queue_backdrop(app, &q_win, pill_w, scale, gen);
+
+        #[cfg(windows)]
+        self.prewarm_queue_gpu_blur(app, q_hwnd_raw, mx, init_q_y, mw, q_h_phys, gen);
 
         let ctrl_ev = self.clone();
         let app_ev = app.clone();
@@ -1395,11 +1430,89 @@ impl WindowModeController {
         Ok(q_win)
     }
 
+    /// Forces DWM to compile & allocate the GPU `HostBackdropBrush` blur target for `mini-queue`
+    /// behind `DWMWA_CLOAK = TRUE` for 2 vsync frames while `queue_build_lock` is held, then parks
+    /// `mini-queue` hidden and uncloaked so the VERY FIRST user open has 0ms blur shader lag.
     #[cfg(windows)]
-    fn on_queue_process_failed(&self, app: &AppHandle, gen: u64) {
-        if self.inner.mini_gen.load(Ordering::SeqCst) != gen {
+    #[allow(clippy::too_many_arguments)]
+    fn prewarm_queue_gpu_blur(
+        &self,
+        app: &AppHandle,
+        q_hwnd_raw: isize,
+        mx: i32,
+        init_q_y: i32,
+        mw: i32,
+        q_h_phys: i32,
+        gen: u64,
+    ) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::DwmFlush;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        if !self.inner.native_blur.load(Ordering::SeqCst)
+            || q_hwnd_raw == 0
+            || self.is_queue_open()
+        {
             return;
         }
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_ui = Arc::clone(&armed);
+        let ctrl_arm = self.clone();
+        Self::run_on_main_sync(app, move || {
+            let q_hwnd = HWND(q_hwnd_raw as *mut core::ffi::c_void);
+            let still_valid = ctrl_arm.inner.mini_gen.load(Ordering::SeqCst) == gen
+                && ctrl_arm.is_mini()
+                && !ctrl_arm.is_queue_open()
+                && ctrl_arm.inner.queue_hwnd.load(Ordering::SeqCst) == q_hwnd_raw
+                && unsafe { IsWindow(Some(q_hwnd)).as_bool() };
+            if !still_valid {
+                return;
+            }
+            let _ = crate::suspend::set_hwnd_transitions_disabled(q_hwnd, true);
+            let _ = crate::suspend::set_hwnd_cloaked(q_hwnd, true);
+            set_hwnd_click_through(q_hwnd, true);
+            crate::mini_backdrop::prime_queue_on_ui_thread(true);
+            show_queue_hwnd_no_activate(q_hwnd, mx, init_q_y, mw, q_h_phys);
+            armed_ui.store(true, Ordering::SeqCst);
+        });
+
+        if !armed.load(Ordering::SeqCst) {
+            return;
+        }
+
+        for _ in 0..2 {
+            if self.inner.mini_gen.load(Ordering::SeqCst) != gen
+                || !self.is_mini()
+                || self.is_queue_open()
+            {
+                break;
+            }
+            if unsafe { DwmFlush() }.is_err() {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+
+        let ctrl_done = self.clone();
+        Self::run_on_main_sync(app, move || {
+            let q_hwnd = HWND(q_hwnd_raw as *mut core::ffi::c_void);
+            if !unsafe { IsWindow(Some(q_hwnd)).as_bool() } {
+                return;
+            }
+            crate::mini_backdrop::prime_queue_on_ui_thread(false);
+            if !ctrl_done.is_queue_open() && !ctrl_done.inner.queue_closing.load(Ordering::SeqCst) {
+                hide_queue_hwnd(q_hwnd);
+            }
+            let _ = crate::suspend::set_hwnd_cloaked(q_hwnd, false);
+        });
+    }
+
+    #[cfg(windows)]
+    fn on_queue_process_failed(&self, app: &AppHandle, q_hwnd_raw: isize) {
+        if q_hwnd_raw != 0 && self.inner.queue_hwnd.load(Ordering::SeqCst) != q_hwnd_raw {
+            return;
+        }
+        let gen = self.inner.mini_gen.load(Ordering::SeqCst);
         let side = self.queue_side();
         let was_open = self.clear_queue_runtime_state(app, true);
         if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
@@ -1423,10 +1536,81 @@ impl WindowModeController {
     fn can_suspend_queue(&self, gen: u64, sgen: u64) -> bool {
         self.inner.queue_suspend_gen.load(Ordering::SeqCst) == sgen
             && self.inner.mini_gen.load(Ordering::SeqCst) == gen
-            && self.is_mini()
             && !self.is_queue_open()
             && !self.inner.queue_closing.load(Ordering::SeqCst)
             && self.inner.queue_ready.load(Ordering::SeqCst)
+    }
+
+    fn can_suspend_mini(&self, gen: u64, sgen: u64) -> bool {
+        self.inner.mini_suspend_gen.load(Ordering::SeqCst) == sgen
+            && self.inner.mini_gen.load(Ordering::SeqCst) == gen
+            && !self.is_mini()
+    }
+
+    fn schedule_mini_suspend(&self, app: &AppHandle, gen: u64, delay: Duration) {
+        let sgen = self.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let ctrl = self.clone();
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if !ctrl.can_suspend_mini(gen, sgen) {
+                return;
+            }
+            if let Some(mini_win) = app_clone.get_webview_window(MINI_WINDOW_LABEL) {
+                ctrl.try_suspend_mini_webview(&app_clone, &mini_win, gen, sgen);
+            }
+        });
+    }
+
+    fn mark_mini_inactive(&self, win: &WebviewWindow) {
+        let ctrl = self.clone();
+        crate::suspend::mark_webview_inactive_if(win, move || !ctrl.is_mini());
+    }
+
+    fn try_suspend_mini_webview(&self, app: &AppHandle, win: &WebviewWindow, gen: u64, sgen: u64) {
+        let ctrl_can = self.clone();
+        let ctrl_resume = self.clone();
+        let ctrl_stale = self.clone();
+        let app_cb = app.clone();
+        crate::suspend::try_suspend_webview_guarded(
+            win,
+            Arc::clone(&self.inner.mini_suspended),
+            move || ctrl_can.can_suspend_mini(gen, sgen),
+            move || ctrl_resume.inner.mini_hwnd.load(Ordering::SeqCst) != 0,
+            || log::debug!("Parked mini-player WebView2 suspended for low idle RAM"),
+            move || {
+                if ctrl_stale.is_mini() && !ctrl_stale.inner.mini_prepared.load(Ordering::SeqCst) {
+                    let cur_gen = ctrl_stale.inner.mini_gen.load(Ordering::SeqCst);
+                    let reduced = ctrl_stale.inner.mini_reduced_motion.load(Ordering::SeqCst);
+                    let _ = app_cb.emit_to(
+                        MINI_WINDOW_LABEL,
+                        "mini:prepare",
+                        MiniPrepareEvent {
+                            reduced_motion: reduced,
+                            seq: cur_gen,
+                        },
+                    );
+                }
+            },
+        );
+    }
+
+    async fn resume_mini_webview_sync(&self, win: &WebviewWindow) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tx = Mutex::new(Some(tx));
+        if crate::suspend::resume_webview_with(
+            win,
+            Arc::clone(&self.inner.mini_suspended),
+            true,
+            false,
+            move || {
+                if let Some(sender) = lock_unpoison(&tx).take() {
+                    let _ = sender.send(());
+                }
+            },
+        ) {
+            let _ = tokio::time::timeout(Duration::from_millis(250), rx).await;
+        }
     }
 
     fn schedule_queue_suspend(&self, app: &AppHandle, gen: u64, delay: Duration) {
@@ -1460,10 +1644,11 @@ impl WindowModeController {
             win,
             Arc::clone(&self.inner.queue_suspended),
             move || ctrl_can.can_suspend_queue(gen, sgen),
-            move || ctrl_resume.inner.mini_gen.load(Ordering::SeqCst) == gen && ctrl_resume.is_mini(),
+            move || ctrl_resume.inner.queue_hwnd.load(Ordering::SeqCst) != 0,
             || log::debug!("Mini-queue WebView2 suspended for low idle RAM"),
             move || {
-                if ctrl_stale.is_queue_open()
+                if ctrl_stale.is_mini()
+                    && ctrl_stale.is_queue_open()
                     && !ctrl_stale.inner.queue_animate_acked.load(Ordering::SeqCst)
                 {
                     ctrl_stale.emit_queue_open_refresh(&app_cb, false);
@@ -1697,21 +1882,58 @@ impl WindowModeController {
             None
         };
 
+        let existing_mini = self.reusable_mini_window(app);
         let gen = self.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst);
         self.reset_mini_transition_flags();
         self.inner
             .mini_reduced_motion
             .store(effective_reduced, Ordering::SeqCst);
         self.inner.resizing.store(false, Ordering::SeqCst);
-        self.reset_queue_flags();
         self.inner.mini.store(true, Ordering::SeqCst);
+
+        if let Some(mini_win) = existing_mini {
+            // Warm reuse path: `mini-player` (and its shared WinRT Compositor & `mini-queue`) are
+            // already built and parked hidden. Run `main`'s fade-out in parallel with lightweight
+            // cloaked resume + `"mini:prepare"` (~5ms, zero CreateCoreWebView2Controller contention).
+            self.reset_queue_session_flags();
+            self.start_main_fade_out_for_mini(app, suspend, gen, effective_reduced)
+                .await;
+            let prepared_ok = self
+                .prepare_existing_mini_window(
+                    app,
+                    &mini_win,
+                    target_pos,
+                    pill_width,
+                    gen,
+                    effective_reduced,
+                    player,
+                )
+                .await;
+
+            if !prepared_ok || self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+                drop(_building_guard);
+                return false;
+            }
+            drop(_building_guard);
+
+            self.try_begin_mini_reveal(app, suspend, gen);
+            self.arm_mini_prepare_fallback(app, suspend, gen);
+            return true;
+        }
+
+        // Cold first-open path: fade `main` OUT sequentially on a 100% idle UI thread & GPU FIRST
+        // so `CreateCoreWebView2Controller` + `Compositor::new()` NEVER contend with `main`'s fade!
+        self.reset_queue_flags();
         self.cloak_and_destroy_mini_window_handles(app);
 
-        // 2. Arm `main` fade-out on the idle UI thread BEFORE `build_mini_window` creates WebView2,
-        //    then run `main`'s vsync fade-out (255 -> 0) IN PARALLEL with building & cloaked
-        //    pre-rasterization of `mini-player`.
-        self.start_main_fade_out_for_mini(app, suspend, gen, effective_reduced)
+        let fade_ok = self
+            .fade_out_main_for_mini_sync(app, suspend, gen, effective_reduced)
             .await;
+        if !fade_ok || self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            drop(_building_guard);
+            return false;
+        }
 
         let app_for_build = app.clone();
         let ctrl_for_build = self.clone();
@@ -1745,26 +1967,7 @@ impl WindowModeController {
             Ok(Ok(())) => {
                 // Fast path: if both `main` fade-out and cloaked `MiniApp` prepare already finished.
                 self.try_begin_mini_reveal(app, suspend, gen);
-
-                // Generous safety fallback: never strand the user if `mini.html` hangs, while STILL
-                // refusing to reveal bare `PillBackdrop` without `MiniApp`'s `commit: true` ack.
-                let ctrl_fb = self.clone();
-                let app_fb = app.clone();
-                let suspend_fb = suspend.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(MINI_PREPARE_FALLBACK).await;
-                    if ctrl_fb.inner.mini_gen.load(Ordering::SeqCst) == gen
-                        && ctrl_fb.is_mini()
-                        && !ctrl_fb.inner.mini_uncloaked.load(Ordering::SeqCst)
-                    {
-                        ctrl_fb.inner.mini_prepared.store(true, Ordering::SeqCst);
-                        ctrl_fb
-                            .inner
-                            .mini_main_fade_done
-                            .store(true, Ordering::SeqCst);
-                        ctrl_fb.try_begin_mini_reveal(&app_fb, &suspend_fb, gen);
-                    }
-                });
+                self.arm_mini_prepare_fallback(app, suspend, gen);
                 true
             }
             Ok(Err(err)) => {
@@ -1776,6 +1979,197 @@ impl WindowModeController {
                 self.rollback_failed_mini_enter(app, suspend, player_for_build)
             }
         }
+    }
+
+    fn arm_mini_prepare_fallback(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        gen: u64,
+    ) {
+        // Generous safety fallback: never strand the user if `mini.html` hangs, while STILL
+        // refusing to reveal bare `PillBackdrop` without `MiniApp`'s `commit: true` ack.
+        let ctrl_fb = self.clone();
+        let app_fb = app.clone();
+        let suspend_fb = suspend.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(MINI_PREPARE_FALLBACK).await;
+            if ctrl_fb.inner.mini_gen.load(Ordering::SeqCst) == gen
+                && ctrl_fb.is_mini()
+                && !ctrl_fb.inner.mini_uncloaked.load(Ordering::SeqCst)
+            {
+                ctrl_fb.inner.mini_prepared.store(true, Ordering::SeqCst);
+                ctrl_fb
+                    .inner
+                    .mini_main_fade_done
+                    .store(true, Ordering::SeqCst);
+                ctrl_fb.try_begin_mini_reveal(&app_fb, &suspend_fb, gen);
+            }
+        });
+    }
+
+    fn reusable_mini_window(&self, app: &AppHandle) -> Option<WebviewWindow> {
+        let win = app.get_webview_window(MINI_WINDOW_LABEL)?;
+        #[cfg(windows)]
+        {
+            let tracked = self.inner.mini_hwnd.load(Ordering::SeqCst);
+            let Ok(hwnd) = win.hwnd() else {
+                return None;
+            };
+            if tracked == 0 || hwnd.0 as isize != tracked {
+                return None;
+            }
+            if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() } {
+                return None;
+            }
+        }
+        Some(win)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_existing_mini_window(
+        &self,
+        app: &AppHandle,
+        mini_win: &WebviewWindow,
+        target_pos: Option<(i32, i32)>,
+        pill_width: f64,
+        gen: u64,
+        reduced_motion: bool,
+        player: &NativeAudioEngine,
+    ) -> bool {
+        let was_suspended = self.inner.mini_suspended.load(Ordering::SeqCst);
+        self.resume_mini_webview_sync(mini_win).await;
+        #[cfg(windows)]
+        if was_suspended {
+            tokio::time::sleep(MINI_POST_RESUME_SETTLE).await;
+        }
+        let _ = was_suspended;
+
+        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            return false;
+        }
+
+        if let Some((tx, ty)) = target_pos {
+            if let Some(ref mut s) = *lock_unpoison(&self.inner.state) {
+                s.mini_x = Some(tx);
+                s.mini_y = Some(ty);
+                s.mini_width = Some(pill_width as u32);
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let Ok(hwnd) = mini_win.hwnd() else {
+                return false;
+            };
+            let hwnd_raw = hwnd.0 as isize;
+            let ctrl_ui = self.clone();
+            let win_ui = mini_win.clone();
+            let ok = Self::run_on_main_async(app, move || -> bool {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    IsWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                };
+                if ctrl_ui.inner.mini_gen.load(Ordering::SeqCst) != gen || !ctrl_ui.is_mini() {
+                    return false;
+                }
+                let h = HWND(hwnd_raw as *mut core::ffi::c_void);
+                if !unsafe { IsWindow(Some(h)).as_bool() } {
+                    return false;
+                }
+                let _ = crate::suspend::set_hwnd_transitions_disabled(h, true);
+                let _ = crate::suspend::set_hwnd_cloaked(h, true);
+                set_hwnd_click_through(h, true);
+                if ctrl_ui.inner.native_blur.load(Ordering::SeqCst) {
+                    crate::mini_backdrop::hide_pill_on_ui_thread();
+                }
+                if let Some((tx, ty)) = target_pos {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            h,
+                            None,
+                            tx,
+                            ty,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                show_mini_hwnd_no_activate(h);
+                let scale = ctrl_ui.set_mini_scale(win_ui.scale_factor().unwrap_or(1.0));
+                if ctrl_ui.inner.native_blur.load(Ordering::SeqCst) {
+                    let next = BackdropDims::new(pill_width, scale);
+                    if ctrl_ui.record_pill_backdrop_sync(next) {
+                        crate::mini_backdrop::update_pill_on_ui_thread(
+                            next.pill_width(),
+                            next.scale(),
+                        );
+                    }
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+            if !ok {
+                return false;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some((tx, ty)) = target_pos {
+                let _ = mini_win.set_position(PhysicalPosition::new(tx, ty));
+            }
+            let _ = self.set_mini_scale(mini_win.scale_factor().unwrap_or(1.0));
+        }
+
+        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            return false;
+        }
+
+        let player_state = player.state();
+        let airplay_state = player.airplay_state();
+        let _ = app.emit_to(MINI_WINDOW_LABEL, "player:changed", player_state);
+        let _ = app.emit_to(MINI_WINDOW_LABEL, "airplay:changed", airplay_state);
+        let _ = app.emit_to(
+            MINI_WINDOW_LABEL,
+            "mini:prepare",
+            MiniPrepareEvent {
+                reduced_motion,
+                seq: gen,
+            },
+        );
+
+        #[cfg(windows)]
+        if was_suspended {
+            let ctrl_retry = self.clone();
+            let app_retry = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(MINI_POST_RESUME_RETRY).await;
+                if ctrl_retry.inner.mini_gen.load(Ordering::SeqCst) == gen
+                    && ctrl_retry.is_mini()
+                    && !ctrl_retry.inner.mini_prepared.load(Ordering::SeqCst)
+                {
+                    if let Some(st) = app_retry.try_state::<crate::ipc::AppState>() {
+                        let _ = app_retry.emit_to(
+                            MINI_WINDOW_LABEL,
+                            "player:changed",
+                            st.player.state(),
+                        );
+                    }
+                    let _ = app_retry.emit_to(
+                        MINI_WINDOW_LABEL,
+                        "mini:prepare",
+                        MiniPrepareEvent {
+                            reduced_motion,
+                            seq: gen,
+                        },
+                    );
+                }
+            });
+        }
+
+        true
     }
 
     fn rollback_failed_mini_enter(
@@ -1792,27 +2186,30 @@ impl WindowModeController {
         false
     }
 
-    /// Arms `main` for smooth fade-out (`255 -> 0`) on the UI thread, then drives the non-blocking
-    /// `DwmFlush()` alpha ramp in parallel with `mini-player` creation and cloaked pre-rasterization.
-    async fn start_main_fade_out_for_mini(
+    /// Arms `main` for smooth fade-out (`255 -> 0`) on the UI thread, then runs the non-blocking
+    /// `DwmFlush()` alpha ramp either sequentially (`await_completion = true` for cold first mini
+    /// build, avoiding `CreateCoreWebView2Controller` contention) or concurrently (`await_completion
+    /// = false` for warm parked mini reuse).
+    async fn run_main_fade_out_for_mini(
         &self,
         app: &AppHandle,
         suspend: &SuspendController,
         gen: u64,
         reduced_motion: bool,
-    ) {
+        await_completion: bool,
+    ) -> bool {
         if self.inner.mini_gen.load(Ordering::SeqCst) != gen
             || !self.is_mini()
             || suspend.is_quitting()
         {
-            return;
+            return false;
         }
 
         if reduced_motion {
             suspend.hide_and_schedule_suspend(app);
             let _ = app.emit_to("main", "window:miniMode", true);
             self.inner.mini_main_fade_done.store(true, Ordering::SeqCst);
-            return;
+            return true;
         }
 
         #[cfg(windows)]
@@ -1848,14 +2245,15 @@ impl WindowModeController {
                 if self.inner.mini_gen.load(Ordering::SeqCst) == gen && self.is_mini() {
                     let _ = app.emit_to("main", "window:miniMode", true);
                     self.inner.mini_main_fade_done.store(true, Ordering::SeqCst);
+                    return true;
                 }
-                return;
+                return false;
             };
 
             let ctrl_fade = self.clone();
             let app_fade = app.clone();
             let suspend_fade = suspend.clone();
-            tauri::async_runtime::spawn(async move {
+            let fade_fut = async move {
                 let dur_ms = proportional_fade_duration_ms(start_alpha, 0, MAIN_FADE_OUT_MS);
                 let ctrl_check = ctrl_fade.clone();
                 let suspend_check = suspend_fade.clone();
@@ -1876,7 +2274,7 @@ impl WindowModeController {
                     || suspend_fade.current_main_fade_gen() != fade_gen
                     || suspend_fade.is_quitting()
                 {
-                    return;
+                    return false;
                 }
 
                 let app_hide = app_fade.clone();
@@ -1901,16 +2299,49 @@ impl WindowModeController {
                         .mini_main_fade_done
                         .store(true, Ordering::SeqCst);
                     ctrl_fade.try_begin_mini_reveal(&app_fade, &suspend_fade, gen);
+                    return true;
                 }
-            });
+                false
+            };
+
+            if await_completion {
+                return fade_fut.await;
+            }
+            tauri::async_runtime::spawn(fade_fut);
+            true
         }
 
         #[cfg(not(windows))]
         {
+            let _ = await_completion;
             suspend.hide_and_schedule_suspend(app);
             let _ = app.emit_to("main", "window:miniMode", true);
             self.inner.mini_main_fade_done.store(true, Ordering::SeqCst);
+            true
         }
+    }
+
+    async fn start_main_fade_out_for_mini(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        gen: u64,
+        reduced_motion: bool,
+    ) {
+        let _ = self
+            .run_main_fade_out_for_mini(app, suspend, gen, reduced_motion, false)
+            .await;
+    }
+
+    async fn fade_out_main_for_mini_sync(
+        &self,
+        app: &AppHandle,
+        suspend: &SuspendController,
+        gen: u64,
+        reduced_motion: bool,
+    ) -> bool {
+        self.run_main_fade_out_for_mini(app, suspend, gen, reduced_motion, true)
+            .await
     }
 
     /// Smoothly fades `main` in (`start_alpha -> 255`) after `prepare_resume_main_sync`, waiting
@@ -2014,7 +2445,7 @@ impl WindowModeController {
                 MainFadeInPlan::Animate {
                     hwnd_raw: hwnd.0 as isize,
                     start_alpha: 0,
-                    warm_flushes: 2,
+                    warm_flushes: if was_suspended { 3 } else { 2 },
                 }
             })
             .await
@@ -2073,8 +2504,7 @@ impl WindowModeController {
                             return;
                         }
                         if let Some(main_win) = app_settle.get_webview_window("main") {
-                            suspend_settle
-                                .restore_main_window_settled_on_ui_thread(&main_win, true);
+                            suspend_settle.restore_main_window_settled_on_ui_thread(&main_win);
                         } else {
                             suspend_settle.set_main_layered_active(false);
                         }
@@ -2132,12 +2562,25 @@ impl WindowModeController {
         self.set_mini_scale(mini_win.scale_factor().unwrap_or(1.0));
 
         #[cfg(windows)]
+        let mini_hwnd_raw = if let Ok(hwnd) = mini_win.hwnd() {
+            let raw = hwnd.0 as isize;
+            self.inner.mini_hwnd.store(raw, Ordering::SeqCst);
+            self.inner.mini_suspended.store(false, Ordering::SeqCst);
+            raw
+        } else {
+            0
+        };
+        #[cfg(not(windows))]
+        let mini_hwnd_raw: isize = 0;
+
+        #[cfg(windows)]
         configure_mini_webview(&mini_win, self.clone(), app.clone(), suspend.clone());
 
         #[cfg(windows)]
         self.attach_pill_backdrop(app, &mini_win, pill_width, gen);
 
         if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            self.inner.mini_hwnd.store(0, Ordering::SeqCst);
             self.detach_all_mini_backdrops(app);
             let _ = mini_win.destroy();
             return Err(tauri::Error::WindowNotFound);
@@ -2147,10 +2590,9 @@ impl WindowModeController {
         // WebView2 exits hidden-tab throttling and pre-rasterizes `.shell` (fonts, cover art, GPU
         // tiles) at full vsync while remaining 100% invisible and non-interactive on screen!
         #[cfg(windows)]
-        if let Ok(hwnd) = mini_win.hwnd() {
-            let hwnd_raw = hwnd.0 as isize;
+        if mini_hwnd_raw != 0 {
             Self::run_on_main_sync(app, move || {
-                let h = windows::Win32::Foundation::HWND(hwnd_raw as *mut core::ffi::c_void);
+                let h = windows::Win32::Foundation::HWND(mini_hwnd_raw as *mut core::ffi::c_void);
                 let _ = crate::suspend::set_hwnd_transitions_disabled(h, true);
                 let _ = crate::suspend::set_hwnd_cloaked(h, true);
                 set_hwnd_click_through(h, true);
@@ -2162,73 +2604,80 @@ impl WindowModeController {
         let app_ev = app.clone();
         let suspend_ev = suspend.clone();
         let mini_ev = mini_win.clone();
-        mini_win.on_window_event(move |event| match event {
-            WindowEvent::Moved(pos) => {
-                if ctrl_ev.inner.mini_gen.load(Ordering::SeqCst) == gen
-                    && ctrl_ev.is_mini()
-                    && !ctrl_ev.inner.resizing.load(Ordering::SeqCst)
-                {
-                    ctrl_ev.capture_mini_moved_position(pos.x, pos.y);
-                    if ctrl_ev.is_queue_open()
-                        || ctrl_ev.inner.queue_closing.load(Ordering::SeqCst)
+        mini_win.on_window_event(move |event| {
+            let is_current_mini = mini_hwnd_raw == 0
+                || ctrl_ev.inner.mini_hwnd.load(Ordering::SeqCst) == mini_hwnd_raw;
+            match event {
+                WindowEvent::Moved(pos) => {
+                    if is_current_mini
+                        && ctrl_ev.is_mini()
+                        && ctrl_ev.inner.mini_uncloaked.load(Ordering::SeqCst)
+                        && !ctrl_ev.inner.resizing.load(Ordering::SeqCst)
                     {
-                        ctrl_ev.sync_queue_position_on_move(&app_ev, &mini_ev, pos.x, pos.y);
+                        ctrl_ev.capture_mini_moved_position(pos.x, pos.y);
+                        if ctrl_ev.is_queue_open()
+                            || ctrl_ev.inner.queue_closing.load(Ordering::SeqCst)
+                        {
+                            ctrl_ev.sync_queue_position_on_move(&app_ev, &mini_ev, pos.x, pos.y);
+                        }
+                        ctrl_ev.schedule_persist();
                     }
-                    ctrl_ev.schedule_persist();
                 }
+                WindowEvent::Resized(size) => {
+                    if is_current_mini && ctrl_ev.is_mini() {
+                        let scale = ctrl_ev.mini_scale();
+                        let pill_w_logical = ((size.width as f64) / scale - MINI_PAD_X * 2.0)
+                            .clamp(MINI_PILL_WIDTH_MIN, MINI_PILL_WIDTH_MAX);
+                        ctrl_ev.sync_both_backdrops(&app_ev, pill_w_logical, scale);
+                    }
+                }
+                WindowEvent::ScaleFactorChanged {
+                    scale_factor,
+                    new_inner_size,
+                    ..
+                } => {
+                    if is_current_mini && ctrl_ev.is_mini() {
+                        let scale = ctrl_ev.set_mini_scale(*scale_factor);
+                        ctrl_ev.sync_queue_on_scale_change(
+                            &app_ev,
+                            &mini_ev,
+                            scale,
+                            new_inner_size.width as i32,
+                        );
+                    }
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    if !suspend_ev.is_quitting() {
+                        api.prevent_close();
+                        let latest = app_ev
+                            .try_state::<crate::ipc::AppState>()
+                            .map(|s| s.player.state());
+                        ctrl_ev.exit_mini_mode(&app_ev, &suspend_ev, latest, true);
+                    }
+                }
+                WindowEvent::Destroyed if is_current_mini => {
+                    ctrl_ev.inner.mini_hwnd.store(0, Ordering::SeqCst);
+                    ctrl_ev.inner.mini_suspended.store(false, Ordering::SeqCst);
+                    ctrl_ev.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst);
+                    ctrl_ev.detach_all_mini_backdrops(&app_ev);
+                    if let Some(q_win) = app_ev.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
+                        let _ = q_win.destroy();
+                    }
+                    ctrl_ev.reset_queue_flags();
+                    if ctrl_ev.inner.mini.swap(false, Ordering::SeqCst) {
+                        ctrl_ev.reset_mini_transition_flags();
+                        ctrl_ev.inner.resizing.store(false, Ordering::SeqCst);
+                        let _ = app_ev.emit_to("main", "window:miniMode", false);
+                        if !suspend_ev.is_quitting() {
+                            let latest = app_ev
+                                .try_state::<crate::ipc::AppState>()
+                                .map(|s| s.player.state());
+                            suspend_ev.show_and_resume(&app_ev, latest);
+                        }
+                    }
+                }
+                _ => {}
             }
-            WindowEvent::Resized(size) => {
-                if ctrl_ev.inner.mini_gen.load(Ordering::SeqCst) == gen && ctrl_ev.is_mini() {
-                    let scale = ctrl_ev.mini_scale();
-                    let pill_w_logical = ((size.width as f64) / scale - MINI_PAD_X * 2.0)
-                        .clamp(MINI_PILL_WIDTH_MIN, MINI_PILL_WIDTH_MAX);
-                    ctrl_ev.sync_both_backdrops(&app_ev, pill_w_logical, scale);
-                }
-            }
-            WindowEvent::ScaleFactorChanged {
-                scale_factor,
-                new_inner_size,
-                ..
-            } => {
-                if ctrl_ev.inner.mini_gen.load(Ordering::SeqCst) == gen && ctrl_ev.is_mini() {
-                    let scale = ctrl_ev.set_mini_scale(*scale_factor);
-                    ctrl_ev.sync_queue_on_scale_change(
-                        &app_ev,
-                        &mini_ev,
-                        scale,
-                        new_inner_size.width as i32,
-                    );
-                }
-            }
-            WindowEvent::CloseRequested { api, .. } => {
-                if !suspend_ev.is_quitting() {
-                    api.prevent_close();
-                    let latest = app_ev
-                        .try_state::<crate::ipc::AppState>()
-                        .map(|s| s.player.state());
-                    ctrl_ev.exit_mini_mode(&app_ev, &suspend_ev, latest, true);
-                }
-            }
-            WindowEvent::Destroyed
-                if ctrl_ev.inner.mini_gen.load(Ordering::SeqCst) == gen && ctrl_ev.is_mini() =>
-            {
-                ctrl_ev.detach_all_mini_backdrops(&app_ev);
-                if let Some(q_win) = app_ev.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-                    let _ = q_win.destroy();
-                }
-                ctrl_ev.inner.mini.store(false, Ordering::SeqCst);
-                ctrl_ev.reset_mini_transition_flags();
-                ctrl_ev.inner.resizing.store(false, Ordering::SeqCst);
-                ctrl_ev.reset_queue_flags();
-                let _ = app_ev.emit_to("main", "window:miniMode", false);
-                if !suspend_ev.is_quitting() {
-                    let latest = app_ev
-                        .try_state::<crate::ipc::AppState>()
-                        .map(|s| s.player.state());
-                    suspend_ev.show_and_resume(&app_ev, latest);
-                }
-            }
-            _ => {}
         });
 
         Ok(())
@@ -2459,6 +2908,28 @@ impl WindowModeController {
     #[cfg(not(windows))]
     fn animate_queue_backdrop(&self, _: &AppHandle, _: bool, _: bool, _: bool) {}
 
+    /// Runs `animate_queue_on_ui_thread` and awaits its UI-thread commit so `MiniQueueApp.tsx`'s
+    /// alpha handoff (`0.94 -> 0.66`) only engages once WinRT blur is genuinely animating.
+    #[cfg(windows)]
+    async fn animate_queue_backdrop_sync(
+        &self,
+        app: &AppHandle,
+        open: bool,
+        side_up: bool,
+        reduced_motion: bool,
+    ) {
+        if !self.inner.native_blur.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = Self::run_on_main_async(app, move || {
+            crate::mini_backdrop::animate_queue_on_ui_thread(open, side_up, reduced_motion);
+        })
+        .await;
+    }
+
+    #[cfg(not(windows))]
+    async fn animate_queue_backdrop_sync(&self, _: &AppHandle, _: bool, _: bool, _: bool) {}
+
     #[cfg(windows)]
     fn hide_queue_backdrop(&self, app: &AppHandle) {
         if !self.inner.native_blur.load(Ordering::SeqCst) {
@@ -2673,6 +3144,9 @@ impl WindowModeController {
     }
 
     fn cloak_and_destroy_mini_window_handles(&self, app: &AppHandle) {
+        self.inner.mini_hwnd.store(0, Ordering::SeqCst);
+        self.inner.mini_suspended.store(false, Ordering::SeqCst);
+        self.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst);
         #[cfg(windows)]
         {
             if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
@@ -2692,6 +3166,64 @@ impl WindowModeController {
         }
         if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
             let _ = mini_win.destroy();
+        }
+    }
+
+    /// Parks `mini-player` and `mini-queue` hidden (`SW_HIDE`, cloaked, click-through, GPU blur
+    /// visuals at opacity 0) while preserving both WebView2 controllers and the shared Win11
+    /// `Compositor` for instant zero-stutter re-entry, then schedules idle `TrySuspend()` (~2-5 MB).
+    async fn park_mini_windows_hidden(&self, app: &AppHandle, exit_gen: u64) {
+        #[cfg(windows)]
+        {
+            let ctrl_ui = self.clone();
+            let app_ui = app.clone();
+            let _ = Self::run_on_main_async(app, move || {
+                if ctrl_ui.inner.mini_gen.load(Ordering::SeqCst) != exit_gen || ctrl_ui.is_mini() {
+                    return;
+                }
+                if ctrl_ui.inner.native_blur.load(Ordering::SeqCst) {
+                    crate::mini_backdrop::hide_queue_on_ui_thread();
+                    crate::mini_backdrop::hide_pill_on_ui_thread();
+                }
+                if let Some(q_win) = app_ui.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
+                    if let Ok(q_hwnd) = q_win.hwnd() {
+                        set_hwnd_click_through(q_hwnd, true);
+                        hide_queue_hwnd(q_hwnd);
+                        let _ = crate::suspend::set_hwnd_cloaked(q_hwnd, false);
+                    }
+                }
+                if let Some(mini_win) = app_ui.get_webview_window(MINI_WINDOW_LABEL) {
+                    if let Ok(m_hwnd) = mini_win.hwnd() {
+                        let _ = crate::suspend::set_hwnd_cloaked(m_hwnd, true);
+                        set_hwnd_click_through(m_hwnd, true);
+                        hide_queue_hwnd(m_hwnd);
+                    }
+                }
+            })
+            .await;
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
+                let _ = q_win.hide();
+            }
+            if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
+                let _ = mini_win.hide();
+            }
+        }
+
+        if self.inner.mini_gen.load(Ordering::SeqCst) != exit_gen || self.is_mini() {
+            return;
+        }
+        if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
+            self.mark_mini_inactive(&mini_win);
+            self.schedule_mini_suspend(app, exit_gen, MINI_PARK_SUSPEND_DELAY);
+        }
+        if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
+            if self.inner.queue_ready.load(Ordering::SeqCst) {
+                self.mark_queue_inactive(&q_win);
+                self.schedule_queue_suspend(app, exit_gen, QUEUE_CLOSE_SUSPEND_DELAY);
+            }
         }
     }
 
@@ -2740,7 +3272,7 @@ impl WindowModeController {
         let queue_was_open = self.is_queue_open();
         let queue_side = self.queue_side();
         let exit_gen = self.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.reset_queue_flags();
+        self.reset_queue_session_flags();
 
         if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
             self.capture_mini_position_and_width(&mini_win);
@@ -2758,6 +3290,7 @@ impl WindowModeController {
         }
 
         if suspend.is_quitting() {
+            self.reset_queue_flags();
             let _ = app.emit_to("main", "window:miniMode", false);
             self.cloak_and_destroy_mini_window_handles(app);
             return;
@@ -2796,10 +3329,13 @@ impl WindowModeController {
             {
                 return;
             }
-            self.cloak_and_destroy_mini_window_handles(app);
+            self.park_mini_windows_hidden(app, exit_gen).await;
             ws
         } else {
-            self.cloak_and_destroy_mini_window_handles(app);
+            if queue_was_open {
+                self.emit_queue_state(app, false, queue_side, true);
+            }
+            self.park_mini_windows_hidden(app, exit_gen).await;
             let ws = suspend.prepare_resume_main_sync(app).await;
             if self.inner.mini_gen.load(Ordering::SeqCst) != exit_gen
                 || self.is_mini()
@@ -3301,6 +3837,15 @@ fn run_layered_alpha_ramp(
         return true;
     }
 
+    // Phase-lock `t = 0` to a fresh DWM vblank tick so the first fade step never suffers
+    // random mid-vblank timing jitter.
+    if warm_flushes == 0 {
+        if !keep_going() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return false;
+        }
+        flush_frame();
+    }
+
     let start = std::time::Instant::now();
     let total_secs = (duration_ms as f64) / 1000.0;
     let mut last_alpha = from;
@@ -3409,10 +3954,10 @@ fn configure_mini_queue_webview(
     win: &WebviewWindow,
     ctrl: WindowModeController,
     app: AppHandle,
-    gen: u64,
+    q_hwnd_raw: isize,
 ) {
     crate::suspend::configure_transparent_app_webview(win, "/mini-queue.html", move || {
-        ctrl.on_queue_process_failed(&app, gen);
+        ctrl.on_queue_process_failed(&app, q_hwnd_raw);
     });
 }
 
@@ -3991,6 +4536,14 @@ mod tests {
             .unwrap(),
             r#"{"reducedMotion":true}"#
         );
+        assert_eq!(
+            serde_json::to_string(&MiniPrepareEvent {
+                reduced_motion: false,
+                seq: 7,
+            })
+            .unwrap(),
+            r#"{"reducedMotion":false,"seq":7}"#
+        );
 
         let ctrl = WindowModeController::new(None, None);
         ctrl.inner.mini.store(true, Ordering::SeqCst);
@@ -4021,6 +4574,30 @@ mod tests {
         assert!(!ctrl.inner.mini_uncloaked.load(Ordering::SeqCst));
         assert!(!ctrl.inner.mini_commit_acked.load(Ordering::SeqCst));
         assert!(!ctrl.inner.mini_reduced_motion.load(Ordering::SeqCst));
+
+        // Persistent parked reuse: `reset_queue_session_flags` preserves live `queue_hwnd` & `queue_ready`,
+        // and `can_suspend_mini` / `can_suspend_queue` allow idle suspend when parked in main mode
+        // while strictly invalidating stale tokens when `mini_gen` or `mini_suspend_gen` changes.
+        ctrl.inner.queue_hwnd.store(12345, Ordering::SeqCst);
+        ctrl.inner.queue_ready.store(true, Ordering::SeqCst);
+        ctrl.inner.queue_open.store(true, Ordering::SeqCst);
+        ctrl.inner.mini.store(false, Ordering::SeqCst);
+        let park_gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        ctrl.reset_queue_session_flags();
+        assert!(!ctrl.is_queue_open());
+        assert_eq!(ctrl.inner.queue_hwnd.load(Ordering::SeqCst), 12345);
+        assert!(ctrl.inner.queue_ready.load(Ordering::SeqCst));
+
+        let m_sgen = ctrl.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let q_sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(ctrl.can_suspend_mini(park_gen, m_sgen));
+        assert!(ctrl.can_suspend_queue(park_gen, q_sgen));
+
+        // Re-entering mini mode bumps mini_gen and immediately cancels both parked suspends!
+        ctrl.inner.mini.store(true, Ordering::SeqCst);
+        let _reenter_gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(!ctrl.can_suspend_mini(park_gen, m_sgen));
+        assert!(!ctrl.can_suspend_queue(park_gen, q_sgen));
     }
 
     #[cfg(windows)]
@@ -4077,7 +4654,7 @@ mod tests {
             });
             assert!(!completed);
 
-            crate::suspend::restore_hwnd_settled_on_ui_thread(hwnd, false);
+            crate::suspend::restore_hwnd_settled_on_ui_thread(hwnd);
             let _ = DestroyWindow(hwnd);
         }
     }

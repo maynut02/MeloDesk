@@ -54,6 +54,11 @@ type MiniRevealPayload = {
   reducedMotion?: boolean;
 } | null;
 
+type MiniPreparePayload = {
+  reducedMotion?: boolean;
+  seq?: number;
+} | null;
+
 const THUMB_PREWARM_CAP_MS = 120;
 
 /**
@@ -78,7 +83,8 @@ export function canCommitMiniBackdrop(phase: MiniRevealPhase, exiting: boolean):
  * - 호버 시 위로 튀어오르는 재생바·모핑 볼륨바, 실시간 싱크 가사, 드래그 이동·더블클릭 복귀를 지원한다.
  */
 export function MiniApp() {
-  const { track, title, artist, lines, alone, hasNext, player, previous, next, exitMini } = useMiniPlayerState();
+  const { track, title, artist, lines, alone, hasNext, player, previous, next, exitMini, refresh } =
+    useMiniPlayerState();
   const { playing, advancing, clockVersion, volume, muted, readMs, togglePlay, seek, toggleMute } = player;
   const clock = usePlaybackClock(readMs, advancing && track !== null, clockVersion);
   const colors = useAlbumColors(track?.videoId ?? "");
@@ -86,6 +92,7 @@ export function MiniApp() {
   const [phase, setPhase] = useState<MiniRevealPhase>(() =>
     typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window) ? "shown" : "prewarm",
   );
+  const [blurLive, setBlurLive] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueSide, setQueueSide] = useState<MiniQueueSide>("down");
@@ -93,9 +100,13 @@ export function MiniApp() {
   const pillRef = useRef<HTMLDivElement>(null);
   const thumbRef = useRef<HTMLImageElement>(null);
   const controlsRef = useRef<HTMLSpanElement>(null);
+  const refreshRef = useRef(refresh);
   const queueOpRef = useRef(0);
   const queueOpenRef = useRef(false);
   const lastDownRef = useRef({ at: 0, x: 0, y: 0 });
+  useLayoutEffect(() => {
+    refreshRef.current = refresh;
+  });
 
   const hasTrack = track !== null;
   const queueAbove = queueOpen && queueSide === "up";
@@ -124,9 +135,12 @@ export function MiniApp() {
 
   useEffect(() => {
     let live = true;
+    let stopPrepare: (() => void) | null = null;
     let stopReveal: (() => void) | null = null;
     let stopExit: (() => void) | null = null;
     let stopQueueState: (() => void) | null = null;
+    let cycleId = 0;
+    let lastPrepareSeq = -1;
     let prepared = false;
     let revealQueued = false;
     let revealStarted = false;
@@ -147,11 +161,11 @@ export function MiniApp() {
       pendingTimers.clear();
     };
 
-    const waitFrames = (count: number): Promise<boolean> =>
+    const waitFrames = (count: number, myCycle: number): Promise<boolean> =>
       new Promise((resolve) => {
         let remaining = count;
         const step = () => {
-          if (!live || exiting) {
+          if (!live || exiting || myCycle !== cycleId) {
             resolve(false);
             return;
           }
@@ -207,42 +221,122 @@ export function MiniApp() {
       setPhase(next);
     };
 
-    // Uncloak 이후 CSS `.shell`(이미 GPU 타일이 래스터화된 레이어)을 먼저 `opacity: 0 → 1`로
-    // 올리기 시작하고, 최소 2×rAF 동안 실제 표시 프레임이 DWM에 합성된 뒤에야 `commit: true`로
-    // WinRT 가우시안 블러 페이드인을 열어 빈 블러 깜빡임을 구조적으로 불가능하게 만든다.
-    const beginRevealFadeIn = async (payloadReduced: boolean) => {
-      if (!live || exiting || revealStarted) return;
+    // Uncloak 이후 CSS `.shell`(이미 GPU 타일이 래스터화된 레이어)을 고불투명 유리(0.94)로 먼저
+    // `opacity: 0 → 1` 페이드인하고, 최소 2×rAF 뒤 `commit: true`로 WinRT 가우시안 블러를 점화하면서
+    // `data-blur-live`로 0.94 → 0.66 알파 핸드오프를 동기화해 빈 블러·투명 구멍을 모두 차단한다.
+    const beginRevealFadeIn = async (payloadReduced: boolean, myCycle: number) => {
+      if (!live || exiting || revealStarted || myCycle !== cycleId) return;
       revealStarted = true;
       const effectiveReduced = payloadReduced || revealReduced || prefersReducedMotion();
       if (effectiveReduced) {
         setReducedMotion(true);
+        setBlurLive(true);
         transitionTo("shown");
-        const ok = await waitFrames(2);
-        if (!ok || !canCommitMiniBackdrop(currentPhase, exiting)) return;
+        const ok = await waitFrames(2, myCycle);
+        if (!ok || myCycle !== cycleId || !canCommitMiniBackdrop(currentPhase, exiting)) return;
         const status = await invoke<MiniReadyStatus>("mini_ready", {
           commit: true,
           reducedMotion: true,
         }).catch(() => null);
-        applyStatus(status);
+        if (myCycle === cycleId) applyStatus(status);
         return;
       }
 
       if (currentPhase === "prewarm") {
         transitionTo("primed");
-        if (!(await waitFrames(1))) return;
+        if (!(await waitFrames(1, myCycle))) return;
       }
 
       if (currentPhase !== "shown") {
         transitionTo("shown");
       }
-      if (!(await waitFrames(2))) return;
-      if (!canCommitMiniBackdrop(currentPhase, exiting)) return;
+      if (!(await waitFrames(2, myCycle))) return;
+      if (myCycle !== cycleId || !canCommitMiniBackdrop(currentPhase, exiting)) return;
       const status = await invoke<MiniReadyStatus>("mini_ready", {
         commit: true,
         reducedMotion: false,
       }).catch(() => null);
+      if (myCycle !== cycleId || !canCommitMiniBackdrop(currentPhase, exiting)) return;
       applyStatus(status);
+      setBlurLive(true);
     };
+
+    const runPrepareCycle = async (initialReduced: boolean, isReentry: boolean) => {
+      const myCycle = ++cycleId;
+      cancelPendingFramesAndTimers();
+      exiting = false;
+      prepared = false;
+      revealQueued = false;
+      revealStarted = false;
+      revealReduced = initialReduced;
+      setBlurLive(false);
+      setReducedMotion(initialReduced);
+      if (isReentry) {
+        queueOpRef.current += 1;
+        queueOpenRef.current = false;
+        setQueueOpen(false);
+        refreshRef.current();
+        transitionTo("prewarm");
+      }
+
+      if (!("__TAURI_INTERNALS__" in window)) {
+        prepared = true;
+        transitionTo("shown");
+        return;
+      }
+
+      // 1. 첫 rAF는 Rust가 `DWMWA_CLOAK=TRUE` + `SW_SHOWNOACTIVATE`를 끝낸 뒤(또는 재진입 refresh 반영 뒤)
+      //    도착하므로, probe 시점에 `nativeBlur`와 OS `reducedMotion`이 정확히 일치한다.
+      if (!(await waitFrames(1, myCycle))) return;
+      const probed = await invoke<MiniReadyStatus>("mini_ready", { probe: true }).catch(() => null);
+      if (myCycle !== cycleId || !live || exiting) return;
+      applyStatus(probed);
+
+      // 2. DWMWA_CLOAK=TRUE(화면 완전 비가시) 상태에서 폰트·앨범아트를 준비하고
+      //    `.shell`(opacity: 1)을 2×rAF 동안 실제 GPU 레이어에 사전 래스터화한다.
+      await Promise.all([document.fonts.ready, waitThumbReady(thumbRef.current, THUMB_PREWARM_CAP_MS)]);
+      if (!(await waitFrames(2, myCycle))) return;
+
+      const effectiveReduced = Boolean(probed?.reducedMotion) || revealReduced || prefersReducedMotion();
+      if (effectiveReduced) {
+        setReducedMotion(true);
+      }
+
+      // 3. 일반 모션이면 클로킹 상태에서 `primed`(opacity: 0)로 2×rAF 커밋해 uncloak 시
+      //    잔상 없는 투명 시작 프레임(GPU 타일은 will-change: opacity로 VRAM 유지)을 보장한다.
+      const skipPrime = effectiveReduced || revealQueued;
+      const primedPhase = nextMiniPhaseAfterPrewarm(skipPrime);
+      transitionTo(primedPhase);
+      if (!(await waitFrames(2, myCycle))) return;
+
+      prepared = true;
+      const readyStatus = await invoke<MiniReadyStatus>("mini_ready", {
+        reducedMotion: effectiveReduced,
+      }).catch(() => {
+        if (live && !exiting && myCycle === cycleId) transitionTo("shown");
+        return null;
+      });
+      if (myCycle !== cycleId || !live || exiting) return;
+      applyStatus(readyStatus);
+
+      if (revealQueued && !exiting && !revealStarted) {
+        void beginRevealFadeIn(effectiveReduced || revealReduced, myCycle);
+      }
+    };
+
+    const prepareReady = listen<MiniPreparePayload>("mini:prepare", (event) => {
+      if (!live) return;
+      const seq = event.payload?.seq;
+      if (typeof seq === "number" && seq === lastPrepareSeq) return;
+      if (typeof seq === "number") lastPrepareSeq = seq;
+      void runPrepareCycle(Boolean(event.payload?.reducedMotion), true);
+    }).then(
+      (unlisten) => {
+        if (live) stopPrepare = unlisten;
+        else unlisten();
+      },
+      () => {},
+    );
 
     const revealReady = listen<MiniRevealPayload>("mini:reveal", (event) => {
       if (!live || exiting) return;
@@ -252,7 +346,7 @@ export function MiniApp() {
         setReducedMotion(true);
       }
       if (prepared) {
-        void beginRevealFadeIn(payloadReduced);
+        void beginRevealFadeIn(payloadReduced, cycleId);
       } else {
         revealQueued = true;
       }
@@ -266,8 +360,13 @@ export function MiniApp() {
 
     const exitReady = listen("mini:exit", () => {
       if (!live) return;
+      cycleId += 1;
       exiting = true;
       cancelPendingFramesAndTimers();
+      setBlurLive(false);
+      queueOpRef.current += 1;
+      queueOpenRef.current = false;
+      setQueueOpen(false);
       transitionTo("exiting");
     }).then(
       (unlisten) => {
@@ -293,55 +392,15 @@ export function MiniApp() {
     );
 
     void (async () => {
-      await Promise.all([revealReady, exitReady]);
-      if (!live || exiting) return;
-      if (!("__TAURI_INTERNALS__" in window)) {
-        prepared = true;
-        transitionTo("shown");
-        return;
-      }
-
-      // 1. 첫 rAF는 Rust가 `attach_pill_backdrop` + `DWMWA_CLOAK=TRUE` + `SW_SHOWNOACTIVATE`를
-      //    끝낸 뒤에 도착하므로, probe 시점에 `nativeBlur`와 OS `reducedMotion`이 정확히 일치한다.
-      if (!(await waitFrames(1))) return;
-      const probed = await invoke<MiniReadyStatus>("mini_ready", { probe: true }).catch(() => null);
-      applyStatus(probed);
-
-      // 2. DWMWA_CLOAK=TRUE(화면 완전 비가시) 상태에서 폰트·앨범아트를 준비하고
-      //    `.shell`(opacity: 1)을 2×rAF 동안 실제 GPU 레이어에 사전 래스터화한다.
-      await Promise.all([document.fonts.ready, waitThumbReady(thumbRef.current, THUMB_PREWARM_CAP_MS)]);
-      if (!(await waitFrames(2))) return;
-
-      const effectiveReduced = Boolean(probed?.reducedMotion) || revealReduced || prefersReducedMotion();
-      if (effectiveReduced) {
-        setReducedMotion(true);
-      }
-
-      // 3. 일반 모션이면 클로킹 상태에서 `primed`(opacity: 0)로 2×rAF 커밋해 uncloak 시
-      //    잔상 없는 투명 시작 프레임(GPU 타일은 will-change: opacity로 VRAM 유지)을 보장한다.
-      //    (폴백으로 이미 reveal이 대기 중이면 1프레임 깜빡임 없이 곧바로 shown으로 넘어간다.)
-      const skipPrime = effectiveReduced || revealQueued;
-      const primedPhase = nextMiniPhaseAfterPrewarm(skipPrime);
-      transitionTo(primedPhase);
-      if (!(await waitFrames(2))) return;
-
-      prepared = true;
-      const readyStatus = await invoke<MiniReadyStatus>("mini_ready", {
-        reducedMotion: effectiveReduced,
-      }).catch(() => {
-        if (live && !exiting) transitionTo("shown");
-        return null;
-      });
-      applyStatus(readyStatus);
-
-      if (revealQueued && !exiting && !revealStarted) {
-        void beginRevealFadeIn(effectiveReduced || revealReduced);
-      }
+      await Promise.all([prepareReady, revealReady, exitReady]);
+      if (!live || exiting || cycleId > 0) return;
+      await runPrepareCycle(false, false);
     })();
 
     return () => {
       live = false;
       cancelPendingFramesAndTimers();
+      stopPrepare?.();
       stopReveal?.();
       stopExit?.();
       stopQueueState?.();
@@ -549,6 +608,7 @@ export function MiniApp() {
       data-surface=""
       data-phase={phase}
       data-shown={phase === "shown" || undefined}
+      data-blur-live={blurLive || undefined}
       data-reduced-motion={reducedMotion || undefined}
       data-queue-above={queueAbove || undefined}
     >

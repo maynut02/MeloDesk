@@ -266,17 +266,12 @@ pub(crate) fn ensure_hwnd_layered_alpha_on_ui_thread(
 }
 
 /// Cleanly restores a standard HWND back to settled native state on its owning UI thread:
-/// clears `DWMWA_CLOAK`, removes `WS_EX_LAYERED` (raising alpha to 255 first if visible to avoid
-/// any blank frame), refreshes non-erased frame/children if visible, and re-enables DWM transitions.
+/// clears `DWMWA_CLOAK`, removes `WS_EX_LAYERED` (raising alpha to 255 first if visible so DWM
+/// hands off seamlessly to DirectComposition without a synchronous repaint stall), and re-enables
+/// DWM transitions.
 #[cfg(windows)]
-pub(crate) fn restore_hwnd_settled_on_ui_thread(
-    hwnd: windows::Win32::Foundation::HWND,
-    redraw_if_visible: bool,
-) {
+pub(crate) fn restore_hwnd_settled_on_ui_thread(hwnd: windows::Win32::Foundation::HWND) {
     use windows::Win32::Foundation::COLORREF;
-    use windows::Win32::Graphics::Gdi::{
-        RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
-    };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongW, IsWindow, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW,
         GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
@@ -289,19 +284,10 @@ pub(crate) fn restore_hwnd_settled_on_ui_thread(
         let _ = set_hwnd_cloaked(hwnd, false);
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if (ex & WS_EX_LAYERED.0) != 0 {
-            let visible = IsWindowVisible(hwnd).as_bool();
-            if visible {
+            if IsWindowVisible(hwnd).as_bool() {
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             }
             SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as i32);
-            if visible && redraw_if_visible {
-                let _ = RedrawWindow(
-                    Some(hwnd),
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
-                );
-            }
         }
         let _ = set_hwnd_transitions_disabled(hwnd, false);
     }
@@ -767,20 +753,16 @@ impl SuspendController {
         self.main_layered_active.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn restore_main_window_settled_on_ui_thread(
-        &self,
-        win: &WebviewWindow,
-        redraw_if_visible: bool,
-    ) {
+    pub(crate) fn restore_main_window_settled_on_ui_thread(&self, win: &WebviewWindow) {
         if !self.main_layered_active.swap(false, Ordering::SeqCst) {
             return;
         }
         #[cfg(windows)]
         if let Ok(hwnd) = win.hwnd() {
-            restore_hwnd_settled_on_ui_thread(hwnd, redraw_if_visible);
+            restore_hwnd_settled_on_ui_thread(hwnd);
         }
         #[cfg(not(windows))]
-        let _ = (win, redraw_if_visible);
+        let _ = win;
     }
 
     pub fn set_is_playing_provider(&self, f: IsPlayingProvider) {
@@ -841,7 +823,7 @@ impl SuspendController {
             let win_ui = win.clone();
             let _ = app.run_on_main_thread(move || {
                 let _ = win_ui.hide();
-                ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui, false);
+                ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui);
             });
         }
         if !self.is_suspended.load(Ordering::SeqCst) {
@@ -871,7 +853,7 @@ impl SuspendController {
                     windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
                 );
             }
-            restore_hwnd_settled_on_ui_thread(hwnd, false);
+            restore_hwnd_settled_on_ui_thread(hwnd);
         } else {
             let _ = win.hide();
         }
@@ -915,7 +897,7 @@ impl SuspendController {
                 let ctrl_ui = self.clone();
                 let win_ui = win.clone();
                 let _ = app.run_on_main_thread(move || {
-                    ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui, true);
+                    ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui);
                 });
             }
             self.emit_latest_state(app, latest_state, was_suspended);
@@ -998,7 +980,7 @@ impl SuspendController {
             let ctrl_ui = self.clone();
             let win_ui = win.clone();
             let _ = app.run_on_main_thread(move || {
-                ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui, true);
+                ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui);
                 let _ = win_ui.unminimize();
                 let _ = win_ui.show();
                 let _ = win_ui.set_focus();
@@ -1059,7 +1041,7 @@ impl SuspendController {
             let ctrl_ui = self.clone();
             let win_ui = win.clone();
             let _ = app.run_on_main_thread(move || {
-                ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui, true);
+                ctrl_ui.restore_main_window_settled_on_ui_thread(&win_ui);
                 let _ = win_ui.unminimize();
                 let _ = win_ui.show();
                 let _ = win_ui.set_focus();
@@ -1441,7 +1423,7 @@ mod tests {
             assert_eq!(ensure_hwnd_layered_alpha_on_ui_thread(hwnd, 255), 128);
             assert!(set_hwnd_layered_alpha(hwnd, 0));
             let _ = ShowWindow(hwnd, SW_HIDE);
-            restore_hwnd_settled_on_ui_thread(hwnd, false);
+            restore_hwnd_settled_on_ui_thread(hwnd);
             assert_eq!(
                 (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_LAYERED.0,
                 0
@@ -1456,7 +1438,7 @@ mod tests {
             assert!(IsZoomed(hwnd).as_bool());
             assert!(IsWindowVisible(hwnd).as_bool());
             assert!(set_hwnd_layered_alpha(hwnd, 255));
-            restore_hwnd_settled_on_ui_thread(hwnd, true);
+            restore_hwnd_settled_on_ui_thread(hwnd);
             assert_eq!(
                 (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_LAYERED.0,
                 0

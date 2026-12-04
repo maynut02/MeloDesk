@@ -800,6 +800,21 @@ mod imp {
             self.target_open = false;
         }
 
+        /// Forces DWM to compile & allocate the `HostBackdropBrush` Gaussian blur pipeline on GPU
+        /// behind `DWMWA_CLOAK = TRUE` while `mini-queue` is still closed (`!visible && !target_open`),
+        /// then parks cleanly hidden when `active == false`. Safe no-op if an open animation started.
+        fn prime_blur(&mut self, active: bool) {
+            if self.visible || self.target_open {
+                return;
+            }
+            if active {
+                self.stop_animations();
+                self.set_visual_state(0.0, 1.0, 0.01, true);
+            } else {
+                self.hide_immediately();
+            }
+        }
+
         fn ensure_offset_out_anim(
             &mut self,
             shared: &SharedCompositor,
@@ -1069,11 +1084,19 @@ mod imp {
     }
 
     /// Stops pill animations and immediately hides the pill backdrop (`Opacity = 0`, `IsVisible = false`).
-    #[cfg(test)]
-    pub(crate) fn hide_pill_on_ui_thread() {
+    pub fn hide_pill_on_ui_thread() {
         let _ = with_active_backdrop_mut(|rt| {
             if let Some(ref mut pill) = rt.pill {
                 pill.hide_immediately();
+            }
+        });
+    }
+
+    /// Arms or clears cloaked GPU `HostBackdropBrush` pre-warming on `mini-queue` while closed.
+    pub fn prime_queue_on_ui_thread(active: bool) {
+        let _ = with_active_backdrop_mut(|rt| {
+            if let Some(ref mut queue) = rt.queue {
+                queue.prime_blur(active);
             }
         });
     }
@@ -1314,6 +1337,22 @@ mod imp {
                     assert!(!queue.visible);
                     assert!(!queue.target_open);
                     assert!(!queue.core.visual.IsVisible().unwrap());
+
+                    // Cloaked GPU blur pre-warm toggles visual visibility without marking queue open,
+                    // and is a safe no-op once an open animation starts.
+                    queue.prime_blur(true);
+                    assert!(!queue.visible);
+                    assert!(!queue.target_open);
+                    assert!(queue.core.visual.IsVisible().unwrap());
+                    assert!((queue.core.visual.Opacity().unwrap() - 0.01).abs() < 1e-4);
+                    queue.prime_blur(false);
+                    assert!(!queue.core.visual.IsVisible().unwrap());
+                    assert_eq!(queue.core.visual.Opacity().unwrap(), 0.0);
+
+                    queue.animate(&rt.shared, true, false, false);
+                    queue.prime_blur(false);
+                    assert!(queue.visible && queue.target_open);
+                    queue.hide_immediately();
                 });
 
                 // Toggle DWMWA_CLOAK + WS_EX_LAYERED | WS_EX_TRANSPARENT click-through while attached.
@@ -1334,6 +1373,8 @@ mod imp {
                 animate_pill_on_ui_thread(true, false);
                 hide_pill_on_ui_thread();
                 animate_pill_on_ui_thread(false, true);
+                prime_queue_on_ui_thread(true);
+                prime_queue_on_ui_thread(false);
                 animate_queue_on_ui_thread(true, true, false);
                 set_queue_side_on_ui_thread(false);
                 hide_queue_on_ui_thread();
@@ -1366,7 +1407,8 @@ mod imp {
 pub use imp::{
     animate_pill_on_ui_thread, animate_queue_on_ui_thread, attach_pill_on_ui_thread,
     attach_queue_on_ui_thread, detach_all_on_ui_thread, detach_queue_on_ui_thread,
-    hide_queue_on_ui_thread, set_queue_side_on_ui_thread, try_update_both_on_current_thread,
+    hide_pill_on_ui_thread, hide_queue_on_ui_thread, prime_queue_on_ui_thread,
+    set_queue_side_on_ui_thread, try_update_both_on_current_thread,
     try_update_queue_on_current_thread, update_pill_on_ui_thread, update_queue_on_ui_thread,
 };
 

@@ -32,8 +32,9 @@ body {
   inset: 0;
 }
 
-/* Windows 11 네이티브 Composition 가우시안 블러가 활성화되면 배경 불투명도를 낮춰 실제 바탕화면·창 흐림을 드러낸다. */
-:root[data-native-blur] .stage {
+/* Windows 11 네이티브 Composition 가우시안 블러가 실제로 커밋된 뒤(data-blur-live)에만 배경 불투명도를 0.94 → 0.66으로
+ * 동기화해 낮춘다. 최초 펼침 시에도 블러가 먼저 준비되기 전에 텅 빈 투명 배경으로 보이지 않는다. */
+:root[data-native-blur] .queuePanel[data-blur-live] {
   --panel-bg: oklch(from var(--surface) calc(l - 0.04) calc(c * 1.08) h / 0.66);
 }
 
@@ -58,7 +59,7 @@ body {
   transition:
     opacity var(--dur-sm) var(--ease-out),
     transform 180ms var(--ease-out),
-    background-color var(--dur-xl) var(--ease-out);
+    background-color 150ms var(--ease-out);
 }
 
 .queuePanel[data-side="up"] {
@@ -78,7 +79,7 @@ body {
   transition:
     opacity 180ms var(--ease-out),
     transform 240ms var(--ease-out),
-    background-color var(--dur-xl) var(--ease-out);
+    background-color 180ms var(--ease-out);
 }
 
 /* 좌우 끝 가로 리사이즈 핸들(360~720px). 평상시엔 투명하고 호버 시에만 미세한 세로 그립 선이 비친다. */
@@ -313,7 +314,8 @@ body {
 
 @media (prefers-reduced-transparency: reduce) {
   .stage,
-  :root[data-native-blur] .stage {
+  :root[data-native-blur] .stage,
+  :root[data-native-blur] .queuePanel[data-blur-live] {
     --panel-bg: oklch(from var(--surface) calc(l - 0.05) c h / 1);
   }
 }
