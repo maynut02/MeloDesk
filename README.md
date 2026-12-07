@@ -3,7 +3,7 @@
 <a href="https://github.com/maynut02/MeloDesk/releases/latest"><img src="./assets/readme/hero.webp" alt="MeloDesk — 가사·번역·AirPlay 2를 품은 Windows용 경량 YouTube Music 데스크톱 플레이어" width="100%" /></a>
 
 <p>
-  <a href="https://github.com/maynut02/MeloDesk/releases/latest"><img src="https://img.shields.io/badge/Release-v0.2.4-242b3d?style=for-the-badge&labelColor=141722&logo=github&logoColor=ffffff" alt="Release v0.2.4" /></a>
+  <a href="https://github.com/maynut02/MeloDesk/releases/latest"><img src="https://img.shields.io/badge/Release-v0.3.0-242b3d?style=for-the-badge&labelColor=141722&logo=github&logoColor=ffffff" alt="Release v0.3.0" /></a>
   <a href="#다운로드-및-실행"><img src="https://img.shields.io/badge/Platform-Windows_(x64)-242b3d?style=for-the-badge&labelColor=141722&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0iIzYwYTVmYSI%2BPHBhdGggZD0iTTAgMGg3LjR2Ny40SDB6bTguNiAwSDE2djcuNEg4LjZ6TTAgOC42aDcuNFYxNkgwem04LjYgMEgxNlYxNkg4LjZ6Ii8%2BPC9zdmc%2B" alt="Windows (x64)" /></a>
   <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2-242b3d?style=for-the-badge&labelColor=141722&logo=tauri&logoColor=ffc131" alt="Tauri v2" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-242b3d?style=for-the-badge&labelColor=141722" alt="MIT License" /></a>
