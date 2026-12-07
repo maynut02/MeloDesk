@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { PlayerKey, PlayerState } from "./player";
 import type { AudioQuality, EqBands } from "./settings";
 import type {
+  LyricLine,
   LyricsCandidate,
   LyricsHistoryEntry,
   LyricsProviderFilter,
@@ -117,6 +118,83 @@ export type UpdateProgress = {
   message?: string;
 };
 
+/** 기본 YouTube Music 가사에 번역을 처음 저장할 때 함께 전달하는 원본 가사 시드 */
+export type TranslationSeed = {
+  source: "ytmusic";
+  synced: boolean;
+  lines: LyricLine[];
+};
+
+/** AI 가사 번역 프로바이더 */
+export type AiProvider = "openai" | "anthropic" | "gemini" | "custom";
+
+/** AI 번역 모델 선택 항목 */
+export type AiModelOption = {
+  id: string;
+  label: string;
+  recommended?: boolean;
+};
+
+/** 프로바이더별 요약(원본 API 키는 백엔드 밖으로 노출되지 않는다) */
+export type AiProviderSummary = {
+  provider: AiProvider;
+  configured: boolean;
+  hasApiKey: boolean;
+  keyHint: string | null;
+  baseUrl: string | null;
+  customModel: string | null;
+  curatedModels: AiModelOption[];
+  fetchedModels: string[];
+};
+
+/** 전체 AI 번역 설정 요약 */
+export type AiConfigSummary = {
+  providers: AiProviderSummary[];
+  selectedProvider: AiProvider | null;
+  selectedModel: string | null;
+};
+
+/** 프로바이더 설정 저장 요청 */
+export type SaveAiProviderInput = {
+  provider: AiProvider;
+  apiKey?: string;
+  baseUrl?: string;
+  customModel?: string;
+  selectAsDefault?: boolean;
+  activeModel?: string;
+};
+
+/** 프로바이더 연결 테스트 요청 */
+export type TestAiProviderInput = {
+  provider: AiProvider;
+  apiKey?: string;
+  baseUrl?: string;
+};
+
+/** 프로바이더 연결 테스트 결과 */
+export type TestAiProviderResult = {
+  ok: boolean;
+  modelCount: number;
+  models: string[];
+};
+
+/** AI 한국어 가사 번역 요청 */
+export type TranslateLyricsInput = {
+  provider: AiProvider;
+  model: string;
+  title: string;
+  artist: string;
+  lines: string[];
+  requestId?: string;
+};
+
+/** AI 한국어 가사 번역 결과 */
+export type TranslateLyricsResult = {
+  translations: string[];
+  provider: AiProvider;
+  model: string;
+};
+
 /** 요청 이름 → 인자와 돌려주는 값 */
 export type Requests = {
   /** 곡을 검색해 `offset`번째부터 `limit`개. 가사가 저장된 곡인지 붙여 준다. */
@@ -138,8 +216,12 @@ export type Requests = {
   "lyrics:delete": (videoId: string) => null;
   /** 시간이 붙은 가사 전체를 deltaMs만큼 늦춘다(음수면 당긴다). 옮기기 전 가사는 변경 기록에 남는다. */
   "lyrics:shift": (videoId: string, deltaMs: number) => null;
-  /** 저장된 가사의 줄마다 번역을 넣는다. translations[i]가 i번째 줄의 번역이고, 빈 글자는 번역을 지운다. */
-  "lyrics:translate": (videoId: string, translations: string[]) => { translatedCount: number };
+  /** 저장된 가사의 줄마다 번역을 넣는다. 저장된 가사가 없는 기본 YouTube Music 가사는 `seed`를 함께 보내 한 번에 저장한다. */
+  "lyrics:translate": (
+    videoId: string,
+    translations: string[],
+    seed?: TranslationSeed,
+  ) => { translatedCount: number };
   /** 이 곡의 가사 변경 기록(바뀌기 전에 쓰던 가사들). 최근에 바뀐 것부터다. */
   "lyrics:history": (videoId: string) => LyricsHistoryEntry[];
   /** 변경 기록의 가사를 지금 가사로 되돌린다. 그때까지 쓰던 가사는 변경 기록으로 간다. */
@@ -262,6 +344,20 @@ export type Requests = {
   "app:checkUpdate": () => UpdateCheckResult;
   /** 최신 업데이트를 내려받아 SHA-256 검증 후 설치를 시작한다. */
   "app:installUpdate": () => boolean;
+  /** AI 번역 프로바이더 설정 요약(키 힌트·모델 목록·기본 선택) */
+  "ai:config": () => AiConfigSummary;
+  /** 프로바이더 API 키·커스텀 주소·모델 설정을 DPAPI 암호화 저장한다. */
+  "ai:saveProvider": (input: SaveAiProviderInput) => AiConfigSummary;
+  /** 마지막으로 선택한 AI 프로바이더와 모델을 저장한다. */
+  "ai:setSelection": (provider: AiProvider, model: string) => AiConfigSummary;
+  /** 설정된 프로바이더에서 사용 가능한 모델 목록을 새로고침한다. */
+  "ai:listModels": (provider: AiProvider) => AiConfigSummary;
+  /** API 키와 주소로 연결 가능 여부 및 모델 목록을 확인한다. */
+  "ai:testProvider": (input: TestAiProviderInput) => TestAiProviderResult;
+  /** 가사 줄 목록을 선택한 AI 모델로 자연스러운 한국어로 번역한다. */
+  "ai:translateLyrics": (input: TranslateLyricsInput) => TranslateLyricsResult;
+  /** 진행 중인 AI 번역 요청을 중단한다. */
+  "ai:cancelTranslate": (requestId: string) => boolean;
 };
 
 export type Channel = keyof Requests;
@@ -340,6 +436,13 @@ const LISTED: Record<Channel, true> = {
   "app:openExternal": true,
   "app:checkUpdate": true,
   "app:installUpdate": true,
+  "ai:config": true,
+  "ai:saveProvider": true,
+  "ai:setSelection": true,
+  "ai:listModels": true,
+  "ai:testProvider": true,
+  "ai:translateLyrics": true,
+  "ai:cancelTranslate": true,
 };
 
 /** 계정 연결 상태가 바뀌면 백엔드가 화면에 알리는 이벤트 */

@@ -210,10 +210,20 @@ pub fn save_lyrics(
     })
 }
 
+#[cfg(test)]
 pub fn save_translations<S: AsRef<str>>(
     db: &Database,
     video_id: &str,
     translations: &[S],
+) -> AppResult<SaveTranslationsResult> {
+    save_translations_or_seed(db, video_id, translations, None)
+}
+
+pub fn save_translations_or_seed<S: AsRef<str>>(
+    db: &Database,
+    video_id: &str,
+    translations: &[S],
+    seed: Option<(LyricsSource, bool, Vec<LyricLine>)>,
 ) -> AppResult<SaveTranslationsResult> {
     db.with_tx(|tx| {
         let row: Option<String> = {
@@ -221,7 +231,20 @@ pub fn save_translations<S: AsRef<str>>(
             stmt.query_row(params![video_id], |r| r.get(0)).optional()?
         };
         let Some(lines_json) = row else {
-            return Ok(SaveTranslationsResult::Missing);
+            let Some((source, synced, mut lines)) = seed else {
+                return Ok(SaveTranslationsResult::Missing);
+            };
+            if lines.is_empty() || lines.len() != translations.len() {
+                return Ok(SaveTranslationsResult::Mismatch);
+            }
+            for (line, raw) in lines.iter_mut().zip(translations.iter()) {
+                let trimmed = raw.as_ref().trim();
+                line.translation = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            let synced_int = if synced { 1i64 } else { 0i64 };
+            let json = serde_json::to_string(&lines)?;
+            put_lyrics(tx, video_id, source, None, synced_int, &json)?;
+            return Ok(SaveTranslationsResult::Saved);
         };
         let mut current = parse_lines(&lines_json)?;
         if current.len() != translations.len() {
@@ -479,5 +502,71 @@ mod tests {
             shift_saved_lyrics(&db, vid, 500).unwrap(),
             ShiftLyricsResult::Overflow
         );
+    }
+
+    #[test]
+    fn save_translations_or_seed_persists_default_ytmusic_lyrics_atomically() {
+        let db = Database::open_in_memory().unwrap();
+        let vid = "abcdefghijk";
+        let seed_lines = vec![
+            LyricLine {
+                start_ms: 1000,
+                end_ms: Some(3500),
+                text: "Hello darkness".into(),
+                translation: None,
+                stanza: None,
+            },
+            LyricLine {
+                start_ms: 4000,
+                end_ms: None,
+                text: "My old friend".into(),
+                translation: None,
+                stanza: None,
+            },
+        ];
+
+        // Length mismatch rejects cleanly without creating partial row
+        assert_eq!(
+            save_translations_or_seed(
+                &db,
+                vid,
+                &["안녕 어둠아"],
+                Some((LyricsSource::Ytmusic, true, seed_lines.clone())),
+            )
+            .unwrap(),
+            SaveTranslationsResult::Mismatch
+        );
+        assert!(read_lyrics(&db, vid).unwrap().is_none());
+
+        // Matching length seeds default lyrics + translations in one transaction
+        assert_eq!(
+            save_translations_or_seed(
+                &db,
+                vid,
+                &["안녕 어둠아", "내 오랜 친구야"],
+                Some((LyricsSource::Ytmusic, true, seed_lines.clone())),
+            )
+            .unwrap(),
+            SaveTranslationsResult::Saved
+        );
+        let stored = read_lyrics(&db, vid).unwrap().unwrap();
+        assert_eq!(stored.source, LyricsSource::Ytmusic);
+        assert!(stored.synced);
+        assert_eq!(stored.lines.len(), 2);
+        assert_eq!(stored.lines[0].translation.as_deref(), Some("안녕 어둠아"));
+        assert_eq!(stored.lines[1].translation.as_deref(), Some("내 오랜 친구야"));
+
+        // Subsequent update archives previous version even if seed is also passed
+        assert_eq!(
+            save_translations_or_seed(
+                &db,
+                vid,
+                &["안녕 어둠이여", "내 오랜 친구야"],
+                Some((LyricsSource::Ytmusic, true, seed_lines)),
+            )
+            .unwrap(),
+            SaveTranslationsResult::Saved
+        );
+        assert_eq!(read_lyrics_history(&db, vid).unwrap().len(), 1);
     }
 }

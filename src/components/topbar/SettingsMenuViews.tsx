@@ -9,6 +9,7 @@ import {
   type PointerEvent,
   type RefObject,
 } from "react";
+import { openAiSettingsDialog } from "@/components/AiSettingsDialog";
 import button from "@/components/Button.module.css";
 import {
   AirPlayDeviceIcon,
@@ -27,11 +28,13 @@ import {
   PlaybackIcon,
   RefreshIcon,
   SlidersIcon,
+  SparklesIcon,
   UserIcon,
 } from "@/components/icons";
 import scrollFade from "@/components/ScrollFade.module.css";
 import { openShortcutsDialog } from "@/components/ShortcutDialog";
 import { useAccountStatus } from "@/lib/account";
+import { formatAiConfigSummary, useAiConfig } from "@/lib/aiTranslate";
 import { changeAirPlayLatency, refreshAirPlay, useAirPlayState } from "@/lib/airplay";
 import { api, apiErrorMessage } from "@/lib/api";
 import {
@@ -425,6 +428,11 @@ function AccountSummary() {
   const text =
     account === null ? "확인 중" : account.connected ? (account.email ?? "연결됨") : "연결되지 않음";
   return <span className={`${styles.itemDescription} ${styles.accountSummary}`}>{text}</span>;
+}
+
+function AiTranslationSummary() {
+  const config = useAiConfig();
+  return <span className={`${styles.itemDescription} ${styles.accountSummary}`}>{formatAiConfigSummary(config)}</span>;
 }
 
 function QualitySubView() {
@@ -1115,13 +1123,31 @@ export function SettingsDrilldownViews({
           </span>
           <ChevronRightIcon className={styles.itemEnd} />
         </button>
-        <div className={styles.menuDivider} role="separator" />
         <button
           type="button"
           role="menuitem"
           tabIndex={-1}
           className={itemClass}
           style={order(4)}
+          onClick={() => {
+            onClose();
+            openAiSettingsDialog();
+          }}
+        >
+          <SparklesIcon className={styles.itemIcon} />
+          <span className={styles.itemText}>
+            <span className={styles.itemLabel}>AI 번역</span>
+            <AiTranslationSummary />
+          </span>
+          <ChevronRightIcon className={styles.itemEnd} />
+        </button>
+        <div className={styles.menuDivider} role="separator" />
+        <button
+          type="button"
+          role="menuitem"
+          tabIndex={-1}
+          className={itemClass}
+          style={order(5)}
           onClick={openShortcuts}
         >
           <KeyboardIcon className={styles.itemIcon} />
@@ -1137,7 +1163,7 @@ export function SettingsDrilldownViews({
           aria-haspopup="menu"
           tabIndex={-1}
           className={itemClass}
-          style={order(5)}
+          style={order(6)}
         >
           <InfoIcon className={styles.itemIcon} />
           <span className={styles.itemText}>

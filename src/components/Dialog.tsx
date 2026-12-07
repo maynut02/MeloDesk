@@ -144,12 +144,12 @@ export function Dialog({ open, onClose, song, title, label, wide = false, childr
         event.preventDefault();
         requestClose(event.timeStamp);
       }}
-      // Esc는 브라우저에 맡기면 연달아 눌렀을 때 붙잡지 못하고 닫히므로(막을 수 있는 것은 한 번뿐이다) 직접 받는다.
+      // Esc는 브라우저 CloseWatcher 묶임(중첩 대화상자 동시 닫힘)과 연타 무시를 막기 위해 각 대화상자가 직접 받는다.
       // 누르고 있어 되풀이되는 입력은 한 번으로 친다. 한글 조합을 취소하는 Esc는 건드리지 않는다.
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
-        if (unsavedRef.current === null) return;
         event.preventDefault();
+        event.stopPropagation();
         if (!event.repeat) requestClose(event.timeStamp);
       }}
       // 닫지 않고 계속 고치면 묻던 것을 거둔다.

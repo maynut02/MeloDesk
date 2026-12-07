@@ -12,7 +12,8 @@ import {
   type RefObject,
 } from "react";
 import button from "@/components/Button.module.css";
-import { ChevronDownIcon, LyricsIcon, PauseIcon, PlayIcon, QueueIcon, RefreshIcon } from "@/components/icons";
+import group from "@/components/ButtonGroup.module.css";
+import { ChevronDownIcon, LyricsIcon, PauseIcon, PlayIcon, QueueIcon, RefreshIcon, TranslationIcon } from "@/components/icons";
 import { Shelf, ShelvesSkeleton } from "@/components/music/Shelf";
 import scrollFade from "@/components/ScrollFade.module.css";
 import { SegmentedTabs, type TabOption } from "@/components/SegmentedTabs";
@@ -30,7 +31,7 @@ import { useLoaded } from "@/lib/useLoaded";
 import { AirPlayButton } from "./AirPlayButton";
 import { Backdrop } from "./Backdrop";
 import type { LyricsTab } from "./LyricsDialog";
-import { LyricsView, PlainLyricsView } from "./LyricsView";
+import { LyricsView, PlainLyricsView, type LyricsViewHandle } from "./LyricsView";
 import { useNowPlaying } from "./nowPlayingContext";
 import { PlayerCover } from "./PlayerCover";
 import { EmbeddedQueue } from "./QueuePanel";
@@ -48,6 +49,9 @@ const LyricsOffsetDialog = lazy(() =>
 );
 const LyricsDeleteDialog = lazy(() =>
   import("./LyricsDeleteDialog").then((mod) => ({ default: mod.LyricsDeleteDialog })),
+);
+const TranslationDialog = lazy(() =>
+  import("./TranslationDialog").then((mod) => ({ default: mod.TranslationDialog })),
 );
 
 type DrawerTab = "queue" | "related";
@@ -157,10 +161,12 @@ const MusicLyricsNote = memo(function MusicLyricsNote({
   videoId,
   credit,
   synced,
+  onTranslate,
 }: {
   videoId: string;
   credit: string;
   synced: boolean;
+  onTranslate: () => void;
 }) {
   const { reload } = useNowPlaying();
   const [saving, setSaving] = useState(false);
@@ -186,14 +192,24 @@ const MusicLyricsNote = memo(function MusicLyricsNote({
         {synced ? "YouTube Music 싱크 가사" : "YouTube Music 가사"}
         {credit ? ` · ${credit}` : ""}
       </p>
-      <button
-        type="button"
-        className={`${button.pill} ${button.quiet} ${styles.addLyrics} ${styles.saveLyrics}`}
-        aria-disabled={saving || undefined}
-        onClick={() => void save()}
-      >
-        {saving ? "저장 중…" : "가사 저장"}
-      </button>
+      <div className={group.group}>
+        <button
+          type="button"
+          className={`${button.pill} ${button.quiet} ${styles.addLyrics} ${styles.saveLyrics}`}
+          aria-disabled={saving || undefined}
+          onClick={() => void save()}
+        >
+          {saving ? "저장 중…" : "가사 저장"}
+        </button>
+        <button
+          type="button"
+          className={`${button.pill} ${button.quiet} ${styles.addLyrics} ${styles.saveLyrics}`}
+          onClick={onTranslate}
+        >
+          <TranslationIcon />
+          번역 추가
+        </button>
+      </div>
     </div>
   );
 });
@@ -372,9 +388,11 @@ export const SongPlayer = memo(function SongPlayer({
   const [lyricsTab, setLyricsTab] = useState<LyricsTab | null>(null);
   const [offsetOpen, setOffsetOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [translationOpen, setTranslationOpen] = useState(false);
   const lyricsMounted = useDialogMounted(lyricsTab !== null);
   const offsetMounted = useDialogMounted(offsetOpen);
   const deleteMounted = useDialogMounted(deleteOpen);
+  const translationMounted = useDialogMounted(translationOpen);
 
   const [shownVideoId, setShownVideoId] = useState(song.videoId);
   if (shownVideoId !== song.videoId) {
@@ -382,14 +400,20 @@ export const SongPlayer = memo(function SongPlayer({
     setShowTranslation(true);
     if (lyricsClosingBox !== null) setLyricsClosingBox(null);
   }
+  const lyricsHandleRef = useRef<LyricsViewHandle>(null);
   const hasTranslation = useMemo(() => song.lines.some((line) => line.translation), [song.lines]);
-  const toggleTranslation = useCallback(() => setShowTranslation((value) => !value), []);
+  const toggleTranslation = useCallback(() => {
+    lyricsHandleRef.current?.captureTranslationFlip();
+    setShowTranslation((value) => !value);
+  }, []);
   const openLyricsDialog = useCallback(() => setLyricsTab("search"), []);
   const openOffsetDialog = useCallback(() => setOffsetOpen(true), []);
   const openDeleteDialog = useCallback(() => setDeleteOpen(true), []);
+  const openTranslationDialog = useCallback(() => setTranslationOpen(true), []);
   const closeLyricsDialog = useCallback(() => setLyricsTab(null), []);
   const closeOffsetDialog = useCallback(() => setOffsetOpen(false), []);
   const closeDeleteDialog = useCallback(() => setDeleteOpen(false), []);
+  const closeTranslationDialog = useCallback(() => setTranslationOpen(false), []);
   const handleDrawerTabChange = useCallback((nextTab: DrawerTab, direction: "forward" | "back") => {
     setDrawerEnter(direction);
     setDrawerTab(nextTab);
@@ -738,11 +762,12 @@ export const SongPlayer = memo(function SongPlayer({
           song={song}
           onEditLyrics={setLyricsTab}
           onAdjustSync={openOffsetDialog}
+          onEditTranslation={openTranslationDialog}
           onDeleteLyrics={openDeleteDialog}
         />
       </>
     ),
-    [track, song, openOffsetDialog, openDeleteDialog],
+    [track, song, openOffsetDialog, openTranslationDialog, openDeleteDialog],
   );
 
   const musicLyricsCredit = song.musicLyrics?.credit;
@@ -750,9 +775,14 @@ export const SongPlayer = memo(function SongPlayer({
   const musicLyricsNote = useMemo(
     () =>
       musicLyricsCredit !== undefined ? (
-        <MusicLyricsNote videoId={song.videoId} credit={musicLyricsCredit} synced={musicLyricsSynced} />
+        <MusicLyricsNote
+          videoId={song.videoId}
+          credit={musicLyricsCredit}
+          synced={musicLyricsSynced}
+          onTranslate={openTranslationDialog}
+        />
       ) : undefined,
-    [song.videoId, musicLyricsCredit, musicLyricsSynced],
+    [song.videoId, musicLyricsCredit, musicLyricsSynced, openTranslationDialog],
   );
 
   const activeLines = song.lines.length > 0 ? song.lines : (song.musicLyrics?.lines ?? EMPTY_LINES);
@@ -762,6 +792,7 @@ export const SongPlayer = memo(function SongPlayer({
     song.lines.length > 0 ? (
       song.lyricsSynced ? (
         <LyricsView
+          ref={lyricsHandleRef}
           key={song.videoId}
           lines={song.lines}
           clock={clock}
@@ -772,7 +803,12 @@ export const SongPlayer = memo(function SongPlayer({
         />
       ) : (
         // 곡이 바뀌면 맨 위부터 다시 보인다.
-        <PlainLyricsView key={song.videoId} lines={song.lines} showTranslation={showTranslation && hasTranslation} />
+        <PlainLyricsView
+          ref={lyricsHandleRef}
+          key={song.videoId}
+          lines={song.lines}
+          showTranslation={showTranslation && hasTranslation}
+        />
       )
     ) : song.musicLyrics ? (
       song.musicLyrics.synced ? (
@@ -987,6 +1023,11 @@ export const SongPlayer = memo(function SongPlayer({
       {deleteMounted ? (
         <Suspense fallback={null}>
           <LyricsDeleteDialog song={song} open={deleteOpen} onClose={closeDeleteDialog} />
+        </Suspense>
+      ) : null}
+      {translationMounted ? (
+        <Suspense fallback={null}>
+          <TranslationDialog song={song} open={translationOpen} onClose={closeTranslationDialog} />
         </Suspense>
       ) : null}
     </div>

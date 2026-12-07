@@ -1,4 +1,5 @@
 import { lazy, Suspense, type ReactNode } from "react";
+import { AiSettingsDialog } from "@/components/AiSettingsDialog";
 import { Backdrop } from "@/components/player/Backdrop";
 import { NowPlayingProvider, PageLayer } from "@/components/player/NowPlaying";
 import { QueueDock } from "@/components/player/QueuePanel";
@@ -68,6 +69,7 @@ export function App() {
         </PageLayer>
       </NowPlayingProvider>
       <ShortcutDialog />
+      <AiSettingsDialog />
       <TooltipLayer />
       <ToastLayer />
     </>

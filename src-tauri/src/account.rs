@@ -18,7 +18,7 @@ const MUSIC_URL: &str = "https://music.youtube.com/";
 const LOGIN_URL: &str =
     "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for byte in buf.iter_mut() {
         // SAFETY: `byte` is a valid, aligned, mutable reference to a `u8` in `buf`.
         unsafe { std::ptr::write_volatile(byte, 0) };
@@ -809,7 +809,7 @@ fn extract_cookies_from_webview(win: &tauri::WebviewWindow, account: &AccountMan
 fn extract_cookies_from_webview(_win: &tauri::WebviewWindow, _account: &AccountManager) {}
 
 #[cfg(windows)]
-fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::LocalFree;
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -842,7 +842,7 @@ fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
     use windows::Win32::Foundation::LocalFree;
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,

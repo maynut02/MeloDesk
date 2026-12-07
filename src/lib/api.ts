@@ -1,9 +1,14 @@
 import {
   type AccountStatus,
+  type AiProvider,
   type AirPlayState,
   type Channel,
   type LyricsSearch,
   type Requests,
+  type SaveAiProviderInput,
+  type TestAiProviderInput,
+  type TranslateLyricsInput,
+  type TranslationSeed,
   type UpdateProgress,
 } from "./bridge";
 import "./bridge";
@@ -107,7 +112,10 @@ export const api = {
   saveLyrics: (videoId: string, request: SaveLyricsRequest) => callMutate("lyrics:save", videoId, request),
   deleteLyrics: (videoId: string) => callMutate("lyrics:delete", videoId),
   shiftLyrics: (videoId: string, deltaMs: number) => callMutate("lyrics:shift", videoId, deltaMs),
-  saveTranslations: (videoId: string, translations: string[]) => callMutate("lyrics:translate", videoId, translations),
+  saveTranslations: (videoId: string, translations: string[], seed?: TranslationSeed) =>
+    seed
+      ? callMutate("lyrics:translate", videoId, translations, seed)
+      : callMutate("lyrics:translate", videoId, translations),
   lyricsHistory: (videoId: string) => callRead("lyrics:history", videoId),
   restoreLyrics: (videoId: string, historyId: number) => callMutate("lyrics:restore", videoId, historyId),
   musicHome: (params?: string) => callRead("music:home", params),
@@ -205,4 +213,11 @@ export const api = {
   checkUpdate: () => call("app:checkUpdate"),
   installUpdate: () => call("app:installUpdate"),
   onUpdateProgress: (handler: (progress: UpdateProgress) => void) => window.bridge.onUpdateProgress(handler),
+  aiConfig: () => callRead("ai:config"),
+  saveAiProvider: (input: SaveAiProviderInput) => callMutate("ai:saveProvider", input),
+  setAiSelection: (provider: AiProvider, model: string) => callMutate("ai:setSelection", provider, model),
+  listAiModels: (provider: AiProvider) => call("ai:listModels", provider),
+  testAiProvider: (input: TestAiProviderInput) => call("ai:testProvider", input),
+  translateLyricsWithAi: (input: TranslateLyricsInput) => call("ai:translateLyrics", input),
+  cancelAiTranslation: (requestId: string) => call("ai:cancelTranslate", requestId),
 };

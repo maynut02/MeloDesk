@@ -23,8 +23,13 @@
 }
 
 .list {
-  --lyric-follow-dur: 600ms;
-  --lyric-line-dur: 420ms;
+  /*
+   * 자동 따라가기 곡선은 초반 급발진·후반 1px 스냅 꼬리를 줄인 완만한 S-곡선(460ms)을 쓴다.
+   * 개별 줄 강조는 color·filter(메인 스레드 리페인트) 대신 100% GPU 합성 속성(opacity)만 전환한다.
+   */
+  --lyric-follow-dur: 460ms;
+  --lyric-follow-ease: cubic-bezier(0.3, 0.18, 0.28, 1);
+  --lyric-line-dur: 380ms;
 
   position: relative;
   margin: 0;
@@ -39,14 +44,15 @@
 }
 
 .list[data-motion="follow"] {
-  transition: transform var(--lyric-follow-dur) var(--ease-out);
+  transition: transform var(--lyric-follow-dur) var(--lyric-follow-ease);
 }
 
 .list[data-motion="browse"] {
   transition: transform var(--dur-sm) var(--ease-out);
 }
 
-.list[data-motion="drag"] {
+.list[data-motion="drag"],
+.list[data-motion="snap"] {
   transition: none;
 }
 
@@ -58,40 +64,64 @@
   border: 0;
   border-radius: 0.4em;
   background: none;
-  color: color-mix(in srgb, var(--fg) 32%, transparent);
+  color: var(--fg);
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transform: scale(0.95);
-  transform-origin: left center;
+  opacity: 0.44;
   transition:
-    color 360ms var(--ease-out),
-    transform var(--lyric-line-dur) var(--ease-out),
+    opacity var(--lyric-line-dur) var(--ease-out),
     background-color var(--dur-md) var(--ease-out);
 }
 
-/* 블러는 버튼 전체가 아닌 글자 요소에만 적용해 호버 배경 박스 번짐과 레이어 승격 스냅을 막는다. */
-.text,
-.translation {
-  transition: filter 360ms var(--ease-out);
+:where(.viewport:not([data-browsing])) .line:not([data-active])[data-distance="1"] {
+  opacity: 0.38;
 }
 
-:where(.viewport:not([data-browsing])) .line:not([data-active]) :is(.text, .translation) {
-  filter: blur(calc(var(--distance, 0) * 0.55px));
+:where(.viewport:not([data-browsing])) .line:not([data-active])[data-distance="2"] {
+  opacity: 0.31;
+}
+
+:where(.viewport:not([data-browsing])) .line:not([data-active])[data-distance="3"] {
+  opacity: 0.25;
+}
+
+:where(.viewport:not([data-browsing])) .line:not([data-active])[data-distance="4"] {
+  opacity: 0.2;
+}
+
+/*
+ * 블러는 버튼 전체가 아닌 글자 요소에만 정적으로 적용한다.
+ * filter에 transition을 걸면 Chromium이 매 프레임 메인 스레드로 폴백(compositeFailed: 4096)해 스크롤이 요동치므로,
+ * 부드러운 강조 전환은 GPU opacity에 맡기고 블러 반경만 거리 단계별로 깨끗하게 유지한다.
+ */
+:where(.viewport:not([data-browsing])) .line:not([data-active])[data-distance="1"] :is(.text, .translation) {
+  filter: blur(0.55px);
+}
+
+:where(.viewport:not([data-browsing])) .line:not([data-active])[data-distance="2"] :is(.text, .translation) {
+  filter: blur(1.1px);
+}
+
+:where(.viewport:not([data-browsing])) .line:not([data-active])[data-distance="3"] :is(.text, .translation) {
+  filter: blur(1.65px);
+}
+
+:where(.viewport:not([data-browsing])) .line:not([data-active])[data-distance="4"] :is(.text, .translation) {
+  filter: blur(2.2px);
 }
 
 :where(.viewport[data-browsing]) .line:not([data-active]) {
-  color: color-mix(in srgb, var(--fg) 55%, transparent);
+  opacity: 0.56;
 }
 
 .line[data-active] {
-  color: var(--fg);
-  transform: none;
+  opacity: 1;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .line:hover {
-    color: color-mix(in srgb, var(--fg) 75%, transparent);
+    opacity: 0.84;
     background-color: var(--glass);
   }
 
@@ -100,7 +130,7 @@
   }
 
   .line[data-active]:hover {
-    color: var(--fg);
+    opacity: 1;
   }
 }
 
@@ -110,7 +140,7 @@
 }
 
 .line:not([data-active]):focus-visible {
-  color: color-mix(in srgb, var(--fg) 75%, transparent);
+  opacity: 0.84;
 }
 
 .viewport .line:focus-visible :is(.text, .translation) {
@@ -124,10 +154,6 @@
   letter-spacing: -0.012em;
   overflow-wrap: anywhere;
   word-break: keep-all;
-}
-
-.line[data-active] .text {
-  text-shadow: 0 0 28px rgb(255 255 255 / 0.22);
 }
 
 .translation {
@@ -156,17 +182,32 @@
 .clip {
   display: flex;
   align-items: center;
-  opacity: 0.34;
+  opacity: 0.4;
   transform: scale(0.92);
   transform-origin: 0.5em center;
   transition:
     opacity 280ms var(--ease-out),
-    transform 280ms var(--ease-out),
-    filter 360ms var(--ease-out);
+    transform 280ms var(--ease-out);
 }
 
-:where(.viewport:not([data-browsing])) .interlude:not([data-open]) .clip {
-  filter: blur(calc(var(--distance, 0) * 0.55px));
+:where(.viewport:not([data-browsing])) .interlude:not([data-open])[data-distance="1"] .clip {
+  opacity: 0.34;
+  filter: blur(0.55px);
+}
+
+:where(.viewport:not([data-browsing])) .interlude:not([data-open])[data-distance="2"] .clip {
+  opacity: 0.28;
+  filter: blur(1.1px);
+}
+
+:where(.viewport:not([data-browsing])) .interlude:not([data-open])[data-distance="3"] .clip {
+  opacity: 0.22;
+  filter: blur(1.65px);
+}
+
+:where(.viewport:not([data-browsing])) .interlude:not([data-open])[data-distance="4"] .clip {
+  opacity: 0.18;
+  filter: blur(2.2px);
 }
 
 :where(.viewport[data-browsing]) .interlude:not([data-open]) .clip {
@@ -289,8 +330,6 @@
   .list[data-motion="follow"],
   .list[data-motion="browse"],
   .line,
-  .text,
-  .translation,
   .clip {
     transition: none;
   }
@@ -351,10 +390,6 @@
   .line[data-active]:focus-visible {
     outline: 2px solid CanvasText;
     outline-offset: 2px;
-  }
-
-  .line[data-active] .text {
-    text-shadow: none;
   }
 
   .interlude:not([data-open]) .clip {

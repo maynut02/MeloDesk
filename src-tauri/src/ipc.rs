@@ -1,4 +1,8 @@
 use crate::account::AccountManager;
+use crate::ai_translate::{
+    AiConfigSummary, AiProvider, AiTranslateManager, SaveAiProviderInput, TestAiProviderInput,
+    TestAiProviderResult, TranslateLyricsInput, TranslateLyricsResult,
+};
 use crate::audio::eq::{clamp_eq_band_db, EQ_BAND_COUNT};
 use crate::audio::{AirPlayState, NativeAudioEngine, MAX_AIRPLAY_LATENCY_MS, MIN_AIRPLAY_LATENCY_MS};
 use crate::cache::LookupCache;
@@ -14,17 +18,18 @@ use crate::lyrics_providers::{
     fetch_netease_lyrics, fetch_qqmusic_lyrics, is_valid_qq_song_mid, search_lyrics_all,
 };
 use crate::lyrics_store::{
-    delete_lyrics, read_lyrics_history, restore_lyrics, save_lyrics, save_translations,
+    delete_lyrics, read_lyrics_history, restore_lyrics, save_lyrics, save_translations_or_seed,
     shift_saved_lyrics, RestoreLyricsResult, SaveTranslationsResult, ShiftLyricsResult,
 };
 use crate::models::{
     is_browse_params, is_continuation_token, is_feedback_token, is_music_id, is_video_id,
     AccountStatus, AudioQuality, CollectionKind, EditablePlaylist, HistorySection, LrclibSearch,
-    Lyrics, LyricsCandidate, LyricsHistoryEntry, LyricsProviderFilter, LyricsSearchRequest,
-    LyricsSource, MoveTarget, MusicArtist, MusicBrowse, MusicCollection, MusicHome, MusicLibrary,
-    MusicSearch, MusicShelf, PlayerKey, PlayerState, PlaylistPrivacy, SaveLyricsRequest,
-    SaveLyricsResult, SearchSuggestions, Song, SongPreview, SongSearchPage, Track, TrackMenuInfo,
-    MAX_PLAYLIST_DESCRIPTION_LENGTH, MAX_PLAYLIST_NAME_LENGTH, MAX_QUERY_LENGTH,
+    LyricLine, Lyrics, LyricsCandidate, LyricsHistoryEntry, LyricsProviderFilter,
+    LyricsSearchRequest, LyricsSource, MoveTarget, MusicArtist, MusicBrowse, MusicCollection,
+    MusicHome, MusicLibrary, MusicSearch, MusicShelf, PlayerKey, PlayerState, PlaylistPrivacy,
+    SaveLyricsRequest, SaveLyricsResult, SearchSuggestions, Song, SongPreview, SongSearchPage,
+    Track, TrackMenuInfo, MAX_PLAYLIST_DESCRIPTION_LENGTH, MAX_PLAYLIST_NAME_LENGTH,
+    MAX_QUERY_LENGTH,
 };
 use crate::music::MusicService;
 use crate::music_lyrics::fetch_music_lyrics;
@@ -48,12 +53,14 @@ const MAX_LYRIC_SONGS: usize = 200;
 const MAX_LRCLIB_QUERY_LENGTH: usize = 200;
 const MAX_LRC_LENGTH: usize = 200_000;
 const MAX_TRANSLATION_LENGTH: usize = 1_000;
+const MAX_SEED_LYRIC_LINES: usize = 2_000;
 const MAX_NEW_PLAYLIST_TRACKS: usize = 500;
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub cache: Arc<LookupCache>,
     pub account: AccountManager,
+    pub ai: AiTranslateManager,
     pub yt: Arc<InnerTube>,
     pub music: Arc<MusicService>,
     pub search: Arc<SearchService>,
@@ -287,6 +294,53 @@ fn read_eq_bands(val: &Value) -> AppResult<[f32; EQ_BAND_COUNT]> {
     Ok(bands)
 }
 
+fn read_ai_provider(val: &Value) -> AppResult<AiProvider> {
+    val.as_str()
+        .and_then(AiProvider::parse_str)
+        .ok_or_else(|| AppError::user(BAD_REQUEST))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TranslationSeedPayload {
+    source: LyricsSource,
+    synced: bool,
+    lines: Vec<LyricLine>,
+}
+
+fn read_translation_seed(
+    val: &Value,
+) -> AppResult<Option<(LyricsSource, bool, Vec<LyricLine>)>> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let payload =
+        TranslationSeedPayload::deserialize(val).map_err(|_| AppError::user(BAD_REQUEST))?;
+    if payload.source != LyricsSource::Ytmusic
+        || payload.lines.is_empty()
+        || payload.lines.len() > MAX_SEED_LYRIC_LINES
+    {
+        return Err(AppError::user(BAD_REQUEST));
+    }
+    let mut sanitized = Vec::with_capacity(payload.lines.len());
+    for line in payload.lines {
+        if line.start_ms < 0
+            || line.end_ms.is_some_and(|end| end < line.start_ms)
+            || line.text.chars().count() > MAX_TRANSLATION_LENGTH
+        {
+            return Err(AppError::user(BAD_REQUEST));
+        }
+        sanitized.push(LyricLine {
+            start_ms: line.start_ms,
+            end_ms: line.end_ms,
+            text: line.text,
+            translation: None,
+            stanza: line.stanza,
+        });
+    }
+    Ok(Some((payload.source, payload.synced, sanitized)))
+}
+
 fn is_valid_lrclib_id(id: i64) -> bool {
     id > 0
 }
@@ -354,6 +408,9 @@ pub enum IpcData {
     PlayerState(Box<PlayerState>),
     AirPlayState(Box<AirPlayState>),
     AccountStatus(AccountStatus),
+    AiConfig(AiConfigSummary),
+    AiTestResult(TestAiProviderResult),
+    AiTranslateResult(TranslateLyricsResult),
     AppInfo(AppInfo),
     UpdateCheck(Box<UpdateCheckResult>),
 }
@@ -579,7 +636,8 @@ async fn dispatch(
                 }
                 translations.push(s);
             }
-            match save_translations(&state.db, vid, &translations)? {
+            let seed = read_translation_seed(arg(args, 2))?;
+            match save_translations_or_seed(&state.db, vid, &translations, seed)? {
                 SaveTranslationsResult::Saved => {
                     let count = translations.iter().filter(|t| !t.trim().is_empty()).count();
                     Ok(IpcData::TranslatedCount {
@@ -1029,6 +1087,41 @@ async fn dispatch(
                 .await?;
             Ok(IpcData::Bool(started))
         }
+        "ai:config" => Ok(IpcData::AiConfig(state.ai.summary())),
+        "ai:saveProvider" => {
+            let input = SaveAiProviderInput::deserialize(arg(args, 0))
+                .map_err(|_| AppError::user(BAD_REQUEST))?;
+            Ok(IpcData::AiConfig(state.ai.save_provider(input)?))
+        }
+        "ai:setSelection" => {
+            let provider = read_ai_provider(arg(args, 0))?;
+            let model = arg(args, 1)
+                .as_str()
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            Ok(IpcData::AiConfig(state.ai.set_selection(provider, model)?))
+        }
+        "ai:listModels" => {
+            let provider = read_ai_provider(arg(args, 0))?;
+            Ok(IpcData::AiConfig(state.ai.list_models(provider).await?))
+        }
+        "ai:testProvider" => {
+            let input = TestAiProviderInput::deserialize(arg(args, 0))
+                .map_err(|_| AppError::user(BAD_REQUEST))?;
+            Ok(IpcData::AiTestResult(state.ai.test_provider(input).await?))
+        }
+        "ai:translateLyrics" => {
+            let input = TranslateLyricsInput::deserialize(arg(args, 0))
+                .map_err(|_| AppError::user(BAD_REQUEST))?;
+            Ok(IpcData::AiTranslateResult(
+                state.ai.translate_lyrics(input).await?,
+            ))
+        }
+        "ai:cancelTranslate" => {
+            let request_id = arg(args, 0)
+                .as_str()
+                .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            Ok(IpcData::Bool(state.ai.cancel_translation(request_id)))
+        }
         _ => Err(AppError::user("허용되지 않은 요청입니다.")),
     }
 }
@@ -1474,5 +1567,47 @@ mod tests {
         assert_eq!(read_volume(&json!(150.0)).ok(), Some(100));
         assert!(read_volume(&json!("50")).is_err());
         assert!(read_volume(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn ai_channels_are_denied_for_mini_window_and_seed_validation_enforces_bounds() {
+        for ch in [
+            "ai:config",
+            "ai:saveProvider",
+            "ai:setSelection",
+            "ai:listModels",
+            "ai:testProvider",
+            "ai:translateLyrics",
+            "ai:cancelTranslate",
+        ] {
+            assert!(!is_mini_allowed_channel(ch), "{ch} must be main-window only");
+        }
+
+        assert!(read_translation_seed(&Value::Null).unwrap().is_none());
+        let ok_seed = read_translation_seed(&json!({
+            "source": "ytmusic",
+            "synced": true,
+            "lines": [{ "startMs": 1000, "endMs": 2000, "text": "Hello", "translation": "ignored" }]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok_seed.0, LyricsSource::Ytmusic);
+        assert!(ok_seed.1);
+        assert_eq!(ok_seed.2.len(), 1);
+        assert!(ok_seed.2[0].translation.is_none());
+
+        // Non-ytmusic source or invalid timing must be rejected
+        assert!(read_translation_seed(&json!({
+            "source": "manual",
+            "synced": false,
+            "lines": [{ "startMs": 0, "text": "Hi" }]
+        }))
+        .is_err());
+        assert!(read_translation_seed(&json!({
+            "source": "ytmusic",
+            "synced": true,
+            "lines": [{ "startMs": -1, "text": "Hi" }]
+        }))
+        .is_err());
     }
 }

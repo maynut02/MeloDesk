@@ -29,9 +29,6 @@ import { useSongTrack } from "./useSongTrack";
 import { useDialogMounted } from "./useSongWhileOpen";
 
 const SongInfoDialog = lazy(() => import("./SongInfoDialog").then((mod) => ({ default: mod.SongInfoDialog })));
-const TranslationDialog = lazy(() =>
-  import("./TranslationDialog").then((mod) => ({ default: mod.TranslationDialog })),
-);
 
 type Props = {
   song: Song;
@@ -39,6 +36,8 @@ type Props = {
   onEditLyrics: (tab: LyricsTab) => void;
   /** 싱크 조절 창을 연다. */
   onAdjustSync: () => void;
+  /** 번역 추가·수정 창을 연다. */
+  onEditTranslation: () => void;
   /** 가사 삭제를 묻는 창을 연다. */
   onDeleteLyrics: () => void;
 };
@@ -52,7 +51,13 @@ type Props = {
  * 버튼이 화면 가운데쯤에 있어 긴 메뉴가 아래로는 다 들어가지 않는다. 그래서 곡 줄의 메뉴(TrackMenu)처럼 최상위 층에 띄워
  * (useFloating), 아래에 자리가 있으면 버튼이 그대로 커져 펼쳐지고 없으면 버튼 위로 펼친다(floatingPlace).
  */
-export const SongMenu = memo(function SongMenu({ song, onEditLyrics, onAdjustSync, onDeleteLyrics }: Props) {
+export const SongMenu = memo(function SongMenu({
+  song,
+  onEditLyrics,
+  onAdjustSync,
+  onEditTranslation,
+  onDeleteLyrics,
+}: Props) {
   const menu = useMenu();
   const { open, setOpen, rootRef, buttonRef, menuId } = menu;
   const floating = useFloating(menu, true);
@@ -62,20 +67,15 @@ export const SongMenu = memo(function SongMenu({ song, onEditLyrics, onAdjustSyn
   /** 마지막으로 연 자리. 닫히는 동안에도 사라지는 패널이 제자리에 남도록 닫은 뒤에도 둔다. */
   const [place, setPlace] = useState<MenuPlace | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
-  const [translationOpen, setTranslationOpen] = useState(false);
   const infoMounted = useDialogMounted(infoOpen);
-  const translationMounted = useDialogMounted(translationOpen);
   const hasLyrics = song.lines.length > 0;
+  const hasAnyLyrics = hasLyrics || (song.musicLyrics?.lines.length ?? 0) > 0;
   const hasTranslation = useMemo(() => song.lines.some((line) => line.translation), [song.lines]);
   /** 시각 없는 가사가 보이고 있는지(저장한 것이든 YouTube Music이 주는 것이든). 그 글에 싱크를 맞출 수 있다. */
   const unsynced = hasLyrics ? !song.lyricsSynced : song.musicLyrics !== undefined && !song.musicLyrics.synced;
   // 대화상자를 연 메뉴 항목은 이미 숨었으니, 닫으면 메뉴 버튼으로 초점을 돌린다.
   const closeInfo = useCallback(() => {
     setInfoOpen(false);
-    buttonRef.current?.focus();
-  }, [buttonRef]);
-  const closeTranslation = useCallback(() => {
-    setTranslationOpen(false);
     buttonRef.current?.focus();
   }, [buttonRef]);
   const close = useCallback(() => setOpen(false), [setOpen]);
@@ -99,6 +99,10 @@ export const SongMenu = memo(function SongMenu({ song, onEditLyrics, onAdjustSyn
     () => resolveFallbackArtistId(song.artists, song.info?.artistIds),
     [song.artists, song.info?.artistIds],
   );
+
+  const hasSyncItem = unsynced || hasLyrics;
+  const translationOrder = hasSyncItem ? 8 : 7;
+  const goOrder = hasLyrics ? 10 : hasAnyLyrics ? translationOrder + 1 : 7;
 
   return (
     <>
@@ -200,23 +204,23 @@ export const SongMenu = memo(function SongMenu({ song, onEditLyrics, onAdjustSyn
                       <span className={topbar.itemLabel}>싱크 조절</span>
                     </button>
                   ) : null}
-                  {/* 번역은 저장된 가사의 줄마다 붙으므로 저장된 가사가 있을 때만 보인다. 지울 것도 그때만 있다. */}
+                  {/* 저장된 가사뿐 아니라 YouTube Music 기본 가사에도 바로 번역을 추가할 수 있다. 삭제는 저장된 가사가 있을 때만 보인다. */}
+                  {hasAnyLyrics ? (
+                    <button {...item(translationOrder, onEditTranslation)}>
+                      <TranslationIcon className={topbar.itemIcon} />
+                      <span className={topbar.itemLabel}>{hasTranslation ? "번역 수정" : "번역 추가"}</span>
+                    </button>
+                  ) : null}
                   {hasLyrics ? (
-                    <>
-                      <button {...item(8, () => setTranslationOpen(true))}>
-                        <TranslationIcon className={topbar.itemIcon} />
-                        <span className={topbar.itemLabel}>{hasTranslation ? "번역 수정" : "번역 추가"}</span>
-                      </button>
-                      <button {...item(9, onDeleteLyrics, true)}>
-                        <TrashIcon className={topbar.itemIcon} />
-                        <span className={topbar.itemLabel}>가사 삭제</span>
-                      </button>
-                    </>
+                    <button {...item(9, onDeleteLyrics, true)}>
+                      <TrashIcon className={topbar.itemIcon} />
+                      <span className={topbar.itemLabel}>가사 삭제</span>
+                    </button>
                   ) : null}
                   <TrackGoItems
                     track={track}
                     info={info}
-                    order={hasLyrics ? 10 : unsynced ? 8 : 7}
+                    order={goOrder}
                     onDone={close}
                     fallbackAlbumId={fallbackAlbumId}
                     fallbackArtistId={fallbackArtistId}
@@ -231,11 +235,6 @@ export const SongMenu = memo(function SongMenu({ song, onEditLyrics, onAdjustSyn
       {infoMounted ? (
         <Suspense fallback={null}>
           <SongInfoDialog song={song} open={infoOpen} onClose={closeInfo} />
-        </Suspense>
-      ) : null}
-      {translationMounted ? (
-        <Suspense fallback={null}>
-          <TranslationDialog song={song} open={translationOpen} onClose={closeTranslation} />
         </Suspense>
       ) : null}
     </>

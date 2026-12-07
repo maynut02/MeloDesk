@@ -1,3 +1,327 @@
+/* AI 한국어 자동 번역 막대: SegmentedTabs와 같은 완전 알약 컨테이너 안에 알약 트리거·실행 버튼·원형 설정을 동심원으로 담는다. */
+.aiBar {
+  --bar-pad: 0.25rem;
+  --bar-item-size: 2.25rem;
+
+  position: relative;
+  z-index: 4;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.25rem;
+  padding: var(--bar-pad);
+  border-radius: 999px;
+  background-color: var(--glass);
+}
+
+.modelAnchor {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.modelTrigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: var(--bar-item-size);
+  padding: 0 0.75rem 0 0.875rem;
+  border: 0;
+  border-radius: 999px;
+  background-color: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--text-meta);
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.modelTrigger:not(:disabled):active {
+  transform: scale(0.985);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .modelTrigger:hover:not(:disabled) {
+    background-color: var(--glass);
+  }
+}
+
+.modelTrigger[aria-expanded="true"],
+.modelTrigger:focus-visible:not(:disabled) {
+  background-color: var(--glass-hover);
+}
+
+.modelTrigger:focus-visible {
+  outline-offset: -2px;
+}
+
+.modelTrigger:disabled {
+  opacity: 0.45;
+}
+
+.modelTriggerLabel {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.modelTriggerProvider {
+  flex: none;
+  color: var(--fg-muted);
+  font-weight: 600;
+}
+
+.modelTriggerSep {
+  flex: none;
+  color: var(--fg-muted);
+  opacity: 0.6;
+}
+
+.modelTriggerName {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelChevron {
+  flex: none;
+  color: var(--fg-muted);
+  font-size: var(--icon-sm);
+  transition:
+    transform var(--dur-md) var(--ease-out),
+    color var(--dur-sm) var(--ease-out);
+}
+
+.modelTrigger[aria-expanded="true"] .modelChevron {
+  color: var(--fg);
+  transform: rotate(180deg);
+}
+
+/* 커스텀 모델 선택 유리 드롭다운 패널: 안쪽 알약 항목(--item-radius) + 여백(--menu-pad) 동심원 모서리 */
+.modelMenu {
+  --menu-pad: var(--panel-pad);
+  --item-radius: 1.125rem;
+  --menu-radius: calc(var(--item-radius) + var(--menu-pad));
+
+  position: absolute;
+  top: calc(100% + 0.5rem);
+  right: 0;
+  left: calc(-1 * var(--bar-pad));
+  z-index: 20;
+  padding: var(--menu-pad);
+  border-radius: var(--menu-radius);
+  background-color: var(--surface-raised);
+  -webkit-backdrop-filter: var(--surface-filter);
+  backdrop-filter: var(--surface-filter);
+  box-shadow: var(--shadow-lg);
+  transform-origin: top center;
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity var(--dur-md) var(--ease-out),
+    transform var(--dur-lg) var(--ease-out),
+    display var(--dur-md) allow-discrete;
+}
+
+.modelMenu[hidden] {
+  display: none;
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
+}
+
+@starting-style {
+  .modelMenu:not([hidden]) {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+}
+
+.modelMenuList {
+  --fade: 2rem;
+
+  display: flex;
+  flex-direction: column;
+  max-height: min(17rem, calc(100dvh - 18rem));
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+
+.modelGroup {
+  display: flex;
+  flex-direction: column;
+}
+
+.modelDivider {
+  height: 1px;
+  margin: 0.375rem 0;
+  background: var(--divider-line);
+}
+
+.modelGroupLabel {
+  padding: 0.375rem 0.75rem 0.25rem;
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.modelOption {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0.375rem 0.75rem;
+  border: 0;
+  border-radius: var(--item-radius);
+  background-color: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--text-meta);
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--dur-sm) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .modelOption:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.modelOption:focus-visible {
+  background-color: var(--glass-hover);
+  outline-offset: -2px;
+}
+
+.modelOption[aria-selected="true"] {
+  background-color: var(--glass-active);
+}
+
+.modelOptionText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.modelOptionLabel {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelOptionId {
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: var(--text-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelOptionBadge {
+  flex: none;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  background-color: var(--glass-hover);
+  color: var(--fg);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.modelOptionCheck {
+  flex: none;
+  font-size: var(--icon-sm);
+}
+
+.aiActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.aiButton {
+  --button-size: var(--bar-item-size);
+  --button-pad: 0.875rem;
+
+  font-size: var(--text-meta);
+}
+
+.aiSettingsButton {
+  --button-size: var(--bar-item-size);
+  --button-icon: var(--icon-sm);
+}
+
+.translatingStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding-inline: 0.5rem;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.spinner {
+  width: 0.875rem;
+  height: 0.875rem;
+  border: 2px solid var(--glass-active);
+  border-top-color: var(--fg);
+  border-radius: 50%;
+  animation: ai-spin 700ms linear infinite;
+}
+
+:root[data-doc-hidden] .spinner,
+:is([inert], [hidden]) .spinner {
+  animation-play-state: paused;
+}
+
+@keyframes ai-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.aiSetup {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-width: 0;
+  padding-left: 0.625rem;
+}
+
+.aiSetupText {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  word-break: keep-all;
+}
+
+.aiSetupIcon {
+  flex: none;
+  font-size: var(--icon-sm);
+  color: var(--fg);
+}
+
 .rows {
   display: flex;
   flex-direction: column;
@@ -87,8 +411,80 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .modelTrigger,
+  .modelChevron,
+  .modelMenu,
+  .modelOption,
   .row,
   .field {
     transition: none;
+  }
+
+  .modelTrigger:not(:disabled):active {
+    transform: none;
+  }
+
+  .modelMenu[hidden] {
+    transform: none;
+  }
+
+  @starting-style {
+    .modelMenu:not([hidden]) {
+      transform: none;
+    }
+  }
+
+  .spinner {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .aiBar {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+  }
+
+  .modelTrigger {
+    border: 1px solid ButtonBorder;
+    background-color: ButtonFace;
+    color: ButtonText;
+  }
+
+  .modelMenu {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+    background-color: Canvas;
+    color: CanvasText;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+
+  .modelOption[aria-selected="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .modelOption[aria-selected="true"] .modelOptionId {
+    color: HighlightText;
+  }
+
+  .modelOptionBadge {
+    border: 1px solid ButtonBorder;
+  }
+
+  .field:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+
+  .spinner {
+    border-color: GrayText;
+    border-top-color: Highlight;
   }
 }

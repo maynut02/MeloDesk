@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -11,9 +12,11 @@ import {
   type FocusEvent,
   type PointerEvent,
   type ReactNode,
+  type Ref,
   type RefObject,
 } from "react";
 import { interludeGap, locate, nextLyricCueMs } from "@/lib/lyrics";
+import { prefersReducedMotion } from "@/lib/motion";
 import type { LyricLine } from "@/lib/song";
 import type { Clock } from "./usePlaybackClock";
 import styles from "./LyricsView.module.css";
@@ -22,17 +25,125 @@ import styles from "./LyricsView.module.css";
 const ANCHOR_RATIO = 0.36;
 /** 사용자가 스크롤을 멈추고 이만큼 지나면 다시 현재 줄을 따라간다. */
 const BROWSE_IDLE_MS = 3000;
-/** 현재 줄에서 이 줄 수 이상 떨어지면 투명도·크기 위계가 더 낮아지지 않는다. */
+/** 현재 줄에서 이 줄 수 이상 떨어지면 투명도·흐림 위계가 더 낮아지지 않는다. */
 const MAX_DISTANCE_STEPS = 4;
 /** 터치가 이만큼 움직여야 탭이 아니라 드래그로 본다. */
 const DRAG_SLOP_PX = 6;
 /** WheelEvent.deltaMode가 줄 단위일 때 한 줄의 픽셀 수. */
 const WHEEL_LINE_PX = 32;
+/** 번역 토글 시 보이는 줄 FLIP 전환 시간(ms)과 곡선. */
+const TRANSLATION_FLIP_MS = 300;
+const TRANSLATION_FADE_MS = 220;
+const TRANSLATION_FLIP_EASING = "cubic-bezier(0.23, 1, 0.32, 1)";
+/** 뷰포트 위아래 여유(px). 경계에 걸친 줄도 함께 부드럽게 이동한다. */
+const FLIP_VIEWPORT_BUFFER_PX = 160;
 
-const DISTANCE_STYLES: readonly CSSProperties[] = Array.from(
-  { length: MAX_DISTANCE_STEPS + 1 },
-  (_, distance) => ({ "--distance": distance }) as CSSProperties,
-);
+export type LyricsViewHandle = {
+  /** 번역 표시 토글 직전 보이는 줄들과 기준 줄 좌표를 캡처해 0px 앵커 고정 + GPU FLIP에 쓴다. */
+  captureTranslationFlip: () => void;
+};
+
+type TranslationFlipSnapshot = {
+  anchorEl: HTMLLIElement | null;
+  anchorFirstTop: number;
+  atTop: boolean;
+  rows: Map<HTMLLIElement, number>;
+};
+
+function captureVisibleRows(
+  viewport: HTMLElement,
+  list: HTMLOListElement,
+  preferredAnchor: HTMLLIElement | null,
+  keepAtTop: boolean,
+): TranslationFlipSnapshot {
+  const vpRect = viewport.getBoundingClientRect();
+  const anchorY = vpRect.top + vpRect.height * ANCHOR_RATIO;
+  const minY = vpRect.top - FLIP_VIEWPORT_BUFFER_PX;
+  const maxY = vpRect.bottom + FLIP_VIEWPORT_BUFFER_PX;
+
+  const rows = new Map<HTMLLIElement, number>();
+  let bestAnchor: HTMLLIElement | null = preferredAnchor;
+  let bestDist = Infinity;
+
+  for (const child of list.children) {
+    if (!(child instanceof HTMLLIElement)) continue;
+    const rect = child.getBoundingClientRect();
+    if (rect.bottom < minY || rect.top > maxY) continue;
+    rows.set(child, rect.top);
+    if (!preferredAnchor && rect.height > 0) {
+      const dist = Math.abs(rect.top + rect.height / 2 - anchorY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestAnchor = child;
+      }
+    }
+  }
+
+  const anchorFirstTop = bestAnchor ? (rows.get(bestAnchor) ?? bestAnchor.getBoundingClientRect().top) : 0;
+  return { anchorEl: bestAnchor, anchorFirstTop, atTop: keepAtTop, rows };
+}
+
+function playTranslationFlip(
+  viewport: HTMLElement,
+  snapshot: TranslationFlipSnapshot,
+  showing: boolean,
+  animsRef: RefObject<Animation[]>,
+): void {
+  if (prefersReducedMotion()) return;
+  const vpRect = viewport.getBoundingClientRect();
+  const minY = vpRect.top - FLIP_VIEWPORT_BUFFER_PX;
+  const maxY = vpRect.bottom + FLIP_VIEWPORT_BUFFER_PX;
+
+  // Read phase: measure all visible rows and target opacities before starting WAAPI animations so
+  // getBoundingClientRect / getComputedStyle never interleave with animate() style writes.
+  const moves: Array<{ el: HTMLLIElement; dy: number }> = [];
+  const fades: Array<{ el: HTMLElement; targetOpacity: string }> = [];
+
+  for (const [el, firstTop] of snapshot.rows) {
+    if (!el.isConnected) continue;
+    const lastRect = el.getBoundingClientRect();
+    if (lastRect.bottom < minY && firstTop < minY) continue;
+    if (lastRect.top > maxY && firstTop > maxY) continue;
+    const dy = firstTop - lastRect.top;
+    if (Math.abs(dy) >= 0.5) {
+      moves.push({ el, dy });
+    }
+    if (showing && lastRect.bottom >= vpRect.top && lastRect.top <= vpRect.bottom) {
+      const tr = el.querySelector<HTMLElement>(`.${styles.translation}`);
+      if (tr) {
+        fades.push({ el: tr, targetOpacity: getComputedStyle(tr).opacity || "0.78" });
+      }
+    }
+  }
+
+  // Write phase: kick off GPU-composited WAAPI animations in one contiguous batch.
+  for (const { el, dy } of moves) {
+    const anim = el.animate([{ transform: `translate3d(0, ${dy}px, 0)` }, { transform: "none" }], {
+      duration: TRANSLATION_FLIP_MS,
+      easing: TRANSLATION_FLIP_EASING,
+    });
+    anim.onfinish = () => anim.cancel();
+    animsRef.current.push(anim);
+  }
+
+  for (const { el, targetOpacity } of fades) {
+    const fade = el.animate(
+      [
+        { opacity: 0, transform: "translate3d(0, -6px, 0)" },
+        { opacity: targetOpacity, transform: "none" },
+      ],
+      {
+        duration: TRANSLATION_FADE_MS,
+        delay: 40,
+        easing: TRANSLATION_FLIP_EASING,
+        fill: "backwards",
+      },
+    );
+    fade.onfinish = () => fade.cancel();
+    animsRef.current.push(fade);
+  }
+}
+
 const DOT_STYLES: readonly CSSProperties[] = [
   { "--n": 0 } as CSSProperties,
   { "--n": 1 } as CSSProperties,
@@ -41,10 +152,11 @@ const DOT_STYLES: readonly CSSProperties[] = [
 
 type Position = { index: number; live: boolean; interludeBefore: number | null };
 const INITIAL_POSITION: Position = { index: -1, live: false, interludeBefore: null };
-type Motion = "follow" | "browse" | "drag";
+type Motion = "follow" | "browse" | "drag" | "snap";
 type Drag = { pointerId: number; startY: number; startOffset: number; moved: boolean };
 
 type Props = {
+  ref?: Ref<LyricsViewHandle>;
   lines: readonly LyricLine[];
   clock: Clock;
   showTranslation: boolean;
@@ -58,6 +170,7 @@ type Props = {
 };
 
 export const LyricsView = memo(function LyricsView({
+  ref,
   lines,
   clock,
   showTranslation,
@@ -70,6 +183,10 @@ export const LyricsView = memo(function LyricsView({
   const listRef = useRef<HTMLOListElement>(null);
   const lineRefs = useRef(new Map<number, HTMLLIElement>());
   const interludeRefs = useRef(new Map<number, HTMLLIElement>());
+  const flipSnapshotRef = useRef<TranslationFlipSnapshot | null>(null);
+  const flipAnimsRef = useRef<Animation[]>([]);
+  const prevShowRef = useRef(showTranslation);
+  const hasPositionedRef = useRef(false);
   const [position, setPosition] = useState<Position>(() => {
     if (lines.length === 0) return INITIAL_POSITION;
     const next = locate(lines, clock.readMs());
@@ -88,6 +205,32 @@ export const LyricsView = memo(function LyricsView({
 
   const anchor = position.interludeBefore ?? Math.max(position.index, 0);
   const hasInterlude = useMemo(() => lines.map((_, i) => interludeGap(lines, i) !== null), [lines]);
+
+  const cancelFlipAnims = useCallback(() => {
+    for (const anim of flipAnimsRef.current) anim.cancel();
+    flipAnimsRef.current = [];
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      captureTranslationFlip() {
+        const viewport = viewportRef.current;
+        const list = listRef.current;
+        if (!viewport || !list || !active) {
+          flipSnapshotRef.current = null;
+          return;
+        }
+        const preferred = browsingRef.current
+          ? null
+          : ((anchorRef.current.interlude ? interludeRefs : lineRefs).current.get(anchorRef.current.index) ?? null);
+        // 진행 중인 FLIP이 있으면 현재 시각 좌표를 먼저 읽은 뒤 취소해 연타 시에도 끊김 없이 역전환한다.
+        flipSnapshotRef.current = captureVisibleRows(viewport, list, preferred, false);
+        cancelFlipAnims();
+      },
+    }),
+    [active, cancelFlipAnims],
+  );
 
   // 가사 줄·간주 시작/끝 전환은 정확한 경계 시각(subscribeCue)에만 깨어난다(평소 0Hz).
   useEffect(
@@ -144,13 +287,16 @@ export const LyricsView = memo(function LyricsView({
     list.style.transform = `translate3d(0, ${-snapped}px, 0)`;
   }, []);
 
-  const follow = useCallback(() => {
-    const viewport = viewportRef.current;
-    const { index, interlude } = anchorRef.current;
-    const target = (interlude ? interludeRefs : lineRefs).current.get(index);
-    if (!viewport || !target) return;
-    applyOffset(target.offsetTop - viewport.clientHeight * ANCHOR_RATIO, "follow");
-  }, [applyOffset]);
+  const follow = useCallback(
+    (motion: Motion = "follow") => {
+      const viewport = viewportRef.current;
+      const { index, interlude } = anchorRef.current;
+      const target = (interlude ? interludeRefs : lineRefs).current.get(index);
+      if (!viewport || !target) return;
+      applyOffset(target.offsetTop - viewport.clientHeight * ANCHOR_RATIO, motion);
+    },
+    [applyOffset],
+  );
 
   const clampOffset = useCallback((px: number) => {
     const viewport = viewportRef.current;
@@ -196,24 +342,59 @@ export const LyricsView = memo(function LyricsView({
     () => () => {
       window.clearTimeout(browseTimerRef.current);
       clearPointerDownRef.current?.();
+      cancelFlipAnims();
     },
-    [],
+    [cancelFlipAnims],
   );
 
-  // 현재 줄이 바뀌거나 번역 표시가 바뀌거나 패널이 펼쳐지면 위치를 맞춘다.
+  // 현재 줄이 바뀌면 부드럽게 따라가고, 번역 토글·최초 배치 시에는 기준 줄을 0px 고정(snap)한 뒤 보이는 줄만 GPU FLIP으로 펼치고 접는다.
   useLayoutEffect(() => {
+    const showChanged = prevShowRef.current !== showTranslation;
+    prevShowRef.current = showTranslation;
     anchorRef.current = { index: anchor, interlude: position.interludeBefore !== null };
-    if (active && !browsingRef.current) follow();
-  }, [active, anchor, position.interludeBefore, showTranslation, follow]);
 
-  // 간주 표시가 열리고 닫히는 동안이나 창 크기·글꼴이 바뀔 때 위치를 다시 잡는다(접혀 있으면 건너뛴다).
+    const snap = flipSnapshotRef.current;
+    flipSnapshotRef.current = null;
+
+    if (!active) {
+      hasPositionedRef.current = false;
+      return;
+    }
+
+    const viewport = viewportRef.current;
+    if (showChanged) {
+      if (browsingRef.current) {
+        if (viewport && snap?.anchorEl?.isConnected) {
+          const vpTop = viewport.getBoundingClientRect().top;
+          const desiredRelTop = snap.anchorFirstTop - vpTop;
+          applyOffset(clampOffset(snap.anchorEl.offsetTop - desiredRelTop), "snap");
+        } else {
+          applyOffset(clampOffset(offsetRef.current), "snap");
+        }
+      } else {
+        follow("snap");
+      }
+      hasPositionedRef.current = true;
+      if (viewport && snap) {
+        playTranslationFlip(viewport, snap, showTranslation, flipAnimsRef);
+      }
+      return;
+    }
+
+    if (!browsingRef.current) {
+      follow(hasPositionedRef.current ? "follow" : "snap");
+    }
+    hasPositionedRef.current = true;
+  }, [active, anchor, position.interludeBefore, showTranslation, follow, applyOffset, clampOffset]);
+
+  // 창 크기·목록 높이가 바뀔 때는 애니메이션 없이 즉시 기준 줄에 고정해 번역 토글·리사이즈 중 스크롤 요동을 막는다.
   useEffect(() => {
     if (!active) return;
     const viewport = viewportRef.current;
     const list = listRef.current;
     if (!viewport || !list) return;
     const observer = new ResizeObserver(() => {
-      if (!browsingRef.current) follow();
+      if (!browsingRef.current) follow("snap");
     });
     observer.observe(viewport);
     observer.observe(list);
@@ -372,7 +553,7 @@ const InterludeRow = memo(function InterludeRow({
       ref={bindRef}
       className={styles.interlude}
       data-open={open || undefined}
-      style={DISTANCE_STYLES[distance]}
+      data-distance={distance}
       aria-hidden="true"
     >
       <span className={styles.clip}>
@@ -420,8 +601,8 @@ const LyricRow = memo(function LyricRow({
         type="button"
         className={styles.line}
         data-active={active || undefined}
+        data-distance={distance}
         aria-current={active || undefined}
-        style={DISTANCE_STYLES[distance]}
         onClick={() => onSelect(line.startMs)}
       >
         <span className={styles.text}>{line.text}</span>
@@ -437,14 +618,63 @@ const LyricRow = memo(function LyricRow({
  * `note`는 가사 끝에 덧붙이는 것(가사의 출처, 저장 버튼)이다.
  */
 export const PlainLyricsView = memo(function PlainLyricsView({
+  ref,
   lines,
   showTranslation,
   note,
-}: Pick<Props, "lines" | "showTranslation"> & { note?: ReactNode }) {
+}: Pick<Props, "ref" | "lines" | "showTranslation"> & { note?: ReactNode }) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLOListElement>(null);
+  const flipSnapshotRef = useRef<TranslationFlipSnapshot | null>(null);
+  const flipAnimsRef = useRef<Animation[]>([]);
+  const prevShowRef = useRef(showTranslation);
+
+  const cancelFlipAnims = useCallback(() => {
+    for (const anim of flipAnimsRef.current) anim.cancel();
+    flipAnimsRef.current = [];
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      captureTranslationFlip() {
+        const viewport = viewportRef.current;
+        const list = listRef.current;
+        if (!viewport || !list) {
+          flipSnapshotRef.current = null;
+          return;
+        }
+        flipSnapshotRef.current = captureVisibleRows(viewport, list, null, viewport.scrollTop <= 2);
+        cancelFlipAnims();
+      },
+    }),
+    [cancelFlipAnims],
+  );
+
+  useEffect(() => cancelFlipAnims, [cancelFlipAnims]);
+
+  useLayoutEffect(() => {
+    const showChanged = prevShowRef.current !== showTranslation;
+    prevShowRef.current = showTranslation;
+    const snap = flipSnapshotRef.current;
+    flipSnapshotRef.current = null;
+    if (!showChanged || !snap) return;
+
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+
+    if (!snap.atTop && snap.anchorEl?.isConnected) {
+      const nextTop = snap.anchorEl.getBoundingClientRect().top;
+      viewport.scrollTop += nextTop - snap.anchorFirstTop;
+    }
+
+    playTranslationFlip(viewport, snap, showTranslation, flipAnimsRef);
+  }, [showTranslation]);
+
   return (
-    <div className={`${styles.viewport} ${styles.plain}`}>
+    <div ref={viewportRef} className={`${styles.viewport} ${styles.plain}`}>
       <div className={styles.plainBody}>
-        <ol className={styles.list}>
+        <ol ref={listRef} className={styles.list}>
           {lines.map((line, i) => (
             <li key={i} className={styles.plainLine} data-stanza={line.stanza}>
               <span className={styles.text}>{line.text}</span>

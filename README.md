@@ -40,8 +40,8 @@ https://github.com/user-attachments/assets/304a1197-5d94-44df-b583-e2e3bc4fdef5
 #### 📡 Windows에서 쓰는 AirPlay 2
 같은 Wi-Fi의 HomePod·스피커·TV를 자동으로 찾아 무선으로 출력합니다. 지연 조절, 양방향 볼륨 동기화, 기기 터치 조작을 지원합니다.
 
-#### 📝 다중 가사 검색 & 줄별 번역
-YouTube Music·LRCLIB·NetEase·QQ Music에서 가사를 한 번에 찾고, 어긋난 싱크를 조절하거나 줄별 번역을 추가해 감상할 수 있습니다.
+#### 📝 다중 가사 검색 & AI 줄별 번역
+YouTube Music·LRCLIB·NetEase·QQ Music에서 가사를 한 번에 찾고, 어긋난 싱크를 조절하거나 OpenAI·Claude·Gemini·커스텀 AI로 줄별 한국어 번역을 채워 감상할 수 있습니다.
 
 #### 🪟 방해 없는 미니 플레이어
 항상 위에 띄워 두는 반투명 미니 플레이어와 분리형 재생목록으로 다른 작업 중에도 실시간 가사와 재생을 손쉽게 다룹니다.
@@ -95,6 +95,7 @@ npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
 | `src-tauri/src/window_mode.rs` | 메인 창 ↔ 플로팅 미니 플레이어(`mini-player`) 전환, 분리형 `mini-queue` 위/아래 자동 배치·동기화, `window_state.json` 좌표·크기 저장 |
 | `src-tauri/src/mini_backdrop.rs` | Windows 11 네이티브 `Windows.UI.Composition` + D2D1 Gaussian Blur 배경(미니 플레이어 알약·큐 패널) |
 | `src-tauri/src/account.rs` | 격리된 Google 로그인 WebView2 창, Windows DPAPI 암호화 쿠키 영구 저장(`account_cookies.dat`) 및 로그아웃 세션 정리 |
+| `src-tauri/src/ai_translate.rs` | 멀티 프로바이더(OpenAI · Claude · Gemini · OpenAI 호환 커스텀) 가사 한국어 AI 번역 클라이언트 및 Windows DPAPI 암호화 API 키 저장(`ai_keys.dat`) |
 | `src-tauri/src/tray.rs` | 시스템 트레이 아이콘 및 사전 예열(pre-warmed) 프레임리스 트레이 팝업 메뉴 |
 | `src-tauri/src/taskbar.rs` | Windows 작업 표시줄 썸네일 미리보기·재생 컨트롤 버튼(`ITaskbarList3`) 및 동적 창 제목 |
 | `src-tauri/src/suspend.rs` | WebView2 보안 설정(권한 차단, 외부 링크 허용 목록, 다운로드 차단) 및 최소화/트레이 시 `TrySuspend()` 저메모리 모드 |
@@ -106,10 +107,10 @@ npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
 | `src-tauri/src/lyrics_providers.rs` | 다중 가사 제공자(YouTube Music, LRCLIB, NetEase Cloud Music, QQ Music) 병렬 검색·조회 및 LRC 정규화 |
 | `src-tauri/src/songs.rs` `search.rs` `track_info.rs` `oembed.rs` `lrclib.rs` `music_lyrics.rs` | 곡 검색, 자동 생성 음원 정보(oEmbed + InnerTube), LRCLIB·YouTube Music 가사 조회 |
 | `src-tauri/src/db.rs` `lyrics_store.rs` `lyrics.rs` `cache.rs` | SQLite(`rusqlite` WAL 모드): 가사, 번역, 가사 변경 기록, 7일 조회 캐시 |
-| `src/lib/` | Tauri IPC 브리지(`bridge.ts`), API 래퍼(`api.ts`), 설정·이퀄라이저(`settings.ts`), AirPlay 상태(`airplay.ts`), 앱 업데이트 상태(`updater.ts`), 큐·플레이어 상태 |
+| `src/lib/` | Tauri IPC 브리지(`bridge.ts`), API 래퍼(`api.ts`), 설정·이퀄라이저(`settings.ts`), AI 번역(`aiTranslate.ts`), AirPlay 상태(`airplay.ts`), 앱 업데이트 상태(`updater.ts`), 큐·플레이어 상태 |
 | `src/router.tsx` | History API 기반 단일 문서 라우팅(최근 5개 페이지 상태 유지) 및 재생 패널 경로(`/play/:videoId`) |
 | `src/pages/` | 홈, 둘러보기, 검색, 보관함, 앨범·플레이리스트, 아티스트, 재생 기록, 가사가 있는 곡, 재생 화면 |
-| `src/components/` | 하단 미니 바, 확장 재생 패널(AirPlay 팝오버·다중 가사 검색·싱크/번역 편집기), 상단 바·설정 드릴다운(`AirPlay 출력`·`재생`·`Google 계정`·`단축키`·`정보` 및 자동 업데이트 메뉴), 사이드 패널, 컨텍스트 메뉴 |
+| `src/components/` | 하단 미니 바, 확장 재생 패널(AirPlay 팝오버·다중 가사 검색·싱크/AI 번역 편집기), 상단 바·설정 드릴다운(`AirPlay 출력`·`재생`·`AI 번역`·`Google 계정`·`단축키`·`정보` 및 자동 업데이트 메뉴), 사이드 패널, 컨텍스트 메뉴 |
 | `mini.html` `mini-queue.html` `src/mini/` | 플로팅 항상 위 미니 플레이어 및 분리형 위/아래 자동 배치 재생목록 창 |
 | `tray.html` `src/tray/` | 트레이 우클릭 프레임리스 팝업 메뉴 화면 |
 
@@ -127,6 +128,7 @@ MeloDesk 자체의 원격 텔레메트리·분석·크래시 리포팅 서버는
 | **NetEase Cloud Music** | `music.163.com` | 가사 검색 창에서 검색 시 병렬 조회(검색어 및 곡 ID 전송, Google 계정 쿠키 미전송) |
 | **QQ Music** | `c.y.qq.com` | 가사 검색 창에서 검색 시 병렬 조회(검색어 및 곡 ID 전송, Google 계정 쿠키 미전송) |
 | **GitHub Releases (앱 업데이트)** | `api.github.com`, `github.com`, `*.githubusercontent.com` | 앱 실행 시 1회 백그라운드 또는 설정의 `정보` 메뉴에서 최신 릴리즈를 확인하고, 사용자가 업데이트를 요청하면 `SHA256SUMS.txt`와 `MeloDesk.exe`를 다운로드합니다(Google 계정 쿠키 미전송). |
+| **AI 가사 번역 (선택)** | `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com` 또는 사용자가 지정한 커스텀 OpenAI 호환 주소 | 사용자가 API 키를 등록하고 가사 번역 창에서 `AI 번역`·`연결 테스트`·`목록 새로고침`을 직접 실행할 때만 곡 제목·아티스트·가사 줄을 전송합니다(Google 계정 쿠키 미전송, 리다이렉트 차단). |
 | **선택적 로컬 `yt-dlp` 폴백** | 사용자 PC에 설치된 `yt-dlp` 실행 파일 (선택) | 내장 스트림 해석이 실패하고 PC에 `yt-dlp`가 설치된 경우에만 보조 실행됩니다. 로그인된 쿠키가 필요하면 `%LOCALAPPDATA%\MeloDesk`에 임시 Netscape 쿠키 파일을 생성해 전달하며, 실행 종료 즉시 자동 삭제합니다. |
 | **AirPlay 2 (로컬 LAN)** | 동일 로컬 네트워크(LAN) 내 기기 | mDNS/DNS-SD 탐색, HAP/RTSP, PTP/NTP, 암호화 RTP 오디오 송출, DACP 원격 제어를 로컬 네트워크 내부에서만 수행합니다. |
 
@@ -135,6 +137,7 @@ MeloDesk 자체의 원격 텔레메트리·분석·크래시 리포팅 서버는
 | 무엇 | 어디 |
 | --- | --- |
 | 암호화된 YouTube Music 로그인 쿠키(Windows DPAPI) | `%APPDATA%\MeloDesk\account_cookies.dat` |
+| 암호화된 AI 번역 API 키 및 모델 설정(Windows DPAPI) | `%APPDATA%\MeloDesk\ai_keys.dat` |
 | 가사, 번역, 가사 변경 기록, YouTube 조회 캐시(7일) | `%APPDATA%\MeloDesk\lyrics.db` |
 | 마지막 메인 창 위치·크기·최대화 상태 및 미니 플레이어 위치·너비 | `%APPDATA%\MeloDesk\window_state.json` |
 | AirPlay 2 클라이언트 식별자(무작위 생성) | `%APPDATA%\MeloDesk\airplay_device_id.txt` |

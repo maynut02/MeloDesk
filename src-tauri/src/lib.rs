@@ -1,4 +1,5 @@
 pub mod account;
+pub mod ai_translate;
 pub mod audio;
 pub mod cache;
 pub mod db;
@@ -29,6 +30,7 @@ pub mod window_mode;
 pub(crate) mod proptests;
 
 use account::{AccountManager, ACCOUNT_CHANGED_EVENT};
+use ai_translate::AiTranslateManager;
 use audio::{AudioEngineCallbacks, NativeAudioEngine};
 use cache::LookupCache;
 use db::Database;
@@ -401,6 +403,8 @@ pub fn run() {
 
             let account = AccountManager::new(data_dir.clone());
             account.attach_cache(cache.clone());
+            let ai = AiTranslateManager::new(data_dir.clone())
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             let yt = Arc::new(InnerTube::with_cache(
                 http.clone(),
                 account.clone(),
@@ -781,6 +785,7 @@ pub fn run() {
                 db,
                 cache,
                 account,
+                ai,
                 yt,
                 music,
                 search,

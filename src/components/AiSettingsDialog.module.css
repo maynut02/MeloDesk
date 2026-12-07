@@ -1,0 +1,460 @@
+.tabs {
+  display: grid;
+  width: 100%;
+}
+
+.panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 0;
+}
+
+.panel[data-enter] {
+  animation: ai-panel-in var(--dur-xl) var(--ease-out) both;
+}
+
+.panel[data-enter="forward"] {
+  --enter-from: 20px;
+}
+
+.panel[data-enter="back"] {
+  --enter-from: -20px;
+}
+
+@keyframes ai-panel-in {
+  from {
+    opacity: 0;
+    transform: translateX(var(--enter-from));
+  }
+}
+
+.providerHeader {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.providerTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.providerName {
+  font-size: var(--text-title);
+  font-weight: 700;
+}
+
+.statusBadge {
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  background-color: var(--glass);
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.statusBadge[data-configured] {
+  background-color: var(--control-on);
+  color: var(--control-hole);
+}
+
+.compactPill {
+  --button-size: 2rem;
+  --button-pad: 0.75rem;
+
+  font-size: var(--text-meta);
+}
+
+.fields {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.fieldGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.fieldLabelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.fieldLabel {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-weight: 600;
+}
+
+.textAction {
+  min-height: 1.75rem;
+  padding: 0.125rem 0.5rem;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    color var(--dur-sm) var(--ease-out);
+}
+
+.textAction[data-danger] {
+  color: var(--danger);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .textAction:hover {
+    background-color: var(--glass);
+    color: var(--fg);
+  }
+
+  .textAction[data-danger]:hover {
+    background-color: var(--danger-glass);
+    color: var(--danger);
+  }
+}
+
+.textAction:focus-visible {
+  background-color: var(--glass-hover);
+  outline-offset: -2px;
+}
+
+.input,
+.inputBox {
+  width: 100%;
+  min-height: var(--control-size);
+  border-radius: 999px;
+  background-color: var(--glass);
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    box-shadow var(--dur-sm) var(--ease-out);
+}
+
+.input {
+  padding: 0 1rem;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-body);
+}
+
+.input::placeholder,
+.inputInner::placeholder {
+  color: var(--fg-placeholder);
+}
+
+.inputBox {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding-right: 0.25rem;
+}
+
+.inputInner {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--control-size);
+  padding: 0 0.5rem 0 1rem;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-body);
+}
+
+.eyeButton {
+  --button-size: 2rem;
+  --button-icon: var(--icon-sm);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .input:hover,
+  .inputBox:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.input:focus-visible {
+  background-color: var(--glass-active);
+  box-shadow: var(--focus-inset);
+  outline: none;
+}
+
+.inputBox:focus-within {
+  background-color: var(--glass-active);
+  box-shadow: var(--focus-inset);
+}
+
+.inputInner:focus-visible {
+  outline: none;
+}
+
+.feedback {
+  flex: none;
+  padding: 0.5rem 1rem;
+  border-radius: 999px;
+  background-color: var(--danger-glass);
+  color: var(--danger);
+  font-size: var(--text-meta);
+  line-height: 1.4;
+  cursor: text;
+  user-select: text;
+  word-break: keep-all;
+}
+
+.feedback[data-ok] {
+  background-color: var(--glass);
+  color: var(--fg);
+}
+
+.modelsHead {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: 0.25rem;
+}
+
+.refreshButton {
+  --button-size: 2rem;
+  --button-pad: 0.75rem;
+
+  font-size: var(--text-meta);
+}
+
+.modelList {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding-block: 0.25rem 0.5rem;
+}
+
+.modelRow {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: var(--control-size);
+  padding: 0.5rem 1rem;
+  border: 0;
+  border-radius: var(--control-radius);
+  background-color: var(--glass);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--dur-sm) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .modelRow:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.modelRow:focus-visible {
+  background-color: var(--glass-hover);
+  outline-offset: -2px;
+}
+
+.modelRow[aria-checked="true"] {
+  background-color: var(--glass-active);
+}
+
+.modelInfo {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.modelLabel {
+  overflow: hidden;
+  font-size: var(--text-body);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelId {
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: var(--text-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recommendedBadge {
+  flex: none;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  background-color: var(--glass-hover);
+  color: var(--fg);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.checkIcon {
+  flex: none;
+  font-size: var(--icon-sm);
+}
+
+.customModelCard {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--control-radius);
+  background-color: var(--glass);
+  transition: background-color var(--dur-sm) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .customModelCard:not([data-checked]):hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.customModelCard[data-checked] {
+  background-color: var(--glass-active);
+}
+
+.customModelHeader {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: var(--control-size);
+  padding: 0.5rem 1rem;
+  border: 0;
+  border-radius: var(--control-radius);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+}
+
+.customModelHeader:focus-visible {
+  outline-offset: -2px;
+}
+
+.customModelHint {
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.customModelBody {
+  padding: 0 0.25rem 0.25rem;
+}
+
+.customModelInput {
+  width: 100%;
+  min-height: 2rem;
+  padding: 0 0.75rem;
+  border: 0;
+  border-radius: 999px;
+  background-color: var(--glass);
+  color: inherit;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: var(--text-meta);
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    box-shadow var(--dur-sm) var(--ease-out);
+}
+
+.customModelInput::placeholder {
+  color: var(--fg-placeholder);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .customModelInput:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.customModelInput:focus-visible {
+  background-color: var(--glass-active);
+  box-shadow: var(--focus-inset);
+  outline: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel[data-enter] {
+    animation: none;
+  }
+
+  .textAction,
+  .input,
+  .inputBox,
+  .modelRow,
+  .customModelCard,
+  .customModelInput {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .statusBadge,
+  .recommendedBadge {
+    border: 1px solid ButtonBorder;
+  }
+
+  .statusBadge[data-configured],
+  .modelRow[aria-checked="true"],
+  .customModelCard[data-checked] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .modelRow[aria-checked="true"] .modelId,
+  .customModelCard[data-checked] .modelId,
+  .customModelCard[data-checked] .customModelHint {
+    color: HighlightText;
+  }
+
+  .customModelInput {
+    forced-color-adjust: auto;
+    border: 1px solid FieldText;
+    background-color: Field;
+    color: FieldText;
+  }
+
+  .input:focus-visible,
+  .inputBox:focus-within,
+  .customModelInput:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+
+  .feedback {
+    border: 1px solid CanvasText;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+}

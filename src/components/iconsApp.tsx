@@ -629,6 +629,37 @@ function TabletDeviceIcon(props: IconProps) {
   );
 }
 
+/** AI 반짝임 (outline). 4각 별과 보조 별이 어우러진 AI 번역 아이콘. */
+export function SparklesIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M6.75 2.5 L8 6.5 L12 7.75 L8 9 L6.75 13 L5.5 9 L1.5 7.75 L5.5 6.5 Z" />
+      <path d="M12.5 1.75 L13.1 3.4 L14.75 4 L13.1 4.6 L12.5 6.25 L11.9 4.6 L10.25 4 L11.9 3.4 Z" />
+    </Icon>
+  );
+}
+
+/** 보기 (outline). API 키 표시 전환에 쓴다. */
+export function EyeIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M1.75 8 C3.25 4.75 5.4 3.5 8 3.5 C10.6 3.5 12.75 4.75 14.25 8 C12.75 11.25 10.6 12.5 8 12.5 C5.4 12.5 3.25 11.25 1.75 8 Z" />
+      <circle cx="8" cy="8" r="1.85" />
+    </Icon>
+  );
+}
+
+/** 숨기기 (outline). API 키 마스킹 전환에 쓴다. */
+export function EyeOffIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M2.25 2.25 L13.75 13.75" />
+      <path d="M6.65 3.75 C7.1 3.58 7.54 3.5 8 3.5 C10.6 3.5 12.75 4.75 14.25 8 C13.7 9.18 12.96 10.12 12.06 10.8" />
+      <path d="M9.65 12.18 C9.12 12.39 8.57 12.5 8 12.5 C5.4 12.5 3.25 11.25 1.75 8 C2.4 6.62 3.3 5.56 4.4 4.82" />
+    </Icon>
+  );
+}
+
 /** 미니 플레이어 전환 (outline). 창 프레임 오른쪽 아래에 작은 미니 창이 떠 있는 Picture-in-Picture 형태. */
 export function MiniPlayerIcon(props: IconProps) {
   return (
