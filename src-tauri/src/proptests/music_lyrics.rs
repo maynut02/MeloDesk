@@ -653,6 +653,8 @@ fn prop_be09_id_normalization_idempotence_and_canonical_cache_keys() {
                     monthly_listeners: String::new(),
                     subscribed: Some(true),
                     description: String::new(),
+                    shuffle_id: None,
+                    shuffle_params: None,
                     radio_id: None,
                     radio_params: None,
                     songs: Vec::new(),
@@ -1862,6 +1864,7 @@ fn prop_b47_music_and_library_parser_invariants() {
                     art_track: Some(true),
                     rank: None,
                     rank_trend: None,
+                    plays: None,
                 })
                 .collect();
             let moving = if *use_missing || tracks.is_empty() {

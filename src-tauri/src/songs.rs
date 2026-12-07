@@ -127,6 +127,7 @@ pub async fn find_songs(
             artist: hit.artist,
             duration_sec: hit.duration_sec,
             art_track: hit.art_track,
+            plays: hit.plays,
         })
         .collect();
     Ok(SongSearchPage {
@@ -160,6 +161,7 @@ async fn find_track(cache: &LookupCache, yt: &InnerTube, video_id: &str) -> Opti
             art_track: Some(true),
             rank: None,
             rank_trend: None,
+            plays: None,
         });
     }
 
@@ -171,6 +173,7 @@ async fn find_track(cache: &LookupCache, yt: &InnerTube, video_id: &str) -> Opti
         art_track: found_art,
         rank: None,
         rank_trend: None,
+        plays: None,
     })
 }
 

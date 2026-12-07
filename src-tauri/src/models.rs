@@ -291,6 +291,8 @@ pub struct Track {
     pub rank: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub rank_trend: Option<RankTrend>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub plays: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,6 +304,8 @@ pub struct SongSearchResult {
     pub duration_sec: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub art_track: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub plays: Option<String>,
     pub has_lyrics: bool,
 }
 
@@ -586,9 +590,13 @@ pub struct MusicArtist {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscribed: Option<bool>,
     pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle_params: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radio_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radio_params: Option<String>,
     pub songs: Vec<Track>,
     pub songs_more: Option<ShelfMore>,

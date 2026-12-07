@@ -696,6 +696,7 @@ mod tests {
             art_track: Some(true),
             rank: None,
             rank_trend: None,
+            plays: None,
         }
     }
 

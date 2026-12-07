@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import button from "@/components/Button.module.css";
 import group from "@/components/ButtonGroup.module.css";
-import { BellIcon, MixIcon, PlayIcon, RefreshIcon, ShuffleIcon } from "@/components/icons";
+import { BellIcon, MixIcon, RefreshIcon, ShuffleIcon } from "@/components/icons";
 import { Cover } from "@/components/music/Cover";
 import { Shelf } from "@/components/music/Shelf";
 import { PageScroll } from "@/components/PageScroll";
@@ -25,7 +25,7 @@ import styles from "./collection.module.css";
 const loadArtist = (id: string) => api.artist(id);
 
 /**
- * 아티스트 화면(/artist/채널ID): 이름과 구독·믹스 버튼, 구독자·월간 시청자 수, 인기곡, 묶음(앨범·싱글·비슷한 아티스트), 아티스트 소개.
+ * 아티스트 화면(/artist/채널ID): 이름과 믹스·셔플·구독 버튼, 구독자·월간 시청자 수, 인기곡, 묶음(앨범·싱글·비슷한 아티스트), 아티스트 소개.
  */
 export function ArtistPage({ id }: { id: string }) {
   const artist = useLoaded(loadArtist, id);
@@ -62,7 +62,7 @@ export function ArtistPage({ id }: { id: string }) {
             </div>
           ) : (
             <div ref={contentFadeRef}>
-              <Found artist={artist.value} />
+              <Found key={artist.value.id} artist={artist.value} />
             </div>
           )}
         </main>
@@ -72,14 +72,17 @@ export function ArtistPage({ id }: { id: string }) {
 }
 
 function Found({ artist }: { artist: MusicArtist }) {
-  const { name, songs, songsMore, shelves, description, radioId, radioParams } = artist;
+  const { name, songs, songsMore, shelves, description, shuffleId, shuffleParams, radioId, radioParams } = artist;
   const stats = [artist.subscribers, artist.monthlyListeners].filter(Boolean).join(" · ");
-  const { playTracks } = useNowPlaying();
+  const { playTracks, startMix } = useNowPlaying();
   const [subState, setSubState] = useState<{ base: MusicArtist; subscribed: boolean } | null>(null);
   const [subBusy, setSubBusy] = useState(false);
-  const [radioBusy, setRadioBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<"radio" | "shuffle" | null>(null);
 
   const subscribed = subState?.base === artist ? subState.subscribed : (artist.subscribed ?? null);
+  const topSongsPlaylistId = songsMore?.kind === "playlist" ? songsMore.id : null;
+  const canMix = Boolean(radioId) || songs.length > 0;
+  const canShuffle = Boolean(shuffleId) || Boolean(topSongsPlaylistId) || songs.length >= 2;
 
   const toggleSubscribe = () => {
     if (subscribed === null || subBusy) return;
@@ -94,19 +97,85 @@ function Found({ artist }: { artist: MusicArtist }) {
   };
 
   const startRadio = () => {
-    if (!radioId || radioBusy) return;
-    setRadioBusy(true);
+    if (!canMix || busyAction !== null) return;
+    if (!radioId) {
+      if (songs[0]) startMix(songs[0]);
+      return;
+    }
+    setBusyAction("radio");
     void api
       .radio(radioId, radioParams ?? "")
       .then(
         (tracks) => {
           if (tracks.length > 0) playTracks(tracks, 0);
+          else if (songs[0]) startMix(songs[0]);
           else showToast("아티스트 믹스를 불러올 수 없습니다");
         },
-        () => showToast("아티스트 믹스를 불러올 수 없습니다"),
+        () => {
+          if (songs[0]) startMix(songs[0]);
+          else showToast("아티스트 믹스를 불러올 수 없습니다");
+        },
       )
-      .finally(() => setRadioBusy(false));
+      .finally(() => setBusyAction(null));
   };
+
+  const startShuffle = () => {
+    if (!canShuffle || busyAction !== null) return;
+    const fallbackLocalShuffle = () => {
+      if (songs.length > 0) playTracks(shuffled(songs), 0);
+      else showToast("셔플 재생할 곡이 없습니다");
+    };
+    const shuffleTopSongsPlaylist = () => {
+      if (!topSongsPlaylistId) {
+        fallbackLocalShuffle();
+        return Promise.resolve();
+      }
+      return api.playlist(topSongsPlaylistId).then(
+        (collection) => {
+          if (collection.tracks.length > 0) playTracks(shuffled(collection.tracks), 0);
+          else fallbackLocalShuffle();
+        },
+        fallbackLocalShuffle,
+      );
+    };
+
+    if (shuffleId) {
+      setBusyAction("shuffle");
+      void api
+        .radio(shuffleId, shuffleParams ?? "")
+        .then(
+          (tracks) => {
+            if (tracks.length > 0) {
+              playTracks(tracks, 0);
+              return;
+            }
+            return shuffleTopSongsPlaylist();
+          },
+          () => shuffleTopSongsPlaylist(),
+        )
+        .finally(() => setBusyAction(null));
+      return;
+    }
+
+    if (topSongsPlaylistId) {
+      setBusyAction("shuffle");
+      void shuffleTopSongsPlaylist().finally(() => setBusyAction(null));
+      return;
+    }
+
+    fallbackLocalShuffle();
+  };
+
+  const playTopSong = useCallback(
+    (index: number) => {
+      if (topSongsPlaylistId) {
+        playTracks(songs, index, () => api.playlist(topSongsPlaylistId).then((collection) => collection.tracks));
+        return;
+      }
+      playTracks(songs, index);
+    },
+    [playTracks, songs, topSongsPlaylistId],
+  );
 
   return (
     <>
@@ -120,34 +189,22 @@ function Found({ artist }: { artist: MusicArtist }) {
               <button
                 type="button"
                 className={`${button.pill} ${button.primary}`}
-                disabled={songs.length === 0}
-                onClick={() => playTracks(songs, 0)}
+                disabled={!canMix || busyAction !== null}
+                onClick={startRadio}
               >
-                <PlayIcon />
-                인기곡 재생
+                <MixIcon />
+                믹스
               </button>
               <button
                 type="button"
                 className={button.pill}
-                disabled={songs.length < 2}
+                disabled={!canShuffle || busyAction !== null}
                 data-tooltip=""
-                onClick={() => playTracks(shuffled(songs), 0)}
+                onClick={startShuffle}
               >
                 <ShuffleIcon />
-                <span className={styles.label}>셔플 재생</span>
+                <span className={styles.label}>셔플</span>
               </button>
-              {radioId ? (
-                <button
-                  type="button"
-                  className={button.pill}
-                  disabled={radioBusy}
-                  data-tooltip=""
-                  onClick={startRadio}
-                >
-                  <MixIcon />
-                  <span className={styles.label}>믹스</span>
-                </button>
-              ) : null}
               {subscribed !== null ? (
                 <button
                   type="button"
@@ -167,7 +224,7 @@ function Found({ artist }: { artist: MusicArtist }) {
       </header>
       {songs.length > 0 ? (
         <Section title="인기곡" action={songsMore ? <SectionMore title="인기곡" href={moreHref(songsMore)} /> : undefined}>
-          <SongRows tracks={songs} label={`${name}의 인기곡`} />
+          <SongRows tracks={songs} label={`${name}의 인기곡`} onPlay={playTopSong} />
         </Section>
       ) : null}
       {shelves.map((shelf, index) => (

@@ -378,6 +378,7 @@ const TrackListInner = memo(function TrackListInner({
         style={reorder.rowStyle(index)}
         dragged={draggedIndex === index}
         reorderable={reorderable}
+        showPlays={!compact}
         onPlay={handlePlay}
         onMenu={hasMenu ? handleMenu : undefined}
         isDragging={reorder.isDragging}
@@ -435,6 +436,8 @@ type RowProps = {
   dragged: boolean;
   /** 순서를 바꿀 수 있는 목록인지 */
   reorderable: boolean;
+  /** 둘째 줄에 재생수(조회수)를 함께 표시할지. 좁은 재생목록(compact)에서는 끈다. */
+  showPlays: boolean;
   onPlay: (index: number) => void;
   onMenu: ((track: Track, origin: MenuOrigin) => void) | undefined;
   /** 지금 이 목록의 줄을 끌고 있는지 */
@@ -467,6 +470,7 @@ const Row = memo(function Row({
   style,
   dragged,
   reorderable,
+  showPlays,
   onPlay,
   onMenu,
   isDragging,
@@ -516,7 +520,7 @@ const Row = memo(function Row({
           <span className={styles.title}>
             <MarqueeText text={track.title} singleLine flowing={flow.flowing} />
           </span>
-          <span className={styles.meta}>{trackMeta(track)}</span>
+          <span className={styles.meta}>{trackMeta(track, { showPlays })}</span>
         </span>
       </button>
       {onMenu ? (

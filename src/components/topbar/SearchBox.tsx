@@ -94,7 +94,7 @@ function trackRow(track: Track): SongRow {
     artist: track.artist,
     durationSec: track.durationSec,
     artTrack: track.artTrack,
-    meta: trackMeta(track),
+    meta: trackMeta(track, { showPlays: false }),
     hasLyrics: false,
   };
 }

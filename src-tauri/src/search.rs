@@ -4,7 +4,7 @@ use crate::innertube::{
     InnerTube,
 };
 use crate::models::{is_video_id, Track, ART_TRACK_DESCRIPTION};
-use crate::music::{collect_tracks, video_id_key};
+use crate::music::{collect_tracks, is_play_count_text, video_id_key};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -438,6 +438,11 @@ fn parse_yt_video_search_page(data: &Value, art_tracks_only: bool) -> (Vec<Track
             channel
         };
         let duration_sec = parse_duration_seconds(&runs_text_cow(v.get("lengthText")));
+        let plays = v
+            .get("shortViewCountText")
+            .or_else(|| v.get("viewCountText"))
+            .map(|n| runs_text(Some(n)))
+            .filter(|s| is_play_count_text(s));
 
         hits.push(Track {
             video_id: vid.to_string(),
@@ -447,6 +452,7 @@ fn parse_yt_video_search_page(data: &Value, art_tracks_only: bool) -> (Vec<Track
             art_track: Some(art_track),
             rank: None,
             rank_trend: None,
+            plays,
         });
     }
 

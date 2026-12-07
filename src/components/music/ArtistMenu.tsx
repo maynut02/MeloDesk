@@ -24,7 +24,7 @@ export type ArtistMenuHandle = {
 
 /** 아티스트 카드를 오른쪽 클릭했을 때 열리는 메뉴: 아티스트 페이지, 인기곡 재생, 믹스 시작, 공유 */
 export const ArtistMenu = memo(function ArtistMenu({ ref }: { ref: Ref<ArtistMenuHandle> }) {
-  const { playTracks } = useNowPlaying();
+  const { playTracks, startMix } = useNowPlaying();
   const router = useRouter();
   const menu = useMenu();
   const { open, setOpen, rootRef, buttonRef, menuId } = menu;
@@ -58,8 +58,16 @@ export const ArtistMenu = memo(function ArtistMenu({ ref }: { ref: Ref<ArtistMen
   const playTopSongs = () => {
     void api.artist(id).then(
       (artist) => {
-        if (artist.songs.length > 0) playTracks(artist.songs, 0);
-        else showToast("재생할 인기곡이 없습니다");
+        if (artist.songs.length > 0) {
+          const topSongsPlaylistId = artist.songsMore?.kind === "playlist" ? artist.songsMore.id : null;
+          playTracks(
+            artist.songs,
+            0,
+            topSongsPlaylistId ? () => api.playlist(topSongsPlaylistId).then((c) => c.tracks) : undefined,
+          );
+        } else {
+          showToast("재생할 인기곡이 없습니다");
+        }
       },
       () => showToast("아티스트를 불러올 수 없습니다"),
     );
@@ -72,12 +80,16 @@ export const ArtistMenu = memo(function ArtistMenu({ ref }: { ref: Ref<ArtistMen
           void api.radio(artist.radioId, artist.radioParams ?? "").then(
             (tracks) => {
               if (tracks.length > 0) playTracks(tracks, 0);
+              else if (artist.songs[0]) startMix(artist.songs[0]);
               else showToast("믹스를 불러올 수 없습니다");
             },
-            () => showToast("믹스를 불러올 수 없습니다"),
+            () => {
+              if (artist.songs[0]) startMix(artist.songs[0]);
+              else showToast("믹스를 불러올 수 없습니다");
+            },
           );
-        } else if (artist.songs.length > 0) {
-          playTracks(artist.songs, 0);
+        } else if (artist.songs[0]) {
+          startMix(artist.songs[0]);
         } else {
           showToast("믹스를 시작할 수 없습니다");
         }

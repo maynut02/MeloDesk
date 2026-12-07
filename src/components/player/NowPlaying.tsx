@@ -426,14 +426,38 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   );
 
   const playTracks = useCallback(
-    (tracks: readonly Track[], startIndex: number) => {
+    (tracks: readonly Track[], startIndex: number, loadMore?: () => Promise<readonly Track[]>) => {
       const first = tracks[startIndex];
       if (!first) return;
       const unique = uniqueTracks(tracks);
       const uniqueIndex = unique.findIndex((track) => track.videoId === first.videoId);
-      if (uniqueIndex !== -1) startNewQueue(unique, uniqueIndex);
+      if (uniqueIndex === -1) return;
+      startNewQueue(unique, uniqueIndex);
+      if (!loadMore) return;
+      const generation = generationRef.current;
+      setMixing(true);
+      const settle = (loaded: readonly Track[]) => {
+        if (generation !== generationRef.current) return;
+        setMixing(false);
+        if (loaded.length === 0) return;
+        const current = queueRef.current;
+        const currentTrack = current.tracks[current.index];
+        const merged = uniqueTracks(loaded);
+        const untouched =
+          current.tracks.length === unique.length &&
+          current.tracks.every((track, index) => track.videoId === unique[index]?.videoId);
+        if (untouched && currentTrack) {
+          const nextIndex = merged.findIndex((track) => track.videoId === currentTrack.videoId);
+          if (nextIndex !== -1) {
+            commitQueue({ ...current, tracks: merged, index: nextIndex, suggested: null });
+            return;
+          }
+        }
+        commitQueue(withAppended(current, merged));
+      };
+      loadMore().then(settle, () => settle(NO_TRACKS));
     },
-    [startNewQueue],
+    [startNewQueue, commitQueue],
   );
 
   /**

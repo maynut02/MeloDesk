@@ -134,7 +134,10 @@ export type MusicArtist = {
   subscribed?: boolean | null;
   /** 아티스트 소개 글 */
   description: string;
-  /** 아티스트 라디오(믹스) 재생목록 ID */
+  /** 아티스트 전체 셔플 재생목록 ID (RDAO…) */
+  shuffleId?: string | null;
+  shuffleParams?: string | null;
+  /** 아티스트 라디오(믹스) 재생목록 ID (RDEM…) */
   radioId?: string | null;
   radioParams?: string | null;
   /** 인기곡 */

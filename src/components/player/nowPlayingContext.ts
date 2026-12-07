@@ -20,8 +20,11 @@ export type NowPlayingApi = {
    * 가사 도구가 맞추던 곡을 잠깐 틀 때 쓴다(듣던 목록이 사라지지 않게).
    */
   playInQueue: (videoId: string, preview?: SongPreview) => void;
-  /** 이 곡들로 현재 재생목록을 새로 시작하고 startIndex번째부터 재생한다(앨범·플레이리스트 재생). 반복은 끈다. */
-  playTracks: (tracks: readonly Track[], startIndex: number) => void;
+  /**
+   * 이 곡들로 현재 재생목록을 새로 시작하고 startIndex번째부터 재생한다(앨범·플레이리스트·아티스트 인기곡 재생). 반복은 끈다.
+   * loadMore를 주면 즉시 재생을 시작한 뒤, 전체 곡 목록을 받아 현재 재생 곡을 끊지 않고 재생목록을 확장한다.
+   */
+  playTracks: (tracks: readonly Track[], startIndex: number, loadMore?: () => Promise<readonly Track[]>) => void;
   /** 이 곡 하나로 새 목록을 시작하고 YouTube Music이 이 곡에 이어 주는 곡들(믹스)을 붙인다. 반복은 끈다. */
   startMix: (track: Track) => void;
   /** 지금 곡 바로 다음에 재생하도록 끼워 넣는다. 재생 중인 곡이 없으면 바로 재생한다. */

@@ -546,21 +546,15 @@ impl MusicService {
                     .and_then(Value::as_bool);
                 let monthly_listeners =
                     runs_text(raw_header.and_then(|h| h.get("monthlyListenerCount")));
-                let radio_ep = raw_header
-                    .and_then(|h| h.get("startRadioButton"))
-                    .and_then(|b| b.get("buttonRenderer"))
-                    .and_then(|r| r.get("navigationEndpoint"))
-                    .and_then(|n| n.get("watchPlaylistEndpoint"));
-                let radio_id = radio_ep
-                    .and_then(|e| e.get("playlistId"))
-                    .and_then(Value::as_str)
-                    .filter(|s| is_music_id(s))
-                    .map(str::to_string);
-                let radio_params = radio_ep
-                    .and_then(|e| e.get("params"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty() && is_browse_params(s))
-                    .map(str::to_string);
+                let (shuffle_id, shuffle_params) =
+                    parse_artist_header_button(raw_header, "playButton");
+                let (mut radio_id, mut radio_params) =
+                    parse_artist_header_button(raw_header, "startRadioButton");
+                if radio_id.is_none() {
+                    let (menu_radio_id, menu_radio_params) = parse_collection_radio(raw_header);
+                    radio_id = menu_radio_id;
+                    radio_params = menu_radio_params;
+                }
 
                 let sections = extract_section_list_contents(&data);
                 let mut description = runs_text(raw_header.and_then(|h| h.get("description")));
@@ -586,7 +580,19 @@ impl MusicService {
                         if songs_more.is_none() {
                             let ep = shelf
                                 .get("bottomEndpoint")
-                                .and_then(|e| e.get("browseEndpoint"));
+                                .and_then(|e| e.get("browseEndpoint"))
+                                .or_else(|| {
+                                    shelf
+                                        .get("title")
+                                        .and_then(|t| t.get("runs"))
+                                        .and_then(Value::as_array)
+                                        .and_then(|runs| {
+                                            runs.iter().find_map(|r| {
+                                                r.get("navigationEndpoint")
+                                                    .and_then(|n| n.get("browseEndpoint"))
+                                            })
+                                        })
+                                });
                             songs_more = more_of(ep);
                         }
                     }
@@ -601,6 +607,8 @@ impl MusicService {
                     monthly_listeners,
                     subscribed,
                     description,
+                    shuffle_id,
+                    shuffle_params,
                     radio_id,
                     radio_params,
                     songs,
@@ -1076,6 +1084,15 @@ impl RawTrackRow<'_> {
             .and_then(RawWatchEndpoint::art_track)
             .or_else(|| title_watch.and_then(RawWatchEndpoint::art_track));
 
+        let plays = self.flex_columns.iter().skip(1).find_map(|c| {
+            let text = c
+                .music_responsive_list_item_flex_column_renderer
+                .as_ref()?
+                .text
+                .as_ref()?;
+            extract_plays_from_raw_text(text)
+        });
+
         let (rank, rank_trend) = match self
             .custom_index_column
             .as_ref()
@@ -1105,6 +1122,7 @@ impl RawTrackRow<'_> {
             art_track,
             rank,
             rank_trend,
+            plays,
         })
     }
 }
@@ -1486,6 +1504,7 @@ fn raw_panel_to_tracks(panel: RawPanel<'_>, exclude_video_id: Option<&str>) -> V
             art_track,
             rank: None,
             rank_trend: None,
+            plays: None,
         });
     }
     tracks
@@ -1719,6 +1738,7 @@ fn parse_panel_tracks(panel: &Value, exclude_video_id: Option<&str>) -> Vec<Trac
                 art_track,
                 rank: None,
                 rank_trend: None,
+                plays: None,
             });
         }
     }
@@ -1867,6 +1887,9 @@ fn parse_top_result(shelf: &Value) -> Option<MusicTopResult> {
                     .and_then(parse_duration_seconds)
             })
         });
+        let plays = shelf
+            .get("subtitle")
+            .and_then(extract_plays_from_text_value);
         MusicCard::Song {
             track: Track {
                 video_id: vid.to_string(),
@@ -1876,6 +1899,7 @@ fn parse_top_result(shelf: &Value) -> Option<MusicTopResult> {
                 art_track: art_track_of(Some(watch)),
                 rank: None,
                 rank_trend: None,
+                plays,
             },
         }
     } else {
@@ -1892,27 +1916,22 @@ fn parse_top_result(shelf: &Value) -> Option<MusicTopResult> {
             let Some(renderer) = btn.get("buttonRenderer") else {
                 continue;
             };
-            let ep = renderer
-                .get("command")
-                .or_else(|| renderer.get("navigationEndpoint"))
-                .and_then(|c| c.get("watchPlaylistEndpoint"));
-            if let Some(ep) = ep {
+            let (pid, params) = extract_watch_playlist_target(
+                renderer
+                    .get("command")
+                    .or_else(|| renderer.get("navigationEndpoint")),
+            );
+            if let Some(pid) = pid {
                 let icon = renderer
                     .get("icon")
                     .and_then(|i| i.get("iconType"))
                     .and_then(Value::as_str);
-                let pid = ep.get("playlistId").and_then(Value::as_str);
-                if let Some(pid) = pid.filter(|s| is_music_id(s)) {
-                    if icon == Some("MIX") || pid.starts_with("RD") || radio_id.is_none() {
-                        radio_id = Some(pid.to_string());
-                        radio_params = ep
-                            .get("params")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty() && is_browse_params(s))
-                            .map(str::to_string);
-                        if icon == Some("MIX") || pid.starts_with("RD") {
-                            break;
-                        }
+                if icon == Some("MIX") || pid.starts_with("RD") || radio_id.is_none() {
+                    let is_mix = icon == Some("MIX") || pid.starts_with("RD");
+                    radio_id = Some(pid);
+                    radio_params = params;
+                    if is_mix {
+                        break;
                     }
                 }
             }
@@ -2118,6 +2137,88 @@ fn is_views_or_plays(text: &str) -> bool {
         || text.contains("회")
 }
 
+pub(crate) fn is_play_count_text(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() || text.chars().count() > 40 {
+        return false;
+    }
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if text.contains("조회수")
+        || text.contains("재생")
+        || text.contains("回視聴")
+        || text.contains("回再生")
+    {
+        return true;
+    }
+    if text.ends_with("회") && text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains(" play") || lower.contains(" view")
+}
+
+fn extract_plays_from_run_iter<'a>(
+    runs: impl Iterator<Item = (&'a str, bool)> + Clone,
+) -> Option<String> {
+    let mut all_unlinked = true;
+    let mut any_text = false;
+    for (text, has_nav) in runs.clone() {
+        if has_nav {
+            all_unlinked = false;
+            continue;
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            any_text = true;
+            if is_play_count_text(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if all_unlinked && any_text {
+        let mut combined = String::new();
+        for (text, _) in runs {
+            combined.push_str(text);
+        }
+        let trimmed = combined.trim();
+        if is_play_count_text(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn extract_plays_from_text_value(text_node: &Value) -> Option<String> {
+    if let Some(simple) = text_node.get("simpleText").and_then(Value::as_str) {
+        let trimmed = simple.trim();
+        if is_play_count_text(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    let runs = text_node.get("runs").and_then(Value::as_array)?;
+    extract_plays_from_run_iter(runs.iter().map(|r| {
+        let text = r.get("text").and_then(Value::as_str).unwrap_or("");
+        let has_nav = r.get("navigationEndpoint").is_some();
+        (text, has_nav)
+    }))
+}
+
+fn extract_plays_from_raw_text(text: &RawText<'_>) -> Option<String> {
+    if let Some(ref simple) = text.simple_text {
+        let trimmed = simple.trim();
+        if is_play_count_text(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    extract_plays_from_run_iter(
+        text.runs
+            .iter()
+            .map(|r| (r.text.as_ref(), r.navigation_endpoint.is_some())),
+    )
+}
+
 fn extract_artists_from_iter<'a>(runs: impl Iterator<Item = (&'a str, bool)> + Clone) -> String {
     // First prefer runs explicitly linked to artist pages
     let mut out = String::new();
@@ -2285,6 +2386,16 @@ fn track_of_row(item: &Value, fallback_artist: &str) -> Option<Track> {
 
     let art_track = art_track_of(overlay_watch).or_else(|| art_track_of(title_watch));
     let (rank, rank_trend) = parse_rank_column(item);
+    let plays = item
+        .get("flexColumns")
+        .and_then(Value::as_array)
+        .and_then(|cols| {
+            cols.iter().skip(1).find_map(|c| {
+                c.get("musicResponsiveListItemFlexColumnRenderer")
+                    .and_then(|r| r.get("text"))
+                    .and_then(extract_plays_from_text_value)
+            })
+        });
 
     Some(Track {
         video_id: video_id.to_string(),
@@ -2294,6 +2405,7 @@ fn track_of_row(item: &Value, fallback_artist: &str) -> Option<Track> {
         art_track,
         rank,
         rank_trend,
+        plays,
     })
 }
 
@@ -2486,6 +2598,9 @@ fn card_of(node: &Value) -> Option<MusicCard> {
                 .map(|runs| extract_artists_from_runs(runs))
                 .filter(|s| !s.is_empty())
                 .unwrap_or(subtitle);
+            let plays = item
+                .get("subtitle")
+                .and_then(extract_plays_from_text_value);
             return Some(MusicCard::Song {
                 track: Track {
                     video_id: vid.to_string(),
@@ -2495,6 +2610,7 @@ fn card_of(node: &Value) -> Option<MusicCard> {
                     art_track: art_track_of(Some(watch)),
                     rank: None,
                     rank_trend: None,
+                    plays,
                 },
             });
         }
@@ -2702,31 +2818,11 @@ fn parse_collection_header(header: Option<&Value>) -> ParsedHeader {
     }
 }
 
-fn parse_collection_radio(header: Option<&Value>) -> (Option<String>, Option<String>) {
-    let Some(h) = header else {
-        return (None, None);
-    };
-    let Some(item) = find_first_matching(h, "menuNavigationItemRenderer", &|item| {
-        if item
-            .get("icon")
-            .and_then(|i| i.get("iconType"))
-            .and_then(Value::as_str)
-            != Some("MIX")
-        {
-            return false;
-        }
-        item.get("navigationEndpoint")
-            .and_then(|n| n.get("watchPlaylistEndpoint"))
-            .and_then(|ep| ep.get("playlistId"))
-            .and_then(Value::as_str)
-            .is_some_and(is_music_id)
+fn extract_watch_playlist_target(nav: Option<&Value>) -> (Option<String>, Option<String>) {
+    let Some(ep) = nav.and_then(|n| {
+        n.get("watchPlaylistEndpoint")
+            .or_else(|| n.get("watchEndpoint"))
     }) else {
-        return (None, None);
-    };
-    let Some(ep) = item
-        .get("navigationEndpoint")
-        .and_then(|n| n.get("watchPlaylistEndpoint"))
-    else {
         return (None, None);
     };
     let pid = ep
@@ -2740,6 +2836,46 @@ fn parse_collection_radio(header: Option<&Value>) -> (Option<String>, Option<Str
         .filter(|s| !s.is_empty() && is_browse_params(s))
         .map(str::to_string);
     (pid, params)
+}
+
+fn parse_artist_header_button(
+    header: Option<&Value>,
+    button_key: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(btn) = header.and_then(|h| h.get(button_key)) else {
+        return (None, None);
+    };
+    let nav = btn
+        .get("buttonRenderer")
+        .and_then(|r| r.get("navigationEndpoint").or_else(|| r.get("command")))
+        .or_else(|| {
+            btn.get("buttonViewModel")
+                .and_then(|v| v.get("onTap"))
+                .and_then(|t| t.get("innertubeCommand"))
+        });
+    extract_watch_playlist_target(nav)
+}
+
+fn parse_collection_radio(header: Option<&Value>) -> (Option<String>, Option<String>) {
+    let Some(h) = header else {
+        return (None, None);
+    };
+    let Some(item) = find_first_matching(h, "menuNavigationItemRenderer", &|item| {
+        if item
+            .get("icon")
+            .and_then(|i| i.get("iconType"))
+            .and_then(Value::as_str)
+            != Some("MIX")
+        {
+            return false;
+        }
+        extract_watch_playlist_target(item.get("navigationEndpoint"))
+            .0
+            .is_some()
+    }) else {
+        return (None, None);
+    };
+    extract_watch_playlist_target(item.get("navigationEndpoint"))
 }
 
 fn parse_save_of(header: Option<&Value>) -> (Option<String>, Option<bool>) {
@@ -3841,6 +3977,8 @@ mod tests {
                 monthly_listeners: String::new(),
                 subscribed: Some(true),
                 description: String::new(),
+                shuffle_id: None,
+                shuffle_params: None,
                 radio_id: None,
                 radio_params: None,
                 songs: Vec::new(),
@@ -3853,6 +3991,149 @@ mod tests {
         service.patch_artist("UC1234567890", |a| saw_false = a.subscribed == Some(false));
         assert!(saw_false);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artist_header_buttons_parse_both_watch_endpoint_and_watch_playlist_endpoint() {
+        let logged_in_header = json!({
+            "playButton": {
+                "buttonRenderer": {
+                    "navigationEndpoint": {
+                        "watchEndpoint": {
+                            "videoId": "7793zr5T_3o",
+                            "playlistId": "RDAOCgezu_DIBCaupaH9zpLGWg",
+                            "params": "wAEB8gECGAE%3D"
+                        }
+                    }
+                }
+            },
+            "startRadioButton": {
+                "buttonRenderer": {
+                    "navigationEndpoint": {
+                        "watchEndpoint": {
+                            "videoId": "7793zr5T_3o",
+                            "playlistId": "RDEMCgezu_DIBCaupaH9zpLGWg",
+                            "params": "wAEB"
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_artist_header_button(Some(&logged_in_header), "playButton"),
+            (
+                Some("RDAOCgezu_DIBCaupaH9zpLGWg".to_string()),
+                Some("wAEB8gECGAE%3D".to_string())
+            )
+        );
+        assert_eq!(
+            parse_artist_header_button(Some(&logged_in_header), "startRadioButton"),
+            (
+                Some("RDEMCgezu_DIBCaupaH9zpLGWg".to_string()),
+                Some("wAEB".to_string())
+            )
+        );
+
+        let watch_playlist_header = json!({
+            "playButton": {
+                "buttonViewModel": {
+                    "onTap": {
+                        "innertubeCommand": {
+                            "watchPlaylistEndpoint": {
+                                "playlistId": "RDAOQWAKLFUHzBCn9nEsPHDYAw",
+                                "params": "wAEB8gECGAE%3D"
+                            }
+                        }
+                    }
+                }
+            },
+            "startRadioButton": {
+                "buttonRenderer": {
+                    "navigationEndpoint": {
+                        "watchPlaylistEndpoint": {
+                            "playlistId": "RDEMQWAKLFUHzBCn9nEsPHDYAw",
+                            "params": "wAEB"
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_artist_header_button(Some(&watch_playlist_header), "playButton"),
+            (
+                Some("RDAOQWAKLFUHzBCn9nEsPHDYAw".to_string()),
+                Some("wAEB8gECGAE%3D".to_string())
+            )
+        );
+        assert_eq!(
+            parse_artist_header_button(Some(&watch_playlist_header), "startRadioButton"),
+            (
+                Some("RDEMQWAKLFUHzBCn9nEsPHDYAw".to_string()),
+                Some("wAEB".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn track_plays_extraction_matches_between_value_and_typed_parsers_without_false_positives() {
+        assert!(is_play_count_text("재생 12만회"));
+        assert!(is_play_count_text("조회수 5.6억회"));
+        assert!(is_play_count_text("8.4만회"));
+        assert!(is_play_count_text("12M plays"));
+        assert!(is_play_count_text("84K views"));
+        assert!(!is_play_count_text("Maroon 5"));
+        assert!(!is_play_count_text("3:05"));
+        assert!(!is_play_count_text("2025년"));
+        assert!(!is_play_count_text("제1회 음악제"));
+        assert!(!is_play_count_text("재생"));
+
+        let artist_top_song = json!({
+            "playlistItemData": { "videoId": "7793zr5T_3o" },
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "ack!" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "LanPage" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "ten pages", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_eSYIFAXwF5D" } } }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "재생 8.4만회" }] } } }
+            ],
+            "fixedColumns": [
+                { "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{ "text": "2:43" }] } } }
+            ]
+        });
+        let val_track = track_of_row(&artist_top_song, "").unwrap();
+        let bytes = serde_json::to_vec(&artist_top_song).unwrap();
+        let typed_row: RawTrackRow<'_> = serde_json::from_slice(&bytes).unwrap();
+        let typed_track = typed_row.into_track("").unwrap();
+        assert_eq!(val_track.plays.as_deref(), Some("재생 8.4만회"));
+        assert_eq!(val_track, typed_track);
+
+        let search_song = json!({
+            "playlistItemData": { "videoId": "ZRtdQ81jPUQ" },
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "아이돌" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                    { "text": "YOASOBI", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCI6B8NkZKqlFWoiC_xE-hzA", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                    { "text": " • " },
+                    { "text": "조회수 5.6억회" },
+                    { "text": " • " },
+                    { "text": "3:33" }
+                ] } } }
+            ]
+        });
+        let search_track = track_of_row(&search_song, "").unwrap();
+        assert_eq!(search_track.artist, "YOASOBI");
+        assert_eq!(search_track.plays.as_deref(), Some("조회수 5.6억회"));
+        assert_eq!(search_track.duration_sec, Some(213));
+
+        // Linked album/artist with digits & '회' must NOT be treated as play count
+        let linked_decoy = json!({
+            "playlistItemData": { "videoId": "abc123def45" },
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Maroon 5" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "1회 기념 앨범", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_123456" } } }] } } }
+            ]
+        });
+        assert_eq!(track_of_row(&linked_decoy, "").unwrap().plays, None);
     }
 
     #[test]

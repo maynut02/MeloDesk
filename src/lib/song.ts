@@ -158,6 +158,8 @@ export type Track = Pick<Song, "videoId" | "title" | "artist"> & {
   artTrack?: boolean;
   rank?: number;
   rankTrend?: RankTrend;
+  /** YouTube Music이 내려 주는 재생수·조회수 텍스트("재생 12만회", "조회수 5.6억회" 등). 없으면 생략한다. */
+  plays?: string;
 };
 
 /** 검색 결과 한 줄. 검색칸 목록과 검색 결과 화면(/search)이 쓴다. */
@@ -169,10 +171,14 @@ export type SongSearchPage = { results: SongSearchResult[]; hasMore: boolean };
 /** 검색 결과 화면이 한 번에 불러오는 곡 수. 첫 묶음도 같은 크기다. */
 export const SEARCH_PAGE_SIZE = 20;
 
-/** 곡 줄(검색 결과, 현재 재생목록, 플레이리스트)의 둘째 줄: "아티스트 · 길이". 모르는 것은 뺀다. */
-export function trackMeta(track: Pick<Track, "artist" | "durationSec">): string {
+/** 곡 줄(검색 결과, 아티스트 인기곡, 앨범·플레이리스트)의 둘째 줄: "아티스트 · 재생수 · 길이". 모르는 것은 빼고, 좁은 목록에서는 재생수를 생략한다. */
+export function trackMeta(
+  track: Pick<Track, "artist" | "durationSec" | "plays">,
+  options?: { showPlays?: boolean },
+): string {
   const duration = track.durationSec ? formatTime(track.durationSec * 1000) : "";
-  return track.artist && duration ? `${track.artist} · ${duration}` : track.artist || duration;
+  const plays = options?.showPlays !== false && track.plays ? track.plays : "";
+  return [track.artist, plays, duration].filter(Boolean).join(" · ");
 }
 
 /** 곡 묶음(현재 재생목록, 플레이리스트)의 요약: "12곡 · 48분", "30곡 · 1시간 52분". 길이를 아는 곡만 더하고, 하나도 모르면 곡 수만 말한다. */
