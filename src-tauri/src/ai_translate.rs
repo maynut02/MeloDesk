@@ -29,32 +29,118 @@ const MAX_MODEL_ID_CHARS: usize = 160;
 const MAX_REQUEST_ID_CHARS: usize = 128;
 const MAX_TITLE_CHARS: usize = 300;
 const MAX_LYRIC_LINES: usize = 600;
-const TRANSLATE_CHUNK_LINES: usize = 50;
+const TRANSLATE_CHUNK_LINES: usize = 80;
+const CONTEXT_TAIL_LINES: usize = 4;
+const MAX_GLOSSARY_ENTRIES: usize = 12;
+const REPAIR_CONTEXT_RADIUS: usize = 2;
+const MAX_REPAIR_BATCH_LINES: usize = 30;
 const MAX_LINE_CHARS: usize = 1_000;
 const MAX_TRANSLATION_CHARS: usize = 1_000;
+const MAX_TONE_CHARS: usize = 200;
 const MAX_FETCHED_MODELS: usize = 120;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(90);
 
-const SYSTEM_PROMPT: &str = "\
-You are a professional song lyric translator specializing in natural, poetic Korean (한국어) translations.\n\
-Translate the provided song lyrics line-by-line into natural Korean that preserves the song's emotion, nuance, and flow.\n\
-Rules:\n\
-1. Translate ONLY into natural Korean (한국어).\n\
-2. Return ONLY a valid JSON object with the exact structure: {\"translations\":[{\"i\":1,\"t\":\"...\"}, ...]}.\n\
-3. Include every input index `i` from 1 to N exactly once, in ascending order.\n\
-4. Keep each translation concise and natural as a single subtitle line with no newline characters.\n\
-5. If a line is already written purely in Korean, or is purely a non-lexical vocalization/interjection (e.g. \"Oh\", \"Ooh\", \"Yeah\", \"La la la\", \"Na na\", \"Hmm\") with no meaningful phrase to translate, set \"t\" to \"\".\n\
-6. Translate repeated chorus lines consistently throughout the song.\n\
-7. Output ONLY the JSON object without markdown fences, notes, or explanations.";
+fn style_instruction(style: TranslationStyle) -> &'static str {
+    match style {
+        TranslationStyle::Natural => {
+            "Translation Style (자연스러운 의역): Craft lyrical, natural, emotionally resonant Korean phrasing that captures subtext and rhythm instead of stiff literal translation, while staying true to the original meaning and imagery."
+        }
+        TranslationStyle::Faithful => {
+            "Translation Style (원문 충실): Stay close to the original wording, imagery, and nuance with minimal embellishment or omission, while keeping the Korean natural and grammatical."
+        }
+    }
+}
 
-const REPAIR_SYSTEM_PROMPT: &str = "\
-You are a professional song lyric translator translating missing lyric lines into natural Korean (한국어).\n\
-Return ONLY a valid JSON object: {\"translations\":[{\"i\":<index>,\"t\":\"...\"}, ...]}.\n\
-Use the exact index `i` from each input item. Keep each translation a single natural Korean line.\n\
-If a line is already purely Korean or purely a non-lexical vocalization (e.g. \"Oh\", \"Yeah\", \"La la la\"), set \"t\" to \"\".";
+fn speech_level_instruction(speech_level: SpeechLevel) -> &'static str {
+    match speech_level {
+        SpeechLevel::Auto => {
+            "Speech Level (자동 · 한 곡 한 말투 엄수): Before translating line 1, commit to STRICTLY ONE Korean speech level—either 반말(해체: ~해, ~어, ~아, ~야, ~거야, ~지) OR 해요체(~해요, ~어요, ~아요, ~예요, ~거예요)—and state it explicitly in \"tone\" (must include \"반말\" or \"해요체\").\n\
+- For Japanese lyrics: match the original register! If the Japanese lyrics use plain/casual form (だ, んだ, たい, ない, だよ, ぜ, ねぇ, じゃん) without polite です/ます, you MUST use consistent 반말 throughout (translate 〜んだ/〜のだ as ~거야/~어/~았어, NEVER ~거예요/~었어요). Use 해요체 ONLY when the Japanese lyrics themselves use polite です/ます or clearly address the listener politely.\n\
+- For English or other lyrics: default to consistent 반말 for pop/rock/indie/intimate lyrics unless the song is clearly polite/formal.\n\
+- CRITICAL: NEVER mix 반말 endings (~어, ~아, ~해, ~야, ~지, ~거야) and 해요체 endings (~요, ~거예요, ~었어요) across non-quoted lines in the same song!"
+        }
+        SpeechLevel::Casual => {
+            "Speech Level (반말 고정): Consistently use natural casual Korean (반말: ~해, ~어, ~아, ~야, ~지, ~거야) across the ENTIRE song. NEVER use 해요체 (~요, ~거예요, ~었어요) or 합니다체 (~습니다/ㅂ니다) on non-quoted lines."
+        }
+        SpeechLevel::Polite => {
+            "Speech Level (해요체 고정): Consistently use natural polite Korean (해요체: ~해요, ~어요, ~아요, ~예요, ~거예요, ~죠) across the ENTIRE song. NEVER use 반말 endings (~해, ~어, ~아, ~야, ~지, ~거야) on non-quoted lines."
+        }
+    }
+}
+
+fn build_system_prompt(options: AiTranslationOptions) -> String {
+    format!(
+        "\
+You are a professional song lyric translator specializing in natural, poetic Korean (한국어) subtitle translations.\n\
+Translate the provided song lyrics line-by-line into natural Korean that preserves the song's emotion, nuance, vocal layers, and flow.\n\
+{style}\n\
+{speech}\n\
+Rules:\n\
+1. Translate ONLY into natural Korean (한국어). NEVER copy original Japanese, Chinese, or English lyric phrases verbatim as the translation—even short lines (e.g. \"それでいい\" -> \"그걸로 됐어\", \"Somewhere in the noise\" -> \"소음 속 어딘가에서\") must be translated into Korean.\n\
+2. Return ONLY a valid JSON object with the exact structure: {{\"tone\":\"<short Korean note on voice, mood, and speech level>\",\"translations\":[{{\"i\":1,\"t\":\"...\"}}, ...]}}. Decide \"tone\" FIRST before translating line 1.\n\
+3. Include every requested input index `i` from the target Lines list exactly once, in ascending order. NEVER output read-only context or glossary lines.\n\
+4. Keep each translation concise and natural as a single subtitle line with no newline characters.\n\
+5. Parentheses & Backing Vocals (CRITICAL): Preserve parentheses/brackets ((...), [...], 「...」, 『...』) and ALWAYS translate meaningful phrases inside them.\n\
+   - Whole-line parenthetical: \"(Starts right now)\" -> \"(바로 지금 시작돼)\"\n\
+   - Main + backing/counter vocal on one line: \"As I'd like them to be (Last time)\" -> \"내가 바라는 대로 (마지막으로)\"\n\
+   - Cross-line parenthetical counter-melody:\n\
+     \"Just as startings and endings (Meeting you for the)\" -> \"시작과 끝이 그렇듯 (너를 만나는)\"\n\
+     \"Never quite complete (First time)\" -> \"결코 완전히 채워지지 않아 (처음으로)\"\n\
+   - ONLY omit a parenthetical if its ENTIRE inner text is a pure non-lexical vocalization (e.g. \"(Ooh)\", \"(Yeah)\", \"(Ah-ah)\"). Any meaningful phrase (e.g. \"(Last time)\", \"(First time)\", \"(Yeah I know now)\", \"(Where I'll go now)\", \"(I-I'm)\") MUST be translated inside matching parentheses.\n\
+6. Enjambment (Cross-Line Sentences): Read surrounding lines together before translating. When one sentence or parenthetical phrase spans multiple lines, translate the full thought naturally and map each clause cleanly to its corresponding line—do not prematurely cut off meaning or duplicate clauses across lines.\n\
+7. Intentional Repetition: Preserve deliberate lyric repetitions (e.g. \"Imply, imply, imply (Where I'll go now)\" -> \"뜻하는 대로, 뜻하는 대로, 뜻하는 대로 (이제 어디로 갈지)\") instead of dropping repeated words.\n\
+8. Pure Korean / Non-Lexical Lines: If an ENTIRE line is already purely Korean, a structural section tag (e.g. \"[Chorus]\", \"[Verse 1]\"), or purely a non-lexical vocalization (e.g. \"Oh\", \"Ooh\", \"Ah-ah\", \"Yeah\", \"La la la\", \"Hmm\") with no meaningful phrase, set \"t\" to \"\".\n\
+9. Translate repeated chorus and hook lines identically throughout the song (and follow any recurring-line glossary if provided).\n\
+10. Output ONLY the raw JSON object without markdown fences, notes, or explanations.",
+        style = style_instruction(options.style),
+        speech = speech_level_instruction(options.speech_level),
+    )
+}
+
+fn build_repair_system_prompt(options: AiTranslationOptions) -> String {
+    format!(
+        "\
+You are a professional song lyric translator fixing specific missing or defective Korean (한국어) lyric translations.\n\
+{style}\n\
+{speech}\n\
+Rules:\n\
+1. Return ONLY a valid JSON object: {{\"translations\":[{{\"i\":<index>,\"t\":\"...\"}}, ...]}}.\n\
+2. Include ONLY the exact target indices `i` listed in `Targets`. Use `Context` lines strictly for surrounding meaning, enjambment, and tone—do NOT include context-only indices in the output.\n\
+3. Pay close attention to each item's `issue`:\n\
+   - `dropped_parenthetical`: The source has a meaningful parenthetical backing vocal/response (e.g. `main (Last time)`). Translate BOTH the main line AND the phrase inside parentheses, keeping the matching parentheses.\n\
+   - `untranslated`: The previous output left foreign lyrics untranslated. Translate the line completely into natural Korean (containing Hangul); NEVER copy the source text verbatim (e.g. \"それでいい\" -> \"그걸로 됐어\", \"Somewhere in the noise\" -> \"소음 속 어딘가에서\").\n\
+   - `speech_level_casual`: Rewrite ONLY the ending/register of `previous` into natural casual Korean 반말 (~어, ~아, ~해, ~야, ~거야, ~지) while preserving the meaning and any parentheses. NEVER end with ~요 or ~니다.\n\
+   - `speech_level_polite`: Rewrite ONLY the ending/register of `previous` into natural polite Korean 해요체 (~어요, ~아요, ~해요, ~예요, ~거예요, ~죠) while preserving the meaning and any parentheses.\n\
+   - `empty` or `missing`: Provide a complete, natural single-line Korean translation (set \"\" ONLY if the entire line is already purely Korean, a section tag, or a pure non-lexical vocalization like \"Ah-ah\").\n\
+4. Keep each translation a single natural Korean subtitle line with no newline characters, matching the song's established tone.\n\
+5. Output ONLY raw JSON without markdown fences or commentary.",
+        style = style_instruction(options.style),
+        speech = speech_level_instruction(options.speech_level),
+    )
+}
+
+fn build_polish_system_prompt(options: AiTranslationOptions) -> String {
+    format!(
+        "\
+You are a senior Korean (한국어) song lyric editor performing a Stage-2 polish pass on draft lyric translations.\n\
+You will receive each line's original lyric (`src`) and its Stage-1 Korean translation (`draft`).\n\
+{style}\n\
+{speech}\n\
+Editing Priorities:\n\
+1. Refine stiff, awkward, or overly literal Korean into smooth, natural, emotionally resonant lyrics while preserving the exact meaning of `src`.\n\
+2. Unify speaker voice and speech level consistently across all lines—eliminate any accidental mixing of 반말 and 해요체.\n\
+3. Smooth cross-line enjambment so multi-line sentences and counter-vocals flow naturally from one line to the next.\n\
+4. STRICTLY preserve every meaningful parenthetical backing vocal/response (`(...)`, `[...]`, `「...」`) and intentional repetition from `src`. Never strip outer parentheses or omit meaningful parenthetical phrases.\n\
+5. Ensure repeated chorus/hook lines use the exact same polished Korean wording.\n\
+6. Keep pure Korean lines, section tags, and pure non-lexical vocalizations as \"\".\n\
+7. Return ONLY a valid JSON object: {{\"tone\":\"<refined tone note>\",\"translations\":[{{\"i\":<index>,\"t\":\"...\"}}, ...]}} containing every requested index `i` in ascending order, with no newline characters, markdown fences, or explanations.",
+        style = style_instruction(options.style),
+        speech = speech_level_instruction(options.speech_level),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -75,59 +161,6 @@ impl AiProvider {
             "gemini" => Some(Self::Gemini),
             "custom" => Some(Self::Custom),
             _ => None,
-        }
-    }
-
-    pub fn curated_models(self) -> Vec<AiModelOption> {
-        match self {
-            Self::Openai => vec![
-                AiModelOption::recommended("gpt-4.1-mini", "GPT-4.1 mini"),
-                AiModelOption::standard("gpt-4.1", "GPT-4.1"),
-                AiModelOption::standard("gpt-5-mini", "GPT-5 mini"),
-                AiModelOption::standard("gpt-4o-mini", "GPT-4o mini"),
-            ],
-            Self::Anthropic => vec![
-                AiModelOption::recommended("claude-sonnet-4-5", "Claude Sonnet 4.5"),
-                AiModelOption::standard("claude-haiku-4-5", "Claude Haiku 4.5"),
-                AiModelOption::standard("claude-opus-4-5", "Claude Opus 4.5"),
-            ],
-            Self::Gemini => vec![
-                AiModelOption::recommended("gemini-2.5-flash", "Gemini 2.5 Flash"),
-                AiModelOption::standard("gemini-2.5-pro", "Gemini 2.5 Pro"),
-                AiModelOption::standard("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite"),
-            ],
-            Self::Custom => Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AiModelOption {
-    pub id: String,
-    pub label: String,
-    #[serde(skip_serializing_if = "is_false", default)]
-    pub recommended: bool,
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-impl AiModelOption {
-    fn recommended(id: &str, label: &str) -> Self {
-        Self {
-            id: id.to_string(),
-            label: label.to_string(),
-            recommended: true,
-        }
-    }
-
-    fn standard(id: &str, label: &str) -> Self {
-        Self {
-            id: id.to_string(),
-            label: label.to_string(),
-            recommended: false,
         }
     }
 }
@@ -172,6 +205,43 @@ impl StoredProviderConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranslationStyle {
+    #[default]
+    Natural,
+    Faithful,
+}
+
+impl TranslationStyle {
+    fn primary_temperature(self) -> f64 {
+        match self {
+            Self::Natural => 0.35,
+            Self::Faithful => 0.25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeechLevel {
+    #[default]
+    Auto,
+    Casual,
+    Polite,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTranslationOptions {
+    #[serde(default)]
+    pub style: TranslationStyle,
+    #[serde(default)]
+    pub speech_level: SpeechLevel,
+    #[serde(default)]
+    pub polish: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedAiConfig {
@@ -181,12 +251,15 @@ struct PersistedAiConfig {
     selected_provider: Option<AiProvider>,
     #[serde(default)]
     selected_model: Option<String>,
+    #[serde(default)]
+    options: AiTranslationOptions,
 }
 
 impl PersistedAiConfig {
     fn is_empty(&self) -> bool {
         self.selected_provider.is_none()
             && self.selected_model.is_none()
+            && self.options == AiTranslationOptions::default()
             && self.providers.values().all(StoredProviderConfig::is_empty)
     }
 
@@ -214,7 +287,6 @@ pub struct AiProviderSummary {
     pub key_hint: Option<String>,
     pub base_url: Option<String>,
     pub custom_model: Option<String>,
-    pub curated_models: Vec<AiModelOption>,
     pub fetched_models: Vec<String>,
 }
 
@@ -224,6 +296,7 @@ pub struct AiConfigSummary {
     pub providers: Vec<AiProviderSummary>,
     pub selected_provider: Option<AiProvider>,
     pub selected_model: Option<String>,
+    pub options: AiTranslationOptions,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -244,6 +317,9 @@ pub struct SaveAiProviderInput {
     pub select_as_default: bool,
     #[serde(default)]
     pub active_model: Option<String>,
+    /// Optional model list fetched during connection test before saving.
+    #[serde(default)]
+    pub fetched_models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -278,6 +354,8 @@ pub struct TranslateLyricsInput {
     pub lines: Vec<String>,
     #[serde(default)]
     pub request_id: Option<String>,
+    #[serde(default)]
+    pub options: Option<AiTranslationOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -383,6 +461,24 @@ impl AiTranslateManager {
             }
         };
 
+        let validated_fetched_models = input.fetched_models.map(|models| {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for raw in models {
+                let normalized = normalize_model_id(input.provider, raw.trim());
+                if normalized.is_empty() || validate_model_id(&normalized).is_err() {
+                    continue;
+                }
+                if seen.insert(normalized.clone()) {
+                    out.push(normalized);
+                    if out.len() >= MAX_FETCHED_MODELS {
+                        break;
+                    }
+                }
+            }
+            out
+        });
+
         let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = self
             .config
@@ -392,6 +488,7 @@ impl AiTranslateManager {
 
         let entry = next.providers.entry(input.provider).or_default();
         let mut credentials_changed = false;
+        let mut base_url_changed = false;
         if let Some(new_key) = validated_key {
             if entry.api_key != new_key {
                 entry.api_key = new_key;
@@ -402,32 +499,35 @@ impl AiTranslateManager {
             if entry.base_url != new_base_url {
                 entry.base_url = new_base_url;
                 credentials_changed = true;
+                base_url_changed = true;
             }
         }
         if let Some(new_custom_model) = validated_custom_model {
             entry.custom_model = new_custom_model;
         }
-        if credentials_changed && !entry.is_configured(input.provider) {
+
+        let entry_configured = entry.is_configured(input.provider);
+        if credentials_changed && !entry_configured {
+            entry.fetched_models.clear();
+        } else if let Some(models) = validated_fetched_models {
+            if entry_configured {
+                entry.fetched_models = models;
+            }
+        } else if base_url_changed {
             entry.fetched_models.clear();
         }
 
-        let entry_configured = entry.is_configured(input.provider);
         let entry_fallback_model = validated_active_model
             .or_else(|| entry.custom_model.clone())
-            .or_else(|| {
-                input
-                    .provider
-                    .curated_models()
-                    .into_iter()
-                    .next()
-                    .map(|m| m.id)
-            })
             .or_else(|| entry.fetched_models.first().cloned());
 
         if entry_configured && (input.select_as_default || next.selected_provider.is_none()) {
+            let switching_provider = next.selected_provider != Some(input.provider);
             next.selected_provider = Some(input.provider);
             if let Some(model) = entry_fallback_model {
                 next.selected_model = Some(model);
+            } else if switching_provider {
+                next.selected_model = None;
             }
         } else if entry_configured
             && next.selected_provider == Some(input.provider)
@@ -474,6 +574,20 @@ impl AiTranslateManager {
 
         next.selected_provider = Some(provider);
         next.selected_model = Some(normalized);
+        save_persisted_ai_config_locked(&self.data_dir, &next)?;
+        let summary = build_summary(&next);
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(summary)
+    }
+
+    pub fn set_options(&self, options: AiTranslationOptions) -> AppResult<AiConfigSummary> {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        next.options = options;
         save_persisted_ai_config_locked(&self.data_dir, &next)?;
         let summary = build_summary(&next);
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
@@ -527,6 +641,14 @@ impl AiTranslateManager {
                 .clone();
             if let Some(entry) = next.providers.get_mut(&input.provider) {
                 entry.fetched_models = models.clone();
+                if next.selected_provider == Some(input.provider)
+                    && next
+                        .selected_model
+                        .as_deref()
+                        .is_none_or(|m| m.trim().is_empty())
+                {
+                    next.selected_model = entry.fetched_models.first().cloned();
+                }
                 let _ = save_persisted_ai_config_locked(&self.data_dir, &next);
                 *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
             }
@@ -608,6 +730,13 @@ impl AiTranslateManager {
             (None, None)
         };
 
+        let options = input.options.unwrap_or_else(|| {
+            self.config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .options
+        });
+
         let endpoint = AiEndpoint {
             http: &self.http,
             provider: input.provider,
@@ -615,7 +744,7 @@ impl AiTranslateManager {
             api_key: &api_key,
             model: &model,
         };
-        let work = translate_full_song(&endpoint, &title, &artist, &lines);
+        let work = translate_full_song(&endpoint, &title, &artist, &lines, options);
 
         let translations = match cancel_rx {
             Some(rx) => {
@@ -740,7 +869,6 @@ fn build_summary(config: &PersistedAiConfig) -> AiConfigSummary {
                 key_hint,
                 base_url,
                 custom_model,
-                curated_models: provider.curated_models(),
                 fetched_models,
             }
         })
@@ -750,6 +878,7 @@ fn build_summary(config: &PersistedAiConfig) -> AiConfigSummary {
         providers,
         selected_provider: config.selected_provider,
         selected_model: config.selected_model.clone(),
+        options: config.options,
     }
 }
 
@@ -937,7 +1066,7 @@ fn supports_temperature(provider: AiProvider, model: &str) -> bool {
 }
 
 fn anthropic_max_tokens(line_count: usize) -> u32 {
-    let estimated = (line_count as u32).saturating_mul(55).saturating_add(512);
+    let estimated = (line_count as u32).saturating_mul(65).saturating_add(768);
     estimated.clamp(2048, 8192)
 }
 
@@ -964,13 +1093,552 @@ fn is_hangul_char(ch: char) -> bool {
     )
 }
 
-fn build_user_prompt(title: &str, artist: &str, items: &[(usize, &str)]) -> String {
+fn is_cjk_or_kana_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+    )
+}
+
+fn bracket_close_for(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '（' => Some('）'),
+        '[' => Some(']'),
+        '「' => Some('」'),
+        '『' => Some('』'),
+        _ => None,
+    }
+}
+
+fn is_structural_tag(inner: &str) -> bool {
+    let norm: String = inner
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c == '-' || c == '_' || c == ':' { ' ' } else { c })
+        .collect();
+    let trimmed = norm.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "x2" | "x3" | "x4" | "2x" | "3x" | "4x" | "간주" | "전주" | "후주"
+    ) {
+        return true;
+    }
+    let keywords = [
+        "verse",
+        "chorus",
+        "pre chorus",
+        "post chorus",
+        "bridge",
+        "intro",
+        "outro",
+        "hook",
+        "interlude",
+        "instrumental",
+        "solo",
+        "guitar solo",
+        "piano solo",
+        "refrain",
+        "coda",
+        "break",
+        "breakdown",
+        "drop",
+        "rap",
+        "spoken",
+    ];
+    for kw in keywords {
+        if let Some(rest) = trimmed.strip_prefix(kw) {
+            let tail = rest.trim();
+            if tail.is_empty()
+                || tail
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c.is_whitespace() || c == '#' || c == 'x')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_pure_non_lexical_vocalization(text: &str) -> bool {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_alphabetic() || ch == '\'' || ch == 'ー' {
+            for lc in ch.to_lowercase() {
+                current.push(lc);
+            }
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return false;
+    }
+    tokens.iter().all(|tok| {
+        matches!(
+            tok.as_str(),
+            "o" | "oh"
+                | "ooh"
+                | "oooh"
+                | "ooo"
+                | "ohh"
+                | "ah"
+                | "aah"
+                | "aaah"
+                | "ahh"
+                | "ha"
+                | "hah"
+                | "haha"
+                | "hahaha"
+                | "he"
+                | "hey"
+                | "eh"
+                | "uh"
+                | "uhh"
+                | "um"
+                | "mm"
+                | "mmm"
+                | "hm"
+                | "hmm"
+                | "hmmm"
+                | "yeah"
+                | "yea"
+                | "ya"
+                | "yah"
+                | "yeh"
+                | "yo"
+                | "woah"
+                | "whoa"
+                | "wo"
+                | "woo"
+                | "wooo"
+                | "la"
+                | "lala"
+                | "lalala"
+                | "na"
+                | "nana"
+                | "nanana"
+                | "da"
+                | "dada"
+                | "dadada"
+                | "du"
+                | "ba"
+                | "pa"
+                | "ra"
+                | "sha"
+                | "do"
+                | "doo"
+                | "ay"
+                | "ayy"
+                | "ayyy"
+                | "ee"
+                | "ow"
+                | "aw"
+                | "aww"
+                | "hu"
+                | "huh"
+                | "おー"
+                | "あー"
+                | "らら"
+                | "ららら"
+                | "ララ"
+                | "ラララ"
+                | "なー"
+                | "うー"
+                | "ふー"
+                | "えー"
+        )
+    })
+}
+
+fn matching_outer_bracket(text: &str) -> Option<(char, char)> {
+    let trimmed = text.trim();
+    let mut chars = trimmed.char_indices();
+    let (_, first) = chars.next()?;
+    let close = bracket_close_for(first)?;
+    let last = trimmed.chars().last()?;
+    if last != close {
+        return None;
+    }
+    let mut depth = 0usize;
+    let total_bytes = trimmed.len();
+    for (byte_idx, ch) in trimmed.char_indices() {
+        if ch == first {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            let at_end = byte_idx + ch.len_utf8() == total_bytes;
+            if depth == 0 && !at_end {
+                return None;
+            }
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let inner = &trimmed[first.len_utf8()..trimmed.len() - close.len_utf8()];
+    if is_structural_tag(inner) {
+        return None;
+    }
+    Some((first, close))
+}
+
+fn is_non_translatable_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    if is_purely_korean_or_blank(trimmed) {
+        return true;
+    }
+    if !trimmed.chars().any(char::is_alphabetic) {
+        return true;
+    }
+    if is_pure_non_lexical_vocalization(trimmed) {
+        return true;
+    }
+    if let Some(first) = trimmed.chars().next() {
+        if let Some(close) = bracket_close_for(first) {
+            if trimmed.ends_with(close) && trimmed.len() > first.len_utf8() + close.len_utf8() {
+                let inner = &trimmed[first.len_utf8()..trimmed.len() - close.len_utf8()];
+                if is_structural_tag(inner) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn restore_outer_brackets(source: &str, translation: &str) -> String {
+    let trimmed = translation.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some((open, close)) = matching_outer_bracket(source) else {
+        return trimmed.to_string();
+    };
+    if matching_outer_bracket(trimmed).is_some() {
+        return trimmed.to_string();
+    }
+    let inner = trimmed
+        .strip_prefix(open)
+        .unwrap_or(trimmed)
+        .strip_suffix(close)
+        .unwrap_or(trimmed)
+        .trim();
+    if inner.is_empty() {
+        return String::new();
+    }
+    clamp_chars(&format!("{open}{inner}{close}"), MAX_TRANSLATION_CHARS)
+}
+
+fn extract_bracketed_segments(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut current_pair: Option<(char, char, usize, usize)> = None;
+    for (byte_idx, ch) in text.char_indices() {
+        if let Some((open, close, start_inner, mut depth)) = current_pair {
+            if ch == open {
+                depth += 1;
+                current_pair = Some((open, close, start_inner, depth));
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(&text[start_inner..byte_idx]);
+                    current_pair = None;
+                } else {
+                    current_pair = Some((open, close, start_inner, depth));
+                }
+            }
+        } else if let Some(close) = bracket_close_for(ch) {
+            if matches!(ch, '(' | '（' | '[') {
+                current_pair = Some((ch, close, byte_idx + ch.len_utf8(), 1));
+            }
+        }
+    }
+    out
+}
+
+fn has_meaningful_parenthetical(source: &str) -> bool {
+    if matching_outer_bracket(source).is_some() {
+        return false;
+    }
+    extract_bracketed_segments(source)
+        .into_iter()
+        .any(|seg| !is_structural_tag(seg) && !is_non_translatable_line(seg))
+}
+
+fn contains_any_bracket(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '(' | ')' | '（' | '）' | '[' | ']' | '「' | '」' | '『' | '』'))
+}
+
+fn is_untranslated_foreign_line(source: &str, translation: &str) -> bool {
+    let tr = translation.trim();
+    if tr.is_empty() || tr.chars().any(is_hangul_char) || is_non_translatable_line(source) {
+        return false;
+    }
+    let mut cjk_kana = 0usize;
+    let mut other_alpha = 0usize;
+    for ch in source.chars() {
+        if is_hangul_char(ch) {
+            continue;
+        }
+        if is_cjk_or_kana_char(ch) {
+            cjk_kana += 1;
+        } else if ch.is_alphabetic() {
+            other_alpha += 1;
+        }
+    }
+    if cjk_kana >= 2 {
+        return true;
+    }
+    other_alpha >= 12 && source.split_whitespace().count() >= 3
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedSpeechLevel {
+    Casual,
+    Polite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairReason {
+    Missing,
+    Empty,
+    DroppedParenthetical,
+    Untranslated,
+    SpeechLevelMismatch(DetectedSpeechLevel),
+}
+
+impl RepairReason {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Empty => "empty",
+            Self::DroppedParenthetical => "dropped_parenthetical",
+            Self::Untranslated => "untranslated",
+            Self::SpeechLevelMismatch(DetectedSpeechLevel::Casual) => "speech_level_casual",
+            Self::SpeechLevelMismatch(DetectedSpeechLevel::Polite) => "speech_level_polite",
+        }
+    }
+}
+
+fn hangul_jongseong(ch: char) -> Option<u32> {
+    let cp = ch as u32;
+    if (0xAC00..=0xD7A3).contains(&cp) {
+        Some((cp - 0xAC00) % 28)
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_parenthetical(text: &str) -> &str {
+    let trimmed = text.trim();
+    for (open, close) in [('(', ')'), ('（', '）'), ('[', ']')] {
+        if let Some(without_close) = trimmed.strip_suffix(close) {
+            if let Some(open_pos) = without_close.rfind(open) {
+                let prefix = without_close[..open_pos].trim();
+                if !prefix.is_empty() {
+                    return prefix;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+fn detect_korean_speech_level(translation: &str) -> Option<DetectedSpeechLevel> {
+    let main = strip_trailing_parenthetical(translation);
+    // Skip lines that are quoted dialogue ("..." / 「...」), which may legitimately differ in register.
+    let trimmed = main.trim();
+    if trimmed.starts_with('"')
+        || trimmed.starts_with('“')
+        || trimmed.starts_with('「')
+        || trimmed.starts_with('『')
+        || trimmed.contains("\"라며")
+        || trimmed.contains("”라며")
+        || trimmed.contains("」라며")
+    {
+        return None;
+    }
+
+    let cleaned = trimmed.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | ',' | '!' | '?' | '…' | '~' | '·' | '"' | '\'' | '”' | '’' | ')' | '）' | ']' | '」' | '』'
+            )
+    });
+    let last_word = cleaned.split_whitespace().last()?;
+    let chars: Vec<char> = last_word.chars().collect();
+    if chars.len() < 2 {
+        return None;
+    }
+
+    // 1. Polite / deferential endings (해요체 · 합쇼체)
+    if last_word.ends_with("습니다") || last_word.ends_with("습니까") {
+        return Some(DetectedSpeechLevel::Polite);
+    }
+    if (last_word.ends_with("니다") || last_word.ends_with("니까")) && chars.len() >= 3 {
+        let stem_ch = chars[chars.len() - 3];
+        if hangul_jongseong(stem_ch) == Some(17) {
+            // ㅂ-batchim + 니다/니까 (합니다, 입니다, 됩니다, 갑니다, ...)
+            return Some(DetectedSpeechLevel::Polite);
+        }
+    }
+    let polite_suffixes = [
+        "어요", "아요", "여요", "해요", "예요", "에요", "네요", "군요", "세요", "셔요", "죠",
+        "나요", "까요", "래요", "대요", "게요", "데요", "걸요", "고요", "구요", "지요", "마요",
+        "줘요", "봐요", "와요", "돼요", "워요", "려요", "져요", "쳐요", "펴요", "켜요", "며요",
+        "어가요", "아가요", "나가요", "돌아가요", "지나가요", "보여요", "들려요", "울려요",
+        "잖아요", "거든요", "니까요", "서요",
+    ];
+    if polite_suffixes.iter().any(|s| last_word.ends_with(s)) {
+        return Some(DetectedSpeechLevel::Polite);
+    }
+
+    // 2. Unambiguous casual endings (반말/해체)
+    if let Some(&last_ch) = chars.last() {
+        let prev_ch = chars[chars.len() - 2];
+        // Past/future/있-stem with ㅆ batchim (jongseong == 20) + 반말 어미 (어, 지, 네, 니, 구나)
+        if hangul_jongseong(prev_ch) == Some(20)
+            && matches!(last_ch, '어' | '지' | '네' | '니')
+        {
+            return Some(DetectedSpeechLevel::Casual);
+        }
+        // ㄹ batchim (jongseong == 8) + 게/래/까 (할게, 갈래, 될까, 걸까)
+        if hangul_jongseong(prev_ch) == Some(8) && matches!(last_ch, '게' | '래' | '까') {
+            return Some(DetectedSpeechLevel::Casual);
+        }
+    }
+    let casual_suffixes = [
+        "거야", "이야", "뿐이야", "잖아", "거든", "싶어", "같아", "있어", "없어", "몰라", "알아",
+        "좋아", "싫어", "않아", "못해", "안돼", "줄게", "할게", "갈게", "볼게", "올게", "없지",
+        "않지", "구나", "는걸", "은걸", "던걸", "러워", "스러워", "그리워", "아쉬워", "외로워",
+        "무서워", "어지러워", "어가", "아가", "어와", "아와", "어줘", "아줘", "해줘", "어봐",
+        "아봐", "해봐", "어져", "아져", "해져", "어내", "아내", "해내", "할래", "갈래", "올래",
+        "볼래", "을래", "거니", "하니", "되니", "있니", "없니",
+    ];
+    if casual_suffixes.iter().any(|s| last_word.ends_with(s)) {
+        return Some(DetectedSpeechLevel::Casual);
+    }
+
+    None
+}
+
+fn japanese_source_is_pure_plain(lines: &[String]) -> bool {
+    let mut kana_count = 0usize;
+    let polite_markers = [
+        "です",
+        "ます",
+        "でした",
+        "ました",
+        "ません",
+        "ましょう",
+        "でしょう",
+        "ください",
+        "下さい",
+    ];
+    for line in lines {
+        for ch in line.chars() {
+            if matches!(ch as u32, 0x3040..=0x30FF | 0x31F0..=0x31FF) {
+                kana_count += 1;
+            }
+        }
+        if polite_markers.iter().any(|m| line.contains(m)) {
+            return false;
+        }
+    }
+    kana_count >= 10
+}
+
+fn resolve_target_speech_level(
+    speech_level: SpeechLevel,
+    lines: &[String],
+    mapped: &[Option<String>],
+) -> Option<DetectedSpeechLevel> {
+    match speech_level {
+        SpeechLevel::Casual => Some(DetectedSpeechLevel::Casual),
+        SpeechLevel::Polite => Some(DetectedSpeechLevel::Polite),
+        SpeechLevel::Auto => {
+            let mut casual = 0usize;
+            let mut polite = 0usize;
+            for tr in mapped.iter().flatten() {
+                match detect_korean_speech_level(tr) {
+                    Some(DetectedSpeechLevel::Casual) => casual += 1,
+                    Some(DetectedSpeechLevel::Polite) => polite += 1,
+                    None => {}
+                }
+            }
+            if casual > 0 && polite > 0 {
+                if japanese_source_is_pure_plain(lines) {
+                    Some(DetectedSpeechLevel::Casual)
+                } else if polite > casual {
+                    Some(DetectedSpeechLevel::Polite)
+                } else {
+                    Some(DetectedSpeechLevel::Casual)
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn detect_repair_reason(source: &str, translation: Option<&str>) -> Option<RepairReason> {
+    match translation {
+        None => {
+            if is_purely_korean_or_blank(source) {
+                None
+            } else {
+                Some(RepairReason::Missing)
+            }
+        }
+        Some(tr) => {
+            let trimmed = tr.trim();
+            if trimmed.is_empty() {
+                if is_non_translatable_line(source) {
+                    None
+                } else {
+                    Some(RepairReason::Empty)
+                }
+            } else if has_meaningful_parenthetical(source) && !contains_any_bracket(trimmed) {
+                Some(RepairReason::DroppedParenthetical)
+            } else if is_untranslated_foreign_line(source, trimmed) {
+                Some(RepairReason::Untranslated)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ChunkCarryover {
+    tone: Option<String>,
+    tail: Vec<(usize, String, String)>,
+    glossary: Vec<(String, String)>,
+}
+
+fn build_user_prompt(
+    title: &str,
+    artist: &str,
+    items: &[(usize, &str)],
+    carryover: Option<&ChunkCarryover>,
+) -> String {
     let payload: Vec<Value> = items
         .iter()
         .map(|&(idx, text)| json!({ "i": idx, "text": text }))
         .collect();
     let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "[]".to_string());
-    let mut prompt = String::with_capacity(serialized.len() + 160);
+    let mut prompt = String::with_capacity(serialized.len() + 320);
     if !title.is_empty() {
         prompt.push_str("Song Title: ");
         prompt.push_str(title);
@@ -982,7 +1650,171 @@ fn build_user_prompt(title: &str, artist: &str, items: &[(usize, &str)]) -> Stri
         prompt.push('\n');
     }
     prompt.push_str("Target Language: Korean (한국어)\n");
+    if let Some(ctx) = carryover {
+        if let Some(tone) = ctx.tone.as_deref().filter(|s| !s.is_empty()) {
+            prompt.push_str("Established Tone (keep strictly consistent): ");
+            prompt.push_str(tone);
+            prompt.push('\n');
+        }
+        if !ctx.glossary.is_empty() {
+            let gloss: Vec<Value> = ctx
+                .glossary
+                .iter()
+                .map(|(src, ko)| json!({ "src": src, "ko": ko }))
+                .collect();
+            if let Ok(s) = serde_json::to_string(&gloss) {
+                prompt.push_str("Recurring Lines Already Translated (reuse identically):\n");
+                prompt.push_str(&s);
+                prompt.push('\n');
+            }
+        }
+        if !ctx.tail.is_empty() {
+            let prev: Vec<Value> = ctx
+                .tail
+                .iter()
+                .map(|(idx, src, ko)| json!({ "i": idx, "src": src, "ko": ko }))
+                .collect();
+            if let Ok(s) = serde_json::to_string(&prev) {
+                prompt.push_str("Previous Lines (READ-ONLY context for continuity; DO NOT output these indices):\n");
+                prompt.push_str(&s);
+                prompt.push('\n');
+            }
+        }
+    }
     prompt.push_str(&format!("Lines ({} items):\n", items.len()));
+    prompt.push_str(&serialized);
+    prompt
+}
+
+fn build_repair_prompt(
+    title: &str,
+    artist: &str,
+    lines: &[String],
+    mapped: &[Option<String>],
+    tone: Option<&str>,
+    targets: &[(usize, RepairReason)],
+) -> String {
+    let mut context_indices: BTreeMap<usize, ()> = BTreeMap::new();
+    let target_set: HashSet<usize> = targets.iter().map(|&(idx, _)| idx).collect();
+    for &(idx, _) in targets {
+        let start = idx.saturating_sub(REPAIR_CONTEXT_RADIUS);
+        let end = (idx + REPAIR_CONTEXT_RADIUS).min(lines.len().saturating_sub(1));
+        for (offset, line) in lines[start..=end].iter().enumerate() {
+            let c = start + offset;
+            if !target_set.contains(&c) && !line.trim().is_empty() {
+                context_indices.insert(c, ());
+            }
+        }
+    }
+
+    let mut prompt = String::with_capacity(512);
+    if !title.is_empty() {
+        prompt.push_str("Song Title: ");
+        prompt.push_str(title);
+        prompt.push('\n');
+    }
+    if !artist.is_empty() {
+        prompt.push_str("Artist: ");
+        prompt.push_str(artist);
+        prompt.push('\n');
+    }
+    if let Some(t) = tone.filter(|s| !s.is_empty()) {
+        prompt.push_str("Established Tone: ");
+        prompt.push_str(t);
+        prompt.push('\n');
+    }
+    if !context_indices.is_empty() {
+        let ctx_payload: Vec<Value> = context_indices
+            .keys()
+            .map(|&c| {
+                json!({
+                    "i": c + 1,
+                    "src": lines[c],
+                    "ko": mapped[c].as_deref().unwrap_or("")
+                })
+            })
+            .collect();
+        if let Ok(s) = serde_json::to_string(&ctx_payload) {
+            prompt.push_str("Context (READ-ONLY surrounding lines; DO NOT include in output):\n");
+            prompt.push_str(&s);
+            prompt.push('\n');
+        }
+    }
+    let target_payload: Vec<Value> = targets
+        .iter()
+        .map(|&(idx, reason)| {
+            let previous = match reason {
+                RepairReason::Untranslated => "",
+                _ => mapped[idx].as_deref().unwrap_or(""),
+            };
+            json!({
+                "i": idx + 1,
+                "text": lines[idx],
+                "issue": reason.tag(),
+                "previous": previous
+            })
+        })
+        .collect();
+    let serialized = serde_json::to_string(&target_payload).unwrap_or_else(|_| "[]".to_string());
+    prompt.push_str(&format!("Targets ({} items):\n", targets.len()));
+    prompt.push_str(&serialized);
+    prompt
+}
+
+fn build_polish_prompt(
+    title: &str,
+    artist: &str,
+    items: &[(usize, &str, &str)],
+    carryover: Option<&ChunkCarryover>,
+) -> String {
+    let payload: Vec<Value> = items
+        .iter()
+        .map(|&(idx, src, draft)| json!({ "i": idx, "src": src, "draft": draft }))
+        .collect();
+    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "[]".to_string());
+    let mut prompt = String::with_capacity(serialized.len() + 320);
+    if !title.is_empty() {
+        prompt.push_str("Song Title: ");
+        prompt.push_str(title);
+        prompt.push('\n');
+    }
+    if !artist.is_empty() {
+        prompt.push_str("Artist: ");
+        prompt.push_str(artist);
+        prompt.push('\n');
+    }
+    if let Some(ctx) = carryover {
+        if let Some(tone) = ctx.tone.as_deref().filter(|s| !s.is_empty()) {
+            prompt.push_str("Established Tone: ");
+            prompt.push_str(tone);
+            prompt.push('\n');
+        }
+        if !ctx.glossary.is_empty() {
+            let gloss: Vec<Value> = ctx
+                .glossary
+                .iter()
+                .map(|(src, ko)| json!({ "src": src, "ko": ko }))
+                .collect();
+            if let Ok(s) = serde_json::to_string(&gloss) {
+                prompt.push_str("Recurring Lines Already Polished (keep identical):\n");
+                prompt.push_str(&s);
+                prompt.push('\n');
+            }
+        }
+        if !ctx.tail.is_empty() {
+            let prev: Vec<Value> = ctx
+                .tail
+                .iter()
+                .map(|(idx, src, ko)| json!({ "i": idx, "src": src, "ko": ko }))
+                .collect();
+            if let Ok(s) = serde_json::to_string(&prev) {
+                prompt.push_str("Previous Polished Lines (READ-ONLY context; DO NOT output these indices):\n");
+                prompt.push_str(&s);
+                prompt.push('\n');
+            }
+        }
+    }
+    prompt.push_str(&format!("Lines to polish ({} items):\n", items.len()));
     prompt.push_str(&serialized);
     prompt
 }
@@ -1266,15 +2098,138 @@ struct AiEndpoint<'a> {
     model: &'a str,
 }
 
+fn build_carryover(
+    lines: &[String],
+    mapped: &[Option<String>],
+    tone: Option<&str>,
+    prev_end: usize,
+    next_chunk: &[String],
+) -> Option<ChunkCarryover> {
+    if prev_end == 0 && tone.is_none() {
+        return None;
+    }
+
+    let mut tail = Vec::new();
+    for idx in (0..prev_end).rev() {
+        let src = lines[idx].trim();
+        if src.is_empty() {
+            continue;
+        }
+        let ko = mapped[idx].as_deref().unwrap_or("").trim();
+        tail.push((idx + 1, src.to_string(), ko.to_string()));
+        if tail.len() >= CONTEXT_TAIL_LINES {
+            break;
+        }
+    }
+    tail.reverse();
+
+    let next_set: HashSet<&str> = next_chunk
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut seen_src = HashSet::new();
+    let mut glossary = Vec::new();
+    for idx in 0..prev_end {
+        let src = lines[idx].trim();
+        if src.is_empty() || !next_set.contains(src) || !seen_src.insert(src) {
+            continue;
+        }
+        let Some(ko) = mapped[idx].as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        glossary.push((src.to_string(), ko.to_string()));
+        if glossary.len() >= MAX_GLOSSARY_ENTRIES {
+            break;
+        }
+    }
+
+    let tone_opt = tone.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if tone_opt.is_none() && tail.is_empty() && glossary.is_empty() {
+        None
+    } else {
+        Some(ChunkCarryover {
+            tone: tone_opt,
+            tail,
+            glossary,
+        })
+    }
+}
+
+fn should_accept_repair(
+    source: &str,
+    reason: RepairReason,
+    candidate: &str,
+) -> bool {
+    let trimmed = candidate.trim();
+    match reason {
+        RepairReason::Missing => true,
+        RepairReason::Empty => !trimmed.is_empty() || is_non_translatable_line(source),
+        RepairReason::DroppedParenthetical => {
+            !trimmed.is_empty() && contains_any_bracket(trimmed)
+        }
+        RepairReason::Untranslated => {
+            !trimmed.is_empty() && !is_untranslated_foreign_line(source, trimmed)
+        }
+        RepairReason::SpeechLevelMismatch(target) => {
+            !trimmed.is_empty()
+                && detect_korean_speech_level(trimmed) != Some(opposite_speech(target))
+                && (!has_meaningful_parenthetical(source) || contains_any_bracket(trimmed))
+        }
+    }
+}
+
+fn opposite_speech(level: DetectedSpeechLevel) -> DetectedSpeechLevel {
+    match level {
+        DetectedSpeechLevel::Casual => DetectedSpeechLevel::Polite,
+        DetectedSpeechLevel::Polite => DetectedSpeechLevel::Casual,
+    }
+}
+
+fn should_accept_polish(
+    source: &str,
+    draft: &str,
+    polished: &str,
+    enforced_speech: Option<DetectedSpeechLevel>,
+) -> bool {
+    let p = polished.trim();
+    let d = draft.trim();
+    if source.trim().is_empty() {
+        return p.is_empty();
+    }
+    if p.is_empty() {
+        return d.is_empty() || is_non_translatable_line(source);
+    }
+    if has_meaningful_parenthetical(source) && contains_any_bracket(d) && !contains_any_bracket(p) {
+        return false;
+    }
+    if !is_untranslated_foreign_line(source, d) && is_untranslated_foreign_line(source, p) {
+        return false;
+    }
+    if let Some(target) = enforced_speech {
+        let opposite = opposite_speech(target);
+        if detect_korean_speech_level(p) == Some(opposite)
+            && detect_korean_speech_level(d) != Some(opposite)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 async fn translate_full_song(
     endpoint: &AiEndpoint<'_>,
     title: &str,
     artist: &str,
     lines: &[String],
+    options: AiTranslationOptions,
 ) -> AppResult<Vec<String>> {
+    let system_prompt = build_system_prompt(options);
+    let primary_temp = options.style.primary_temperature();
     let mut mapped: Vec<Option<String>> = vec![None; lines.len()];
+    let mut established_tone: Option<String> = None;
 
-    // Split long songs into 50-line chunks to avoid MAX_TOKENS truncation and Gemini RECITATION cutoffs.
+    // Stage 1: Translate in 80-line chunks with tone planning + cross-chunk context carryover.
     for (chunk_idx, chunk) in lines.chunks(TRANSLATE_CHUNK_LINES).enumerate() {
         let base_idx = chunk_idx * TRANSLATE_CHUNK_LINES;
         let indexed: Vec<(usize, &str)> = chunk
@@ -1282,66 +2237,233 @@ async fn translate_full_song(
             .enumerate()
             .map(|(offset, text)| (base_idx + offset + 1, text.as_str()))
             .collect();
+        let carryover = if chunk_idx > 0 {
+            build_carryover(lines, &mapped, established_tone.as_deref(), base_idx, chunk)
+        } else {
+            None
+        };
 
-        let chunk_map = translate_chunk_with_retry(
+        let (chunk_tone, chunk_map) = translate_chunk_with_retry(
             endpoint,
+            &system_prompt,
             title,
             artist,
             &indexed,
+            carryover.as_ref(),
             base_idx + 1,
             base_idx + chunk.len(),
+            primary_temp,
         )
         .await?;
 
+        if established_tone.is_none() {
+            if let Some(tone) = chunk_tone {
+                if !tone.is_empty() {
+                    established_tone = Some(tone);
+                }
+            }
+        }
+
         for (idx, text) in chunk_map {
             if (1..=lines.len()).contains(&idx) {
-                mapped[idx - 1] = Some(text);
+                let restored = restore_outer_brackets(&lines[idx - 1], &text);
+                mapped[idx - 1] = Some(restored);
             }
         }
     }
 
-    // Identify any non-empty, non-purely-Korean lines omitted or cut off in initial chunks.
-    let missing_indices: Vec<usize> = lines
+    // Stage 1.5: Smart contextual repair for missing, unexpectedly blank, dropped-parenthetical,
+    // untranslated, or speech-level-mismatched lines.
+    let target_speech = resolve_target_speech_level(options.speech_level, lines, &mapped);
+    let flagged: Vec<(usize, RepairReason)> = lines
         .iter()
         .enumerate()
         .filter_map(|(idx, line)| {
-            if mapped[idx].is_none() && !is_purely_korean_or_blank(line) {
-                Some(idx)
-            } else {
-                None
+            if let Some(reason) = detect_repair_reason(line, mapped[idx].as_deref()) {
+                return Some((idx, reason));
             }
+            if let (Some(target), Some(tr)) = (target_speech, mapped[idx].as_deref()) {
+                if detect_korean_speech_level(tr) == Some(opposite_speech(target)) {
+                    return Some((idx, RepairReason::SpeechLevelMismatch(target)));
+                }
+            }
+            None
         })
         .collect();
 
-    if !missing_indices.is_empty() {
-        for repair_chunk in missing_indices.chunks(TRANSLATE_CHUNK_LINES) {
-            let repair_items: Vec<(usize, &str)> = repair_chunk
+    if !flagged.is_empty() {
+        let effective_repair_options = match target_speech {
+            Some(DetectedSpeechLevel::Casual) => AiTranslationOptions {
+                speech_level: SpeechLevel::Casual,
+                ..options
+            },
+            Some(DetectedSpeechLevel::Polite) => AiTranslationOptions {
+                speech_level: SpeechLevel::Polite,
+                ..options
+            },
+            None => options,
+        };
+        let repair_system_prompt = build_repair_system_prompt(effective_repair_options);
+        for repair_batch in flagged.chunks(MAX_REPAIR_BATCH_LINES) {
+            let repair_items: Vec<(usize, &str)> = repair_batch
                 .iter()
-                .map(|&idx| (idx + 1, lines[idx].as_str()))
+                .map(|&(idx, _)| (idx + 1, lines[idx].as_str()))
                 .collect();
-            let repair_prompt = build_user_prompt(title, artist, &repair_items);
-            if let Ok(repair_raw) = call_model_text(
+            let repair_prompt = build_repair_prompt(
+                title,
+                artist,
+                lines,
+                &mapped,
+                established_tone.as_deref(),
+                repair_batch,
+            );
+            match call_model_text(
                 endpoint,
-                REPAIR_SYSTEM_PROMPT,
+                &repair_system_prompt,
                 &repair_prompt,
                 repair_items.len(),
+                0.2,
+                false,
             )
             .await
             {
-                if let Ok(repaired) = parse_indexed_translations_in_range(
-                    &repair_raw,
-                    1,
-                    lines.len(),
-                    Some(&repair_items),
-                ) {
-                    for &idx in repair_chunk {
-                        if let Some(text) = repaired.get(&(idx + 1)) {
-                            mapped[idx] = Some(text.clone());
+                Ok(repair_raw) => {
+                    match parse_indexed_translations_with_tone(
+                        &repair_raw,
+                        1,
+                        lines.len(),
+                        Some(&repair_items),
+                    ) {
+                        Ok((_, repaired)) => {
+                            for &(idx, reason) in repair_batch {
+                                if let Some(text) = repaired.get(&(idx + 1)) {
+                                    let restored = restore_outer_brackets(&lines[idx], text);
+                                    if should_accept_repair(&lines[idx], reason, &restored) {
+                                        mapped[idx] = Some(restored);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "AI Stage-1.5 repair parse failed (provider={:?}, model={}, targets={}, err={})",
+                                endpoint.provider,
+                                endpoint.model,
+                                repair_items.len(),
+                                err.user_message(),
+                            );
                         }
                     }
                 }
+                Err(err) => {
+                    log::warn!(
+                        "AI Stage-1.5 repair call failed (provider={:?}, model={}, targets={}, err={})",
+                        endpoint.provider,
+                        endpoint.model,
+                        repair_items.len(),
+                        err.user_message(),
+                    );
+                }
             }
         }
+    }
+
+    // Stage 2 (optional): Full-song editorial polish pass for tone unity, lyric flow, and nuance.
+    if options.polish {
+        let enforced_speech = resolve_target_speech_level(options.speech_level, lines, &mapped)
+            .or(target_speech);
+        let polish_options = match enforced_speech {
+            Some(DetectedSpeechLevel::Casual) => AiTranslationOptions {
+                speech_level: SpeechLevel::Casual,
+                ..options
+            },
+            Some(DetectedSpeechLevel::Polite) => AiTranslationOptions {
+                speech_level: SpeechLevel::Polite,
+                ..options
+            },
+            None => options,
+        };
+        let polish_system_prompt = build_polish_system_prompt(polish_options);
+        let mut polished: Vec<Option<String>> = mapped.clone();
+        let mut polish_tone = established_tone.clone();
+
+        for (chunk_idx, chunk) in lines.chunks(TRANSLATE_CHUNK_LINES).enumerate() {
+            let base_idx = chunk_idx * TRANSLATE_CHUNK_LINES;
+            let draft_items: Vec<(usize, &str, &str)> = chunk
+                .iter()
+                .enumerate()
+                .map(|(offset, src)| {
+                    let abs = base_idx + offset;
+                    (abs + 1, src.as_str(), mapped[abs].as_deref().unwrap_or(""))
+                })
+                .collect();
+            let index_items: Vec<(usize, &str)> = chunk
+                .iter()
+                .enumerate()
+                .map(|(offset, src)| (base_idx + offset + 1, src.as_str()))
+                .collect();
+            let carryover = build_carryover(
+                lines,
+                &polished,
+                polish_tone.as_deref(),
+                base_idx,
+                chunk,
+            );
+            let polish_prompt =
+                build_polish_prompt(title, artist, &draft_items, carryover.as_ref());
+
+            match call_model_text(
+                endpoint,
+                &polish_system_prompt,
+                &polish_prompt,
+                draft_items.len(),
+                0.25,
+                true,
+            )
+            .await
+            {
+                Ok(raw) => {
+                    if let Ok((next_tone, map)) = parse_indexed_translations_with_tone(
+                        &raw,
+                        base_idx + 1,
+                        base_idx + chunk.len(),
+                        Some(&index_items),
+                    ) {
+                        if let Some(t) = next_tone.filter(|s| !s.is_empty()) {
+                            polish_tone = Some(t);
+                        }
+                        for (idx, text) in map {
+                            if (1..=lines.len()).contains(&idx) {
+                                let abs = idx - 1;
+                                let restored = restore_outer_brackets(&lines[abs], &text);
+                                let draft = mapped[abs].as_deref().unwrap_or("");
+                                if should_accept_polish(&lines[abs], draft, &restored, enforced_speech)
+                                {
+                                    polished[abs] = Some(restored);
+                                }
+                            }
+                        }
+                    } else {
+                        log::warn!(
+                            "AI Stage-2 polish parse failed for chunk {} (provider={:?}, model={}); keeping Stage-1 draft",
+                            chunk_idx + 1,
+                            endpoint.provider,
+                            endpoint.model,
+                        );
+                    }
+                }
+                Err(err) => {
+                    log::warn!(
+                        "AI Stage-2 polish call failed for chunk {} (provider={:?}, model={}, err={}); keeping Stage-1 draft",
+                        chunk_idx + 1,
+                        endpoint.provider,
+                        endpoint.model,
+                        err.user_message(),
+                    );
+                }
+            }
+        }
+        mapped = polished;
     }
 
     let final_lines: Vec<String> = lines
@@ -1359,15 +2481,19 @@ async fn translate_full_song(
     Ok(final_lines)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn translate_chunk_with_retry(
     endpoint: &AiEndpoint<'_>,
+    system_prompt: &str,
     title: &str,
     artist: &str,
     items: &[(usize, &str)],
+    carryover: Option<&ChunkCarryover>,
     min_index: usize,
     max_index: usize,
-) -> AppResult<HashMap<usize, String>> {
-    let user_prompt = build_user_prompt(title, artist, items);
+    temperature: f64,
+) -> AppResult<(Option<String>, HashMap<usize, String>)> {
+    let user_prompt = build_user_prompt(title, artist, items, carryover);
     let mut last_err = None;
 
     for attempt in 0..2 {
@@ -1375,12 +2501,20 @@ async fn translate_chunk_with_retry(
             user_prompt.clone()
         } else {
             format!(
-                "{user_prompt}\n\nIMPORTANT: Return ONLY valid JSON like {{\"translations\":[{{\"i\":{min_index},\"t\":\"한국어 번역\"}}]}} with no markdown or commentary."
+                "{user_prompt}\n\nIMPORTANT: Return ONLY valid JSON like {{\"tone\":\"일관된 말투\",\"translations\":[{{\"i\":{min_index},\"t\":\"한국어 번역\"}}]}} with no markdown or commentary."
             )
         };
-        let raw_text = call_model_text(endpoint, SYSTEM_PROMPT, &prompt, items.len()).await?;
-        match parse_indexed_translations_in_range(&raw_text, min_index, max_index, Some(items)) {
-            Ok(map) if !map.is_empty() => return Ok(map),
+        let raw_text = call_model_text(
+            endpoint,
+            system_prompt,
+            &prompt,
+            items.len(),
+            temperature,
+            true,
+        )
+        .await?;
+        match parse_indexed_translations_with_tone(&raw_text, min_index, max_index, Some(items)) {
+            Ok((tone, map)) if !map.is_empty() => return Ok((tone, map)),
             Ok(_) => {
                 log::warn!(
                     "AI translation returned 0 mapped entries (provider={:?}, model={}, attempt={}, snippet={:?})",
@@ -1416,15 +2550,26 @@ async fn call_model_text(
     system_prompt: &str,
     user_prompt: &str,
     line_count: usize,
+    temperature: f64,
+    include_tone_schema: bool,
 ) -> AppResult<String> {
     match endpoint.provider {
         AiProvider::Openai | AiProvider::Custom => {
-            call_openai_compat(endpoint, system_prompt, user_prompt).await
+            call_openai_compat(endpoint, system_prompt, user_prompt, temperature).await
         }
         AiProvider::Anthropic => {
-            call_anthropic(endpoint, system_prompt, user_prompt, line_count).await
+            call_anthropic(endpoint, system_prompt, user_prompt, line_count, temperature).await
         }
-        AiProvider::Gemini => call_gemini(endpoint, system_prompt, user_prompt).await,
+        AiProvider::Gemini => {
+            call_gemini(
+                endpoint,
+                system_prompt,
+                user_prompt,
+                temperature,
+                include_tone_schema,
+            )
+            .await
+        }
     }
 }
 
@@ -1432,6 +2577,7 @@ async fn call_openai_compat(
     endpoint: &AiEndpoint<'_>,
     system_prompt: &str,
     user_prompt: &str,
+    temperature: f64,
 ) -> AppResult<String> {
     let url = format!("{}/chat/completions", endpoint.base_url);
     let headers = bearer_headers(endpoint.api_key)?;
@@ -1448,7 +2594,7 @@ async fn call_openai_compat(
             ]),
         );
         if use_temp {
-            obj.insert("temperature".to_string(), json!(0.3));
+            obj.insert("temperature".to_string(), json!(temperature));
         }
         if with_response_format {
             obj.insert("response_format".to_string(), json!({ "type": "json_object" }));
@@ -1530,13 +2676,14 @@ async fn call_anthropic(
     system_prompt: &str,
     user_prompt: &str,
     line_count: usize,
+    temperature: f64,
 ) -> AppResult<String> {
     let url = format!("{}/messages", endpoint.base_url);
     let headers = anthropic_headers(endpoint.api_key)?;
     let body = json!({
         "model": endpoint.model,
         "max_tokens": anthropic_max_tokens(line_count),
-        "temperature": 0.3,
+        "temperature": temperature,
         "system": system_prompt,
         "messages": [
             { "role": "user", "content": user_prompt }
@@ -1578,30 +2725,44 @@ fn extract_anthropic_text(val: &Value) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn gemini_response_schema() -> Value {
-    json!({
-        "type": "OBJECT",
-        "properties": {
-            "translations": {
-                "type": "ARRAY",
-                "items": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "i": { "type": "INTEGER" },
-                        "t": { "type": "STRING" }
-                    },
-                    "required": ["i", "t"]
-                }
-            }
-        },
-        "required": ["translations"]
-    })
+fn gemini_response_schema(include_tone: bool) -> Value {
+    let translations_schema = json!({
+        "type": "ARRAY",
+        "items": {
+            "type": "OBJECT",
+            "properties": {
+                "i": { "type": "INTEGER" },
+                "t": { "type": "STRING" }
+            },
+            "required": ["i", "t"]
+        }
+    });
+    if include_tone {
+        json!({
+            "type": "OBJECT",
+            "properties": {
+                "tone": { "type": "STRING" },
+                "translations": translations_schema
+            },
+            "required": ["tone", "translations"]
+        })
+    } else {
+        json!({
+            "type": "OBJECT",
+            "properties": {
+                "translations": translations_schema
+            },
+            "required": ["translations"]
+        })
+    }
 }
 
 async fn call_gemini(
     endpoint: &AiEndpoint<'_>,
     system_prompt: &str,
     user_prompt: &str,
+    temperature: f64,
+    include_tone_schema: bool,
 ) -> AppResult<String> {
     let url = format!("{}/models/{}:generateContent", endpoint.base_url, endpoint.model);
     let headers = gemini_headers(endpoint.api_key)?;
@@ -1610,12 +2771,15 @@ async fn call_gemini(
     let build_body = |with_schema: bool| -> Value {
         let mut gen_cfg = serde_json::Map::new();
         if use_temp {
-            gen_cfg.insert("temperature".to_string(), json!(0.3));
+            gen_cfg.insert("temperature".to_string(), json!(temperature));
         }
         gen_cfg.insert("maxOutputTokens".to_string(), json!(8192));
         gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
         if with_schema {
-            gen_cfg.insert("responseSchema".to_string(), gemini_response_schema());
+            gen_cfg.insert(
+                "responseSchema".to_string(),
+                gemini_response_schema(include_tone_schema),
+            );
         }
         json!({
             "systemInstruction": {
@@ -1977,13 +3141,25 @@ fn salvage_numbered_lines(
     out
 }
 
-fn parse_indexed_translations_in_range(
+fn extract_tone_field(val: &Value) -> Option<String> {
+    let raw = val
+        .as_object()?
+        .get("tone")
+        .or_else(|| val.as_object()?.get("style"))
+        .or_else(|| val.as_object()?.get("voice"))
+        .and_then(Value::as_str)?;
+    let clean = clamp_chars(&sanitize_translation_line(raw), MAX_TONE_CHARS);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn parse_indexed_translations_with_tone(
     raw: &str,
     min_index: usize,
     max_index: usize,
     items: Option<&[(usize, &str)]>,
-) -> AppResult<HashMap<usize, String>> {
+) -> AppResult<(Option<String>, HashMap<usize, String>)> {
     if let Some(val) = extract_json_payload(raw) {
+        let tone = extract_tone_field(&val);
         let arr_opt = match &val {
             Value::Object(map) => map
                 .get("translations")
@@ -2019,7 +3195,7 @@ fn parse_indexed_translations_in_range(
                     _ => {}
                 }
             }
-            return Ok(out);
+            return Ok((tone, out));
         }
 
         if let Value::Object(map) = &val {
@@ -2027,12 +3203,12 @@ fn parse_indexed_translations_in_range(
             {
                 let from_inner = extract_string_keyed_map(inner, min_index, max_index);
                 if !from_inner.is_empty() {
-                    return Ok(from_inner);
+                    return Ok((tone, from_inner));
                 }
             }
             let from_root = extract_string_keyed_map(map, min_index, max_index);
             if !from_root.is_empty() {
-                return Ok(from_root);
+                return Ok((tone, from_root));
             }
             return Err(AppError::user(
                 "AI 응답에 번역 목록이 없습니다. 다시 시도해 주세요.",
@@ -2043,14 +3219,14 @@ fn parse_indexed_translations_in_range(
     // Streaming salvage for truncated / partially malformed JSON (e.g. MAX_TOKENS cutoff).
     let salvaged = salvage_indexed_objects(raw, min_index, max_index);
     if !salvaged.is_empty() {
-        return Ok(salvaged);
+        return Ok((None, salvaged));
     }
 
     // Last-resort numbered plain-text fallback when a model ignores JSON formatting entirely.
     let expected_count = items.map(|s| s.len()).unwrap_or(max_index - min_index + 1);
     let numbered = salvage_numbered_lines(raw, min_index, max_index);
     if !numbered.is_empty() && numbered.len() * 2 >= expected_count.max(1) {
-        return Ok(numbered);
+        return Ok((None, numbered));
     }
 
     Err(AppError::user(
@@ -2063,7 +3239,7 @@ pub(crate) fn parse_translation_response(
     raw: &str,
     expected_len: usize,
 ) -> AppResult<Vec<Option<String>>> {
-    let map = parse_indexed_translations_in_range(raw, 1, expected_len.max(1), None)?;
+    let (_, map) = parse_indexed_translations_with_tone(raw, 1, expected_len.max(1), None)?;
     if map.is_empty() && expected_len > 0 {
         return Err(AppError::user(
             "AI 응답에서 유효한 번역을 추출하지 못했습니다. 다른 모델로 다시 시도해 주세요.",
@@ -2301,6 +3477,7 @@ mod tests {
                 custom_model: Some("gpt-4.1-mini".to_string()),
                 select_as_default: true,
                 active_model: Some("gpt-4.1-mini".to_string()),
+                fetched_models: None,
             })
             .unwrap();
 
@@ -2349,6 +3526,7 @@ mod tests {
                 custom_model: Some(String::new()),
                 select_as_default: false,
                 active_model: None,
+                fetched_models: None,
             })
             .unwrap();
         assert!(cleared.selected_provider.is_none());
@@ -2471,6 +3649,7 @@ mod tests {
             custom_model: None,
             select_as_default: true,
             active_model: Some("gpt-4.1-mini".to_string()),
+            fetched_models: None,
         })
         .unwrap();
 
@@ -2498,6 +3677,7 @@ mod tests {
                     "".to_string(),
                 ],
                 request_id: Some("req-openai-1".to_string()),
+                options: None,
             })
             .await
             .unwrap();
@@ -2511,6 +3691,7 @@ mod tests {
             custom_model: Some("local-llama".to_string()),
             select_as_default: false,
             active_model: None,
+            fetched_models: None,
         })
         .unwrap();
         let custom_tr = mgr
@@ -2521,6 +3702,7 @@ mod tests {
                 artist: "Artist".to_string(),
                 lines: vec!["Hello".to_string()],
                 request_id: None,
+                options: None,
             })
             .await
             .unwrap();
@@ -2600,6 +3782,7 @@ mod tests {
             custom_model: None,
             select_as_default: false,
             active_model: None,
+            fetched_models: None,
         })
         .unwrap();
         mgr.save_provider(SaveAiProviderInput {
@@ -2609,6 +3792,7 @@ mod tests {
             custom_model: None,
             select_as_default: false,
             active_model: None,
+            fetched_models: None,
         })
         .unwrap();
 
@@ -2620,6 +3804,7 @@ mod tests {
                 artist: "Artist".to_string(),
                 lines: vec!["Shine bright".to_string()],
                 request_id: None,
+                options: None,
             })
             .await
             .unwrap();
@@ -2643,6 +3828,7 @@ mod tests {
                 artist: "Artist".to_string(),
                 lines: vec!["Shine bright".to_string()],
                 request_id: None,
+                options: None,
             })
             .await
             .unwrap();
@@ -2673,6 +3859,7 @@ mod tests {
             custom_model: None,
             select_as_default: true,
             active_model: Some("gpt-4.1-mini".to_string()),
+            fetched_models: None,
         })
         .unwrap();
 
@@ -2690,6 +3877,7 @@ mod tests {
                 artist: "Artist".to_string(),
                 lines: vec!["Hold on".to_string()],
                 request_id: Some("req-cancel-1".to_string()),
+                options: None,
             })
             .await
             .unwrap_err();
@@ -2822,6 +4010,7 @@ mod tests {
             custom_model: Some("gemini-3.5-flash-lite".to_string()),
             select_as_default: true,
             active_model: Some("gemini-3.5-flash-lite".to_string()),
+            fetched_models: None,
         })
         .unwrap();
 
@@ -2836,6 +4025,7 @@ mod tests {
                     "静かに響く".to_string(),
                 ],
                 request_id: None,
+                options: None,
             })
             .await
             .unwrap();
@@ -2846,16 +4036,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn long_song_is_chunked_into_50_line_batches() {
+    async fn long_song_is_chunked_with_tone_and_chorus_carryover() {
         let batch_count = Arc::new(AtomicUsize::new(0));
         let batch_count_c = Arc::clone(&batch_count);
+        let saw_carryover = Arc::new(AtomicUsize::new(0));
+        let saw_carryover_c = Arc::clone(&saw_carryover);
         let (base_url, server) = spawn_mock_http_server(move |head, body| {
             if head.starts_with("POST /models/gemini-2.5-flash:generateContent") {
-                batch_count_c.fetch_add(1, Ordering::SeqCst);
+                let n = batch_count_c.fetch_add(1, Ordering::SeqCst);
                 let parsed: Value = serde_json::from_str(&body).unwrap();
                 let user_text = parsed["contents"][0]["parts"][0]["text"].as_str().unwrap();
-                let json_start = user_text.find('[').unwrap();
-                let items: Vec<Value> = serde_json::from_str(&user_text[json_start..]).unwrap();
+                if n == 1 {
+                    assert!(
+                        user_text.contains("Established Tone (keep strictly consistent): 담백한 반말"),
+                        "chunk 2 must carry established tone from chunk 1: {user_text}"
+                    );
+                    assert!(
+                        user_text.contains("Previous Lines (READ-ONLY context"),
+                        "chunk 2 must carry previous tail lines"
+                    );
+                    assert!(
+                        user_text.contains("Recurring Lines Already Translated")
+                            && user_text.contains("Hold my hand tonight"),
+                        "chunk 2 must carry recurring chorus glossary"
+                    );
+                    saw_carryover_c.fetch_add(1, Ordering::SeqCst);
+                }
+                let marker = "Lines (";
+                let lines_pos = user_text.rfind(marker).unwrap();
+                let after = &user_text[lines_pos..];
+                let json_start = after.find('[').unwrap();
+                let items: Vec<Value> = serde_json::from_str(&after[json_start..]).unwrap();
                 let translations: Vec<Value> = items
                     .iter()
                     .map(|it| {
@@ -2868,7 +4079,7 @@ mod tests {
                     json!({
                         "candidates": [{
                             "content": {
-                                "parts": [{ "text": json!({ "translations": translations }).to_string() }]
+                                "parts": [{ "text": json!({ "tone": "담백한 반말", "translations": translations }).to_string() }]
                             }
                         }]
                     })
@@ -2890,10 +4101,20 @@ mod tests {
             custom_model: None,
             select_as_default: true,
             active_model: Some("gemini-2.5-flash".to_string()),
+            fetched_models: None,
         })
         .unwrap();
 
-        let lines: Vec<String> = (1..=65).map(|i| format!("English line {i}")).collect();
+        let total = TRANSLATE_CHUNK_LINES + 15;
+        let lines: Vec<String> = (1..=total)
+            .map(|i| {
+                if i == 10 || i == TRANSLATE_CHUNK_LINES + 5 {
+                    "Hold my hand tonight".to_string()
+                } else {
+                    format!("English line {i}")
+                }
+            })
+            .collect();
         let tr = mgr
             .translate_lyrics(TranslateLyricsInput {
                 provider: AiProvider::Gemini,
@@ -2902,17 +4123,547 @@ mod tests {
                 artist: "Artist".to_string(),
                 lines,
                 request_id: None,
+                options: None,
             })
             .await
             .unwrap();
 
         assert_eq!(batch_count.load(Ordering::SeqCst), 2);
-        assert_eq!(tr.translations.len(), 65);
+        assert_eq!(saw_carryover.load(Ordering::SeqCst), 1);
+        assert_eq!(tr.translations.len(), total);
         assert_eq!(tr.translations[0], "한국어 1");
-        assert_eq!(tr.translations[49], "한국어 50");
-        assert_eq!(tr.translations[64], "한국어 65");
+        assert_eq!(
+            tr.translations[TRANSLATE_CHUNK_LINES - 1],
+            format!("한국어 {TRANSLATE_CHUNK_LINES}")
+        );
+        assert_eq!(tr.translations[total - 1], format!("한국어 {total}"));
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parenthetical_and_defect_helpers_handle_backing_vocals_and_edge_cases() {
+        // Whole-line parenthetical restoration
+        assert_eq!(
+            restore_outer_brackets("(Starts right now)", "바로 지금 시작돼"),
+            "(바로 지금 시작돼)"
+        );
+        assert_eq!(
+            restore_outer_brackets("(Starts right now)", "(바로 지금 시작돼)"),
+            "(바로 지금 시작돼)"
+        );
+        assert_eq!(
+            restore_outer_brackets("「夜が明ける」", "밤이 밝아와"),
+            "「밤이 밝아와」"
+        );
+        // Multiple separate parentheticals are NOT treated as one outer wrapper
+        assert_eq!(
+            restore_outer_brackets("(First) and (Second)", "(처음) 그리고 (두 번째)"),
+            "(처음) 그리고 (두 번째)"
+        );
+        assert!(matching_outer_bracket("(First) and (Second)").is_none());
+        // Structural section tag is not treated as translatable lyric
+        assert!(is_non_translatable_line("[Chorus]"));
+        assert!(is_non_translatable_line("(Guitar solo)"));
+        assert!(is_non_translatable_line("Ah-ah"));
+        assert!(is_non_translatable_line("Ooh, yeah"));
+        assert!(!is_non_translatable_line("(Starts right now)"));
+        assert!(!is_non_translatable_line("Both leaving and arriving never feel (I-I'm)"));
+
+        // Meaningful inline parenthetical detection
+        assert!(has_meaningful_parenthetical("As I'd like them to be (Last time)"));
+        assert!(has_meaningful_parenthetical("Just as startings and endings (Meeting you for the)"));
+        assert!(has_meaningful_parenthetical("As their names imply (Yeah I know now)"));
+        assert!(has_meaningful_parenthetical("Both leaving and arriving never feel (I-I'm)"));
+        assert!(!has_meaningful_parenthetical("Hold me tight (Ooh, yeah)"));
+        assert!(!has_meaningful_parenthetical("Sing along (x2)"));
+        assert!(!has_meaningful_parenthetical("(Starts right now)"));
+
+        // Defect detection
+        assert_eq!(
+            detect_repair_reason("As I'd like them to be (Last time)", Some("내가 바라는 만큼")),
+            Some(RepairReason::DroppedParenthetical)
+        );
+        assert_eq!(
+            detect_repair_reason("As I'd like them to be (Last time)", Some("내가 바라는 만큼 (마지막으로)")),
+            None
+        );
+        assert_eq!(
+            detect_repair_reason("Ah-ah", Some("")),
+            None
+        );
+        assert_eq!(
+            detect_repair_reason("Never quite complete", Some("")),
+            Some(RepairReason::Empty)
+        );
+        assert_eq!(
+            detect_repair_reason("This is just the start of something", Some("This is just the start of something")),
+            Some(RepairReason::Untranslated)
+        );
+        assert_eq!(
+            detect_repair_reason("Baby", Some("Baby")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn smart_repair_fixes_dropped_parenthetical_empty_and_untranslated_lines_with_context() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let (base_url, server) = spawn_mock_http_server(move |head, body| {
+            if head.starts_with("POST /chat/completions") {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst);
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let user_text = parsed["messages"][1]["content"].as_str().unwrap();
+                if n == 0 {
+                    // Stage 1:
+                    // - line 1: whole-line parens stripped -> restored deterministically (no repair needed)
+                    // - line 2: inline backing vocal dropped -> triggers DroppedParenthetical repair
+                    // - line 3: pure vocalization empty -> OK
+                    // - line 4: copied verbatim English -> triggers Untranslated repair
+                    // - line 5: meaningful line returned empty -> triggers Empty repair
+                    return (
+                        200,
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "content": json!({
+                                        "tone": "차분한 반말",
+                                        "translations": [
+                                            {"i": 1, "t": "바로 지금 시작돼"},
+                                            {"i": 2, "t": "내가 바라는 만큼"},
+                                            {"i": 3, "t": ""},
+                                            {"i": 4, "t": "Just as startings and endings go"},
+                                            {"i": 5, "t": ""}
+                                        ]
+                                    }).to_string()
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    );
+                }
+                // Repair call must include tone, read-only Context, and issue tags for lines 2, 4, 5 only
+                assert!(user_text.contains("Established Tone: 차분한 반말"));
+                assert!(user_text.contains("Context (READ-ONLY"));
+                assert!(user_text.contains("dropped_parenthetical"));
+                assert!(user_text.contains("untranslated"));
+                assert!(user_text.contains("\"issue\":\"empty\""));
+                assert!(!user_text.contains("\"i\":1,\"text\""));
+                assert!(!user_text.contains("\"i\":3,\"text\""));
+                return (
+                    200,
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "content": json!({
+                                    "translations": [
+                                        {"i": 2, "t": "내가 바라는 만큼 (마지막으로)"},
+                                        {"i": 4, "t": "시작과 끝이 흘러가듯"},
+                                        {"i": 5, "t": "결코 완전히 채워지지 않아"}
+                                    ]
+                                }).to_string()
+                            }
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let dir = temp_dir("smart-repair");
+        let mgr = AiTranslateManager::new(dir.clone())
+            .unwrap()
+            .with_base_url_override(AiProvider::Openai, base_url);
+        mgr.save_provider(SaveAiProviderInput {
+            provider: AiProvider::Openai,
+            api_key: Some("sk-repair-test-1234".to_string()),
+            base_url: None,
+            custom_model: None,
+            select_as_default: true,
+            active_model: Some("gpt-4.1-mini".to_string()),
+            fetched_models: None,
+        })
+        .unwrap();
+
+        let tr = mgr
+            .translate_lyrics(TranslateLyricsInput {
+                provider: AiProvider::Openai,
+                model: "gpt-4.1-mini".to_string(),
+                title: "Youth Untold".to_string(),
+                artist: "CHALKEY".to_string(),
+                lines: vec![
+                    "(Starts right now)".to_string(),
+                    "As I'd like them to be (Last time)".to_string(),
+                    "Ah-ah".to_string(),
+                    "Just as startings and endings go".to_string(),
+                    "Never quite complete".to_string(),
+                ],
+                request_id: None,
+                options: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            tr.translations,
+            vec![
+                "(바로 지금 시작돼)",
+                "내가 바라는 만큼 (마지막으로)",
+                "",
+                "시작과 끝이 흘러가듯",
+                "결코 완전히 채워지지 않아",
+            ]
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn two_stage_polish_refines_draft_guards_regressions_and_persists_options() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let (base_url, server) = spawn_mock_http_server(move |head, body| {
+            if head.starts_with("POST /chat/completions") {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst);
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let sys_text = parsed["messages"][0]["content"].as_str().unwrap();
+                let temp = parsed["temperature"].as_f64().unwrap();
+                if n == 0 {
+                    // Faithful + Polite options must lower temperature to 0.25 and inject instructions
+                    assert!((temp - 0.25).abs() < 1e-6);
+                    assert!(sys_text.contains("원문 충실"));
+                    assert!(sys_text.contains("해요체 고정"));
+                    return (
+                        200,
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "content": json!({
+                                        "tone": "부드러운 해요체",
+                                        "translations": [
+                                            {"i": 1, "t": "이것은 시작이에요"},
+                                            {"i": 2, "t": "내가 바라는 대로예요 (마지막으로)"}
+                                        ]
+                                    }).to_string()
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    );
+                }
+                // Stage 2 Polish pass: refines line 1 nicely, but simulates accidental paren drop on line 2!
+                assert!((temp - 0.25).abs() < 1e-6);
+                assert!(sys_text.contains("Stage-2 polish"));
+                return (
+                    200,
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "content": json!({
+                                    "tone": "부드러운 해요체",
+                                    "translations": [
+                                        {"i": 1, "t": "이제 막 시작이에요"},
+                                        {"i": 2, "t": "내가 바라는 대로예요"}
+                                    ]
+                                }).to_string()
+                            }
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let dir = temp_dir("polish-opts");
+        let mgr = AiTranslateManager::new(dir.clone())
+            .unwrap()
+            .with_base_url_override(AiProvider::Openai, base_url.clone());
+        mgr.save_provider(SaveAiProviderInput {
+            provider: AiProvider::Openai,
+            api_key: Some("sk-polish-test-1234".to_string()),
+            base_url: None,
+            custom_model: None,
+            select_as_default: true,
+            active_model: Some("gpt-4.1-mini".to_string()),
+            fetched_models: None,
+        })
+        .unwrap();
+
+        let opts = AiTranslationOptions {
+            style: TranslationStyle::Faithful,
+            speech_level: SpeechLevel::Polite,
+            polish: true,
+        };
+        let saved_summary = mgr.set_options(opts).unwrap();
+        assert_eq!(saved_summary.options, opts);
+
+        // Reload manager from disk to verify DPAPI round-trip preserves options
+        let reloaded = AiTranslateManager::new(dir.clone())
+            .unwrap()
+            .with_base_url_override(AiProvider::Openai, base_url);
+        assert_eq!(reloaded.summary().options, opts);
+
+        let tr = reloaded
+            .translate_lyrics(TranslateLyricsInput {
+                provider: AiProvider::Openai,
+                model: "gpt-4.1-mini".to_string(),
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                lines: vec![
+                    "This is the start".to_string(),
+                    "As I'd like them to be (Last time)".to_string(),
+                ],
+                request_id: None,
+                options: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Line 1 got polished; line 2 rejected regression (kept Stage-1 with parenthetical intact!)
+        assert_eq!(
+            tr.translations,
+            vec!["이제 막 시작이에요", "내가 바라는 대로예요 (마지막으로)"]
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mixed_speech_level_on_plain_japanese_auto_repairs_to_consistent_casual() {
+        // Unit checks on Hangul morphology classifier & Japanese plain detector
+        assert_eq!(
+            detect_korean_speech_level("네가 어른이 된 거예요"),
+            Some(DetectedSpeechLevel::Polite)
+        );
+        assert_eq!(
+            detect_korean_speech_level("나는 슬퍼졌어요"),
+            Some(DetectedSpeechLevel::Polite)
+        );
+        assert_eq!(
+            detect_korean_speech_level("내가 이상해진 걸까요?"),
+            Some(DetectedSpeechLevel::Polite)
+        );
+        assert_eq!(
+            detect_korean_speech_level("감사합니다"),
+            Some(DetectedSpeechLevel::Polite)
+        );
+        assert_eq!(
+            detect_korean_speech_level("달의 사막에서 계속 뛰어오르고 싶어"),
+            Some(DetectedSpeechLevel::Casual)
+        );
+        assert_eq!(
+            detect_korean_speech_level("잠시 스친 향기에 마법에 걸렸지"),
+            Some(DetectedSpeechLevel::Casual)
+        );
+        assert_eq!(
+            detect_korean_speech_level("입맞추는 모습, 마치 뮤턴트 같아"),
+            Some(DetectedSpeechLevel::Casual)
+        );
+        assert_eq!(detect_korean_speech_level("\"그게 조금 샘이 나\"라며…"), None);
+        assert_eq!(detect_korean_speech_level("꿈의 라스트 씬"), None);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let (base_url, server) = spawn_mock_http_server(move |head, body| {
+            if head.starts_with("POST /chat/completions") {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst);
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let user_text = parsed["messages"][1]["content"].as_str().unwrap();
+                if n == 0 {
+                    // Reproduce exact bug: plain Japanese lyrics with mixed 반말 + 해요체!
+                    return (
+                        200,
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "content": json!({
+                                        "tone": "서정적 어조",
+                                        "translations": [
+                                            {"i": 1, "t": "달의 사막에서 계속 뛰어오르고 싶어"},
+                                            {"i": 2, "t": "네가 어른이 된 거예요"},
+                                            {"i": 3, "t": "입맞추는 모습, 마치 뮤턴트 같아"},
+                                            {"i": 4, "t": "나는 슬퍼졌어요"}
+                                        ]
+                                    }).to_string()
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    );
+                }
+                // Repair call must flag lines 2 and 4 with `speech_level_casual`!
+                assert!(user_text.contains("speech_level_casual"));
+                assert!(!user_text.contains("\"i\":1,\"text\""));
+                assert!(!user_text.contains("\"i\":3,\"text\""));
+                return (
+                    200,
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "content": json!({
+                                    "translations": [
+                                        {"i": 2, "t": "네가 어른이 된 거야"},
+                                        {"i": 4, "t": "나는 슬퍼졌어"}
+                                    ]
+                                }).to_string()
+                            }
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            (404, "{}".to_string())
+        })
+        .await;
+
+        let dir = temp_dir("speech-level");
+        let mgr = AiTranslateManager::new(dir.clone())
+            .unwrap()
+            .with_base_url_override(AiProvider::Openai, base_url);
+        mgr.save_provider(SaveAiProviderInput {
+            provider: AiProvider::Openai,
+            api_key: Some("sk-speech-test-1234".to_string()),
+            base_url: None,
+            custom_model: None,
+            select_as_default: true,
+            active_model: Some("gpt-4.1-mini".to_string()),
+            fetched_models: None,
+        })
+        .unwrap();
+
+        let tr = mgr
+            .translate_lyrics(TranslateLyricsInput {
+                provider: AiProvider::Openai,
+                model: "gpt-4.1-mini".to_string(),
+                title: "きみが大人になったんだ".to_string(),
+                artist: "RIM, Mao Sasagawa".to_string(),
+                lines: vec![
+                    "月の砂漠でずっとジャンプしたい".to_string(),
+                    "きみが大人になったんだ".to_string(),
+                    "口づける姿、まるでミュータント".to_string(),
+                    "ぼくは悲しくなったんだ".to_string(),
+                ],
+                request_id: None,
+                options: Some(AiTranslationOptions {
+                    style: TranslationStyle::Natural,
+                    speech_level: SpeechLevel::Auto,
+                    polish: false,
+                }),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            tr.translations,
+            vec![
+                "달의 사막에서 계속 뛰어오르고 싶어",
+                "네가 어른이 된 거야",
+                "입맞추는 모습, 마치 뮤턴트 같아",
+                "나는 슬퍼졌어",
+            ]
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_japanese_and_english_verbatim_copies_flagged_untranslated() {
+        assert!(is_untranslated_foreign_line("それでいい", "それでいい"));
+        assert!(is_untranslated_foreign_line("まだ", "まだ"));
+        assert!(is_untranslated_foreign_line("好き", "好き"));
+        assert!(is_untranslated_foreign_line(
+            "Somewhere in the noise",
+            "Somewhere in the noise"
+        ));
+        assert!(!is_untranslated_foreign_line("それでいい", "그걸로 됐어"));
+        assert!(!is_untranslated_foreign_line("ららら", "ららら"));
+        assert!(!is_untranslated_foreign_line("Noise, Noise", "Noise, Noise"));
+    }
+
+    #[test]
+    fn save_provider_has_no_hardcoded_default_models_and_persists_fetched_models() {
+        let dir = temp_dir("no-curated-defaults");
+        let mgr = AiTranslateManager::new(dir.clone()).unwrap();
+
+        // Saving a provider key without custom_model or fetched_models must NOT inject any hardcoded model.
+        let initial = mgr
+            .save_provider(SaveAiProviderInput {
+                provider: AiProvider::Gemini,
+                api_key: Some("AIza-no-default-1234".to_string()),
+                base_url: None,
+                custom_model: None,
+                select_as_default: true,
+                active_model: None,
+                fetched_models: None,
+            })
+            .unwrap();
+        assert_eq!(initial.selected_provider, Some(AiProvider::Gemini));
+        assert_eq!(initial.selected_model, None);
+        let gemini = initial
+            .providers
+            .iter()
+            .find(|p| p.provider == AiProvider::Gemini)
+            .unwrap();
+        assert!(gemini.fetched_models.is_empty());
+
+        // Saving with fetched_models normalizes, deduplicates, filters invalid IDs, and falls back to the first fetched model.
+        let with_fetched = mgr
+            .save_provider(SaveAiProviderInput {
+                provider: AiProvider::Gemini,
+                api_key: None,
+                base_url: None,
+                custom_model: None,
+                select_as_default: true,
+                active_model: None,
+                fetched_models: Some(vec![
+                    "models/gemini-3.5-flash-lite".to_string(),
+                    "gemini-3.5-flash-lite".to_string(),
+                    "../bad-model".to_string(),
+                    "gemini-3.5-pro".to_string(),
+                ]),
+            })
+            .unwrap();
+        let gemini = with_fetched
+            .providers
+            .iter()
+            .find(|p| p.provider == AiProvider::Gemini)
+            .unwrap();
+        assert_eq!(
+            gemini.fetched_models,
+            vec!["gemini-3.5-flash-lite", "gemini-3.5-pro"]
+        );
+        assert_eq!(
+            with_fetched.selected_model.as_deref(),
+            Some("gemini-3.5-flash-lite")
+        );
+
+        // Switching default to another provider with no models must clear selected_model instead of leaking Gemini's model.
+        let switched = mgr
+            .save_provider(SaveAiProviderInput {
+                provider: AiProvider::Openai,
+                api_key: Some("sk-switch-provider-5678".to_string()),
+                base_url: None,
+                custom_model: None,
+                select_as_default: true,
+                active_model: None,
+                fetched_models: None,
+            })
+            .unwrap();
+        assert_eq!(switched.selected_provider, Some(AiProvider::Openai));
+        assert_eq!(switched.selected_model, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

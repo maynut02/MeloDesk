@@ -5,19 +5,49 @@ import type {
   AiModelOption,
   AiProvider,
   AiProviderSummary,
+  AiTranslationOptions,
   SaveAiProviderInput,
+  SpeechLevel,
   TestAiProviderInput,
   TestAiProviderResult,
   TranslateLyricsInput,
   TranslateLyricsResult,
+  TranslationStyle,
 } from "./bridge";
 
 export const AI_PROVIDER_ORDER: readonly AiProvider[] = ["openai", "anthropic", "gemini", "custom"];
 
+export const DEFAULT_AI_TRANSLATION_OPTIONS: AiTranslationOptions = {
+  style: "natural",
+  speechLevel: "auto",
+  polish: false,
+};
+
+export const TRANSLATION_STYLE_OPTIONS: readonly {
+  readonly value: TranslationStyle;
+  readonly label: string;
+  readonly shortLabel: string;
+}[] = [
+  { value: "natural", label: "자연스러운 의역", shortLabel: "의역" },
+  { value: "faithful", label: "원문 충실", shortLabel: "원문 충실" },
+];
+
+export const SPEECH_LEVEL_OPTIONS: readonly {
+  readonly value: SpeechLevel;
+  readonly label: string;
+}[] = [
+  { value: "auto", label: "자동" },
+  { value: "casual", label: "반말" },
+  { value: "polite", label: "해요체" },
+];
+
+export function resolveAiOptions(config: AiConfigSummary | null): AiTranslationOptions {
+  return config?.options ?? DEFAULT_AI_TRANSLATION_OPTIONS;
+}
+
 export type AiProviderMeta = {
   label: string;
   keyPlaceholder: string;
-  modelPlaceholder: string;
   keyOptional?: boolean;
 };
 
@@ -25,36 +55,55 @@ export const AI_PROVIDER_META: Record<AiProvider, AiProviderMeta> = {
   openai: {
     label: "OpenAI",
     keyPlaceholder: "sk-…",
-    modelPlaceholder: "gpt-4.1-mini",
   },
   anthropic: {
     label: "Claude",
     keyPlaceholder: "sk-ant-…",
-    modelPlaceholder: "claude-sonnet-4-5",
   },
   gemini: {
     label: "Gemini",
     keyPlaceholder: "AIza…",
-    modelPlaceholder: "gemini-2.5-flash",
   },
   custom: {
     label: "커스텀",
     keyPlaceholder: "API 키 (로컬 서버는 비워도 됨)",
-    modelPlaceholder: "deepseek-chat, qwen2.5:14b 등",
     keyOptional: true,
   },
 };
 
-/** 프로바이더에서 선택 가능한 모델 목록(추천 · 사용자 지정 · 서버 조회)을 중복 없이 합친다. */
+/**
+ * 가사가 한국어 번역이 필요한 외국어 위주인지 판별한다.
+ * - 문자가 전혀 없는 기호/간주 전용 가사는 false
+ * - 음절 밀도 보정(한글·비라틴 2배, 라틴 1배) 기준 한글 비중이 50% 이상이면 이미 한국어 가사로 보아 false
+ */
+const HANGUL_CHAR_RE = /\p{Script=Hangul}/u;
+const LATIN_CHAR_RE = /\p{Script=Latin}/u;
+const LETTER_CHAR_RE = /\p{Letter}/u;
+
+export function shouldOfferKoreanTranslation(lines: readonly { text: string }[]): boolean {
+  let hangul = 0;
+  let latin = 0;
+  let other = 0;
+
+  for (const line of lines) {
+    for (const ch of line.text) {
+      if (!LETTER_CHAR_RE.test(ch)) continue;
+      if (HANGUL_CHAR_RE.test(ch)) hangul += 1;
+      else if (LATIN_CHAR_RE.test(ch)) latin += 1;
+      else other += 1;
+    }
+  }
+
+  const hangulUnits = hangul * 2;
+  const totalUnits = hangulUnits + latin + other * 2;
+  if (totalUnits === 0) return false;
+  return hangulUnits / totalUnits < 0.5;
+}
+
+/** 프로바이더에서 선택 가능한 모델 목록(사용자 지정 · 서버 조회)을 중복 없이 합친다. */
 export function getProviderModels(provider: AiProviderSummary): AiModelOption[] {
   const seen = new Set<string>();
   const out: AiModelOption[] = [];
-
-  for (const opt of provider.curatedModels) {
-    if (!opt.id || seen.has(opt.id)) continue;
-    seen.add(opt.id);
-    out.push(opt);
-  }
 
   const custom = provider.customModel?.trim();
   if (custom && !seen.has(custom)) {
@@ -111,7 +160,8 @@ export function formatAiConfigSummary(config: AiConfigSummary | null): string {
   if (configured.length === 0) return "미설정";
   const active = resolveActiveSelection(config);
   if (active && active.model) {
-    return `${AI_PROVIDER_META[active.provider].label} · ${active.model}`;
+    const base = `${AI_PROVIDER_META[active.provider].label} · ${active.model}`;
+    return config.options.polish ? `${base} · 2단계` : base;
   }
   return `${configured.length}개 연결됨`;
 }
@@ -171,6 +221,12 @@ export async function saveAiProvider(input: SaveAiProviderInput): Promise<AiConf
 
 export async function setAiSelection(provider: AiProvider, model: string): Promise<AiConfigSummary> {
   const summary = await api.setAiSelection(provider, model);
+  emit(summary);
+  return summary;
+}
+
+export async function setAiOptions(options: AiTranslationOptions): Promise<AiConfigSummary> {
+  const summary = await api.setAiOptions(options);
   emit(summary);
   return summary;
 }

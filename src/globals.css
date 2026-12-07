@@ -65,7 +65,7 @@
   --skeleton-subtle: rgb(255 255 255 / 0.045);
   --skeleton-radius: 6px;
   /*
-   * 글자 크기 단계. 화면의 글자는 이 여섯 가운데 하나를 쓴다(가사만 화면 폭을 따르는 제 크기다).
+   * 글자 크기 단계. 화면의 글자는 이 일곱 가운데 하나를 쓴다.
    * 조금씩 다른 크기가 섞이면 뜻 없는 차이로 읽히므로 단계를 줄이고, 한 묶음 안의 위아래는 굵기와 색(--fg-muted)으로 가른다.
    * - caption: 시간, 단축키·Enter 표시, 묶음 이름
    * - meta: 곡 줄의 둘째 줄, 설명, 안내 문구
@@ -73,6 +73,7 @@
    * - title: 곡 줄 제목, 패널·대화상자 제목
    * - heading: 화면 제목
    * - display: 화면의 주인공(플레이리스트 이름, 재생 화면의 곡 제목)
+   * - lyric: 재생 화면 가사(창 크기와 무관하게 28px 고정)
    */
   --text-caption: 0.75rem;
   --text-meta: 0.8125rem;
@@ -80,6 +81,7 @@
   --text-title: 1rem;
   --text-heading: 1.25rem;
   --text-display: 1.5rem;
+  --text-lyric: 1.75rem;
   /* 선 아이콘 크기: 줄·메뉴 항목·알약 버튼 안에서는 sm, 바탕이 있는 원형 버튼(--control-size) 안에서는 md. */
   --icon-sm: 1.25rem;
   --icon-md: 1.5rem;

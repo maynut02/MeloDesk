@@ -52,6 +52,13 @@
   max-height: none;
 }
 
+/* 좌측 사이드바 + 우측 본문 2단 설정 창(AI 번역 설정) */
+.split {
+  width: min(44rem, calc(100vw - 2rem));
+  height: min(38rem, calc(100dvh - 4rem));
+  max-height: none;
+}
+
 .dialog[open] {
   opacity: 1;
   transform: none;
@@ -105,6 +112,35 @@
 .wide .body {
   height: 100%;
   max-height: none;
+}
+
+.split .body {
+  height: 100%;
+  max-height: none;
+  padding: 0;
+  gap: 0;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 2단 설정 창의 닫기 버튼: 오른쪽 위 모서리에 겹쳐 두고 되묻기 패널도 그대로 펼쳐진다. */
+.splitClose {
+  position: absolute;
+  top: var(--pad);
+  right: var(--pad);
+  z-index: 6;
+}
+
+.splitClose > .closeAnchor {
+  --menu-width: 21rem;
 }
 
 .header {
@@ -384,6 +420,14 @@
 
   .body {
     padding-bottom: calc(var(--pad) + env(safe-area-inset-bottom));
+  }
+
+  .split {
+    height: min(42rem, calc(100dvh - 3rem));
+  }
+
+  .split .body {
+    padding-bottom: 0;
   }
 }
 

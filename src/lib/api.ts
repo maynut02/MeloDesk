@@ -1,6 +1,7 @@
 import {
   type AccountStatus,
   type AiProvider,
+  type AiTranslationOptions,
   type AirPlayState,
   type Channel,
   type LyricsSearch,
@@ -216,6 +217,7 @@ export const api = {
   aiConfig: () => callRead("ai:config"),
   saveAiProvider: (input: SaveAiProviderInput) => callMutate("ai:saveProvider", input),
   setAiSelection: (provider: AiProvider, model: string) => callMutate("ai:setSelection", provider, model),
+  setAiOptions: (options: AiTranslationOptions) => callMutate("ai:setOptions", options),
   listAiModels: (provider: AiProvider) => call("ai:listModels", provider),
   testAiProvider: (input: TestAiProviderInput) => call("ai:testProvider", input),
   translateLyricsWithAi: (input: TranslateLyricsInput) => call("ai:translateLyrics", input),

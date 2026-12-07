@@ -1,7 +1,7 @@
 use crate::account::AccountManager;
 use crate::ai_translate::{
-    AiConfigSummary, AiProvider, AiTranslateManager, SaveAiProviderInput, TestAiProviderInput,
-    TestAiProviderResult, TranslateLyricsInput, TranslateLyricsResult,
+    AiConfigSummary, AiProvider, AiTranslateManager, AiTranslationOptions, SaveAiProviderInput,
+    TestAiProviderInput, TestAiProviderResult, TranslateLyricsInput, TranslateLyricsResult,
 };
 use crate::audio::eq::{clamp_eq_band_db, EQ_BAND_COUNT};
 use crate::audio::{AirPlayState, NativeAudioEngine, MAX_AIRPLAY_LATENCY_MS, MIN_AIRPLAY_LATENCY_MS};
@@ -1100,6 +1100,11 @@ async fn dispatch(
                 .ok_or_else(|| AppError::user(BAD_REQUEST))?;
             Ok(IpcData::AiConfig(state.ai.set_selection(provider, model)?))
         }
+        "ai:setOptions" => {
+            let options = AiTranslationOptions::deserialize(arg(args, 0))
+                .map_err(|_| AppError::user(BAD_REQUEST))?;
+            Ok(IpcData::AiConfig(state.ai.set_options(options)?))
+        }
         "ai:listModels" => {
             let provider = read_ai_provider(arg(args, 0))?;
             Ok(IpcData::AiConfig(state.ai.list_models(provider).await?))
@@ -1575,6 +1580,7 @@ mod tests {
             "ai:config",
             "ai:saveProvider",
             "ai:setSelection",
+            "ai:setOptions",
             "ai:listModels",
             "ai:testProvider",
             "ai:translateLyrics",

@@ -1,0 +1,230 @@
+/*
+ * 가사 영역 오른쪽 하단 원클릭 AI 번역 원형 버튼.
+ * 재생 화면 하단 접기 버튼(.collapse)과 같은 동적 곡 색상(--surface, --surface-filter)을 써서
+ * 앨범아트 배경과 자연스럽게 어우러지고 곡 전환 시 1.4s로 함께 물든다.
+ */
+.button {
+  position: absolute;
+  right: var(--quick-translate-right, 0.25rem);
+  bottom: var(--quick-translate-bottom, 0.25rem);
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background-color: var(--surface);
+  -webkit-backdrop-filter: var(--surface-filter);
+  backdrop-filter: var(--surface-filter);
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--icon-md);
+  cursor: pointer;
+  user-select: none;
+  opacity: 1;
+  transform: none;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    color var(--dur-sm) var(--ease-out),
+    opacity var(--dur-md) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.button::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+.iconStack {
+  display: inline-grid;
+  place-items: center;
+}
+
+/* IconSwap.module.css와 동일한 1×1 교차 스왑(크기·흐림·투명도). 회전 애니메이션은 안쪽 .spinner에 분리한다. */
+.layer {
+  grid-area: 1 / 1;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transform: scale(0.25);
+  filter: blur(4px);
+  pointer-events: none;
+  transition:
+    opacity 220ms var(--ease-spring),
+    transform 280ms var(--ease-spring),
+    filter 240ms var(--ease-spring);
+}
+
+/* 기본(대기) 상태: 반짝임 아이콘 */
+.button:not([data-busy]) .idleLayer {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0px);
+}
+
+/* 진행 중 상태: 평소엔 스피너, 호버·키보드 포커스 시 X(취소) 아이콘으로 교차 */
+.button[data-busy] .spinnerLayer {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0px);
+}
+
+.idleLayer > svg {
+  opacity: var(--fg-muted-alpha);
+  transition: opacity var(--dur-sm) var(--ease-out);
+}
+
+@starting-style {
+  .button {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .button:hover {
+    background-color: oklch(from var(--surface) calc(l + 0.05) c h / alpha);
+  }
+
+  .button:hover .idleLayer > svg {
+    opacity: 1;
+  }
+
+  .button[data-busy]:hover {
+    background-color: oklch(from var(--surface) calc(l + 0.12) c h / alpha);
+  }
+
+  .button[data-busy]:hover .spinnerLayer {
+    opacity: 0;
+    transform: scale(0.25);
+    filter: blur(4px);
+  }
+
+  .button[data-busy]:hover .cancelLayer {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+
+  .button[data-busy]:hover .spinner {
+    animation-play-state: paused;
+  }
+}
+
+.button:focus-visible {
+  background-color: oklch(from var(--surface) calc(l + 0.1) c h / alpha);
+}
+
+.button:focus-visible .idleLayer > svg {
+  opacity: 1;
+}
+
+.button[data-busy]:focus-visible {
+  background-color: oklch(from var(--surface) calc(l + 0.12) c h / alpha);
+}
+
+.button[data-busy]:focus-visible .spinnerLayer {
+  opacity: 0;
+  transform: scale(0.25);
+  filter: blur(4px);
+}
+
+.button[data-busy]:focus-visible .cancelLayer {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0px);
+}
+
+.button[data-busy]:focus-visible .spinner {
+  animation-play-state: paused;
+}
+
+.button:active {
+  transform: scale(0.965);
+}
+
+.button[data-busy] {
+  background-color: oklch(from var(--surface) calc(l + 0.08) c h / alpha);
+}
+
+.spinner {
+  width: 1.25rem;
+  height: 1.25rem;
+  border: 2px solid var(--control-off);
+  border-top-color: var(--control-on);
+  border-radius: 50%;
+  animation: quick-ai-spin 700ms linear infinite;
+}
+
+.button:not([data-busy]) .spinner,
+:root[data-doc-hidden] .spinner,
+:is([inert], [hidden]) .spinner {
+  animation-play-state: paused;
+}
+
+@keyframes quick-ai-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button,
+  .idleLayer > svg {
+    transition: none;
+  }
+
+  .layer,
+  .button:not([data-busy]) .idleLayer,
+  .button[data-busy] .spinnerLayer,
+  .button[data-busy]:hover .spinnerLayer,
+  .button[data-busy]:hover .cancelLayer,
+  .button[data-busy]:focus-visible .spinnerLayer,
+  .button[data-busy]:focus-visible .cancelLayer {
+    transform: none;
+    filter: none;
+    transition: opacity 120ms ease;
+  }
+
+  .button:active {
+    transform: none;
+  }
+
+  @starting-style {
+    .button {
+      transform: none;
+    }
+  }
+
+  .spinner {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .button {
+    border: 1px solid ButtonBorder;
+    background-color: ButtonFace;
+    color: ButtonText;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .idleLayer > svg {
+    opacity: 1;
+  }
+
+  .button:focus-visible {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .spinner {
+    border-color: GrayText;
+    border-top-color: Highlight;
+  }
+}

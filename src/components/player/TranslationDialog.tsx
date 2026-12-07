@@ -21,12 +21,16 @@ import {
   getProviderModels,
   refreshAiConfig,
   resolveActiveSelection,
+  resolveAiOptions,
+  setAiOptions,
   setAiSelection,
+  SPEECH_LEVEL_OPTIONS,
   translateLyricsToKorean,
+  TRANSLATION_STYLE_OPTIONS,
   useAiConfig,
 } from "@/lib/aiTranslate";
 import { api, apiErrorMessage } from "@/lib/api";
-import type { AiModelOption, AiProvider } from "@/lib/bridge";
+import type { AiModelOption, AiProvider, AiTranslationOptions } from "@/lib/bridge";
 import { formatTime } from "@/lib/lyrics";
 import { shownLyricLines, type Song } from "@/lib/song";
 import { showToast } from "@/lib/toast";
@@ -84,17 +88,31 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
   const modelGroups = useMemo<ModelGroup[]>(
     () =>
       configuredProviders
-        .map((entry) => ({
-          provider: entry.provider,
-          label: AI_PROVIDER_META[entry.provider].label,
-          models: getProviderModels(entry),
-        }))
+        .map((entry) => {
+          const models = getProviderModels(entry);
+          const savedModel =
+            aiConfig?.selectedProvider === entry.provider ? aiConfig.selectedModel?.trim() : undefined;
+          if (savedModel && !models.some((m) => m.id === savedModel)) {
+            models.unshift({ id: savedModel, label: savedModel });
+          }
+          return {
+            provider: entry.provider,
+            label: AI_PROVIDER_META[entry.provider].label,
+            models,
+          };
+        })
         .filter((group) => group.models.length > 0),
-    [configuredProviders],
+    [configuredProviders, aiConfig],
   );
 
   const resolvedDefault = useMemo(() => resolveActiveSelection(aiConfig), [aiConfig]);
   const [pickedModel, setPickedModel] = useState<ModelChoice | null>(null);
+  const [pickedOptions, setPickedOptions] = useState<AiTranslationOptions | null>(null);
+  const activeOptions = pickedOptions ?? resolveAiOptions(aiConfig);
+  const optionsRef = useRef(activeOptions);
+  useEffect(() => {
+    optionsRef.current = activeOptions;
+  }, [activeOptions]);
 
   const activeChoice = useMemo<ModelChoice | null>(() => {
     const candidate = pickedModel ?? resolvedDefault;
@@ -176,6 +194,14 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
     void setAiSelection(next.provider, next.model).catch(() => {});
   }, []);
 
+  const handleUpdateOptions = useCallback((patch: Partial<AiTranslationOptions>) => {
+    const next: AiTranslationOptions = { ...optionsRef.current, ...patch };
+    optionsRef.current = next;
+    setPickedOptions(next);
+    setAiError(null);
+    void setAiOptions(next).catch(() => {});
+  }, []);
+
   const handleAiTranslate = async () => {
     if (translating || !activeChoice || lines.length === 0) return;
     const reqId = `tr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -191,6 +217,7 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
         artist: song.artist,
         lines: lines.map((line) => line.text),
         requestId: reqId,
+        options: activeOptions,
       });
       if (!mountedRef.current || activeReqIdRef.current !== reqId) return;
       setTranslations(
@@ -239,7 +266,7 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
                 <>
                   <span className={styles.translatingStatus} role="status" aria-live="polite">
                     <span className={styles.spinner} aria-hidden="true" />
-                    번역 중…
+                    {activeOptions.polish ? "번역 · 윤문 중…" : "번역 중…"}
                   </span>
                   <button
                     type="button"
@@ -257,7 +284,7 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
                   onClick={() => void handleAiTranslate()}
                 >
                   <SparklesIcon />
-                  AI 번역
+                  {filled > 0 ? "다시 번역" : "AI 번역"}
                 </button>
               )}
               <button
@@ -292,6 +319,53 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
           </div>
         )}
       </div>
+
+      {activeChoice ? (
+        <div className={styles.optionsBar} aria-label="번역 품질 옵션">
+          <div className={styles.optionGroup} role="radiogroup" aria-label="번역 성향">
+            {TRANSLATION_STYLE_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                role="radio"
+                aria-checked={activeOptions.style === opt.value}
+                className={styles.optionChip}
+                disabled={translating || saving}
+                onClick={() => handleUpdateOptions({ style: opt.value })}
+              >
+                {opt.shortLabel}
+              </button>
+            ))}
+          </div>
+          <span className={styles.optionDivider} aria-hidden="true" />
+          <div className={styles.optionGroup} role="radiogroup" aria-label="번역 말투">
+            {SPEECH_LEVEL_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                role="radio"
+                aria-checked={activeOptions.speechLevel === opt.value}
+                className={styles.optionChip}
+                disabled={translating || saving}
+                onClick={() => handleUpdateOptions({ speechLevel: opt.value })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={activeOptions.polish}
+            className={styles.polishChip}
+            disabled={translating || saving}
+            onClick={() => handleUpdateOptions({ polish: !activeOptions.polish })}
+          >
+            {activeOptions.polish ? <CheckIcon className={styles.polishChipIcon} /> : null}
+            2단계 윤문
+          </button>
+        </div>
+      ) : null}
 
       <DialogList>
         <ol className={styles.rows}>
@@ -482,7 +556,6 @@ const ModelPicker = memo(function ModelPicker({
                       <span className={styles.modelOptionLabel}>{opt.label}</span>
                       {opt.label !== opt.id ? <span className={styles.modelOptionId}>{opt.id}</span> : null}
                     </span>
-                    {opt.recommended ? <span className={styles.modelOptionBadge}>추천</span> : null}
                     {selected ? <CheckIcon className={styles.modelOptionCheck} /> : null}
                   </button>
                 );

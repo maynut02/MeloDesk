@@ -39,6 +39,8 @@ type Props = Head & {
   /** 화면을 읽는 프로그램이 읽는 창 이름. 머리줄의 제목과 다를 때 쓴다. */
   label?: string;
   wide?: boolean;
+  /** 좌측 사이드바 + 우측 본문 2단 설정 창(닫기 버튼만 오른쪽 위에 겹쳐 둔다). */
+  split?: boolean;
   children: ReactNode;
 };
 
@@ -60,7 +62,7 @@ const UnsavedContext = createContext<((message: string | null) => void) | null>(
  * 설정 메뉴처럼 닫기 버튼이 그대로 커진 칸에서 되묻는다(TopBar.module.css의 .morph). 묻는 동안 같은 동작을 한 번 더 하면 버리고 닫는다.
  * 창 안의 다른 곳을 누르거나 계속 고치면 묻던 것을 거둔다.
  */
-export function Dialog({ open, onClose, song, title, label, wide = false, children }: Props) {
+export function Dialog({ open, onClose, song, title, label, wide = false, split = false, children }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   /** 저장하지 않은 것을 알리는 말. 없으면 null이다. */
   const unsavedRef = useRef<string | null>(null);
@@ -127,10 +129,64 @@ export function Dialog({ open, onClose, song, title, label, wide = false, childr
     return () => dialog?.close();
   }, []);
 
+  const dialogClass = split
+    ? `${styles.dialog} ${styles.split}`
+    : wide
+      ? `${styles.dialog} ${styles.wide}`
+      : styles.dialog;
+
+  const closeControl = (
+    <div ref={closeAnchorRef} className={`${topbar.menuAnchor} ${styles.closeAnchor}`}>
+      <button
+        ref={closeButtonRef}
+        type="button"
+        className={`${button.icon} ${button.filled} ${button.muted} ${styles.close}`}
+        aria-label="닫기"
+        data-tooltip=""
+        data-shortcut="Esc"
+        onClick={(event) => requestClose(event.timeStamp)}
+      >
+        <CloseIcon />
+      </button>
+      {/* 닫힐 때도 사라지는 애니메이션을 보이도록 늘 그려 두고 hidden으로 숨긴다. */}
+      <div ref={closePanelRef} className={`${topbar.morph} ${topbar.menu} ${styles.closePanel}`} hidden={!closeAsking}>
+        <p className={`${topbar.menuTitle} ${topbar.reveal}`} style={revealOrder(0)} aria-hidden="true">
+          닫기
+        </p>
+        <div className={`${topbar.menuBox} ${topbar.menuConfirm} ${topbar.reveal}`} style={revealOrder(1)}>
+          <p className={styles.askText} role="alert">
+            {closeMessage} 닫으면 변경 내용이 사라집니다.
+          </p>
+          <div className={group.group}>
+            <button
+              type="button"
+              className={`${button.pill} ${button.danger}`}
+              onClick={() => dialogRef.current?.close()}
+            >
+              저장하지 않고 닫기
+            </button>
+            {/* 잘못 눌러도 잃는 것이 없는 쪽을 밝은 버튼으로 둔다. */}
+            <button
+              ref={keepRef}
+              type="button"
+              className={`${button.pill} ${button.primary}`}
+              onClick={() => {
+                setCloseAsking(false);
+                if (returnFocusRef.current instanceof HTMLElement) returnFocusRef.current.focus();
+              }}
+            >
+              계속 수정
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <dialog
       ref={dialogRef}
-      className={wide ? `${styles.dialog} ${styles.wide}` : styles.dialog}
+      className={dialogClass}
       aria-label={label}
       aria-labelledby={label ? undefined : titleId}
       // 닫혔다는 알림은 닫힌 뒤에 따로 온다. 그사이 다시 열렸으면 닫힌 것이 아니다. 개발 모드(StrictMode)는 처음 그릴 때
@@ -176,67 +232,32 @@ export function Dialog({ open, onClose, song, title, label, wide = false, childr
       <div className={styles.body}>
         {session > 0 ? (
           <>
-            <header className={styles.header}>
-              {song ? (
-                // 자동 생성 음원 썸네일은 16:9 가운데에 정사각형 앨범아트가 있다. 가운데 정사각형만 보인다.
-                <img className={styles.thumb} src={smallThumbnailUrl(song.videoId)} width={56} height={56} decoding="async" alt="" />
-              ) : null}
-              <div className={styles.heading}>
-                <h2 id={titleId} className={styles.title}>
-                  <MarqueeText text={song ? song.title : title} />
+            {split ? (
+              <>
+                <h2 id={titleId} className={styles.srOnly}>
+                  {song ? song.title : title}
                 </h2>
+                <div className={styles.splitClose}>{closeControl}</div>
+              </>
+            ) : (
+              <header className={styles.header}>
                 {song ? (
-                  <p className={styles.artist}>
-                    <ArtistLine names={song.artists} ids={song.info?.artistIds} fallback={song.artist} />
-                  </p>
+                  // 자동 생성 음원 썸네일은 16:9 가운데에 정사각형 앨범아트가 있다. 가운데 정사각형만 보인다.
+                  <img className={styles.thumb} src={smallThumbnailUrl(song.videoId)} width={56} height={56} decoding="async" alt="" />
                 ) : null}
-              </div>
-              <div ref={closeAnchorRef} className={`${topbar.menuAnchor} ${styles.closeAnchor}`}>
-                <button
-                  ref={closeButtonRef}
-                  type="button"
-                  className={`${button.icon} ${button.filled} ${button.muted} ${styles.close}`}
-                  aria-label="닫기"
-                  data-tooltip=""
-                  data-shortcut="Esc"
-                  onClick={(event) => requestClose(event.timeStamp)}
-                >
-                  <CloseIcon />
-                </button>
-                {/* 닫힐 때도 사라지는 애니메이션을 보이도록 늘 그려 두고 hidden으로 숨긴다. */}
-                <div ref={closePanelRef} className={`${topbar.morph} ${topbar.menu} ${styles.closePanel}`} hidden={!closeAsking}>
-                  <p className={`${topbar.menuTitle} ${topbar.reveal}`} style={revealOrder(0)} aria-hidden="true">
-                    닫기
-                  </p>
-                  <div className={`${topbar.menuBox} ${topbar.menuConfirm} ${topbar.reveal}`} style={revealOrder(1)}>
-                    <p className={styles.askText} role="alert">
-                      {closeMessage} 닫으면 변경 내용이 사라집니다.
+                <div className={styles.heading}>
+                  <h2 id={titleId} className={styles.title}>
+                    <MarqueeText text={song ? song.title : title} />
+                  </h2>
+                  {song ? (
+                    <p className={styles.artist}>
+                      <ArtistLine names={song.artists} ids={song.info?.artistIds} fallback={song.artist} />
                     </p>
-                    <div className={group.group}>
-                      <button
-                        type="button"
-                        className={`${button.pill} ${button.danger}`}
-                        onClick={() => dialogRef.current?.close()}
-                      >
-                        저장하지 않고 닫기
-                      </button>
-                      {/* 잘못 눌러도 잃는 것이 없는 쪽을 밝은 버튼으로 둔다. */}
-                      <button
-                        ref={keepRef}
-                        type="button"
-                        className={`${button.pill} ${button.primary}`}
-                        onClick={() => {
-                          setCloseAsking(false);
-                          if (returnFocusRef.current instanceof HTMLElement) returnFocusRef.current.focus();
-                        }}
-                      >
-                        계속 수정
-                      </button>
-                    </div>
-                  </div>
+                  ) : null}
                 </div>
-              </div>
-            </header>
+                {closeControl}
+              </header>
+            )}
             <UnsavedContext.Provider value={setUnsaved}>
               <Fragment key={session}>{children}</Fragment>
             </UnsavedContext.Provider>

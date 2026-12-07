@@ -19,6 +19,7 @@ import scrollFade from "@/components/ScrollFade.module.css";
 import { SegmentedTabs, type TabOption } from "@/components/SegmentedTabs";
 import topbar from "@/components/topbar/TopBar.module.css";
 import { LikeButton } from "@/components/tracks/LikeButton";
+import { shouldOfferKoreanTranslation } from "@/lib/aiTranslate";
 import { api } from "@/lib/api";
 import { locate, nextLyricCueMs } from "@/lib/lyrics";
 import { markLyricsSaved } from "@/lib/lyricsPresence";
@@ -35,6 +36,7 @@ import { LyricsView, PlainLyricsView, type LyricsViewHandle } from "./LyricsView
 import { useNowPlaying } from "./nowPlayingContext";
 import { PlayerCover } from "./PlayerCover";
 import { EmbeddedQueue } from "./QueuePanel";
+import { QuickTranslateButton } from "./QuickTranslateButton";
 import { SongMenu } from "./SongMenu";
 import { Transport, VolumeControl, type TransportFlipRefs } from "./Transport";
 import type { Clock } from "./usePlaybackClock";
@@ -248,14 +250,15 @@ type TeaserPosition = { index: number; live: boolean; interludeBefore: number | 
 const INITIAL_TEASER_POS: TeaserPosition = { index: -1, live: false, interludeBefore: null };
 
 /**
- * 좁은 창(≤ 860px) 기본 플레이어 뷰 하단의 1줄 네이티브 가사.
- * 별도 상자 없이 LyricsView와 같은 타이포그래피로 현재 줄(또는 간주 직후 다가올 줄)을 한 줄만 보여 주고,
+ * 좁은 창(≤ 860px) 기본 플레이어 뷰 하단의 네이티브 가사 미리보기.
+ * 별도 상자 없이 LyricsView와 같은 타이포그래피로 현재 줄(번역이 켜져 있으면 원문 1줄 + 번역 1줄, 없으면 원문 최대 2줄)을 보여 주고,
  * 누르면 그 줄을 기준점으로 전체 가사가 자연스럽게 펼쳐진다. 가사가 없으면 가사 추가 창을 연다.
  */
 const NarrowLyricTeaser = memo(function NarrowLyricTeaser({
   teaserRef,
   lines,
   synced,
+  showTranslation,
   clock,
   active,
   onOpenLyrics,
@@ -264,6 +267,7 @@ const NarrowLyricTeaser = memo(function NarrowLyricTeaser({
   teaserRef: RefObject<HTMLButtonElement | null>;
   lines: readonly LyricLine[];
   synced: boolean;
+  showTranslation: boolean;
   clock: Clock;
   active: boolean;
   onOpenLyrics: () => void;
@@ -291,36 +295,43 @@ const NarrowLyricTeaser = memo(function NarrowLyricTeaser({
     );
   }, [active, clock, lines, synced]);
 
-  const firstLine = useMemo(() => lines.find((line) => line.text.trim() !== "")?.text ?? null, [lines]);
+  const firstLine = useMemo(() => lines.find((line) => line.text.trim() !== "") ?? null, [lines]);
   const hasLyrics = lines.length > 0;
-  let displayText = "등록된 가사가 없습니다";
+  let displayLine: LyricLine | null = null;
   let displayKey = "empty";
   let isLive = false;
   let isPlain = false;
 
   if (hasLyrics && synced) {
-    const liveText = pos.live ? lines[pos.index]?.text : undefined;
-    const upcomingText = pos.interludeBefore !== null ? lines[pos.interludeBefore]?.text : undefined;
-    const recentText = pos.index >= 0 ? lines[pos.index]?.text : undefined;
-    if (liveText) {
-      displayText = liveText;
+    const liveLine = pos.live && lines[pos.index]?.text ? lines[pos.index] : undefined;
+    const upcomingLine =
+      pos.interludeBefore !== null && lines[pos.interludeBefore]?.text
+        ? lines[pos.interludeBefore]
+        : undefined;
+    const recentLine = pos.index >= 0 && lines[pos.index]?.text ? lines[pos.index] : undefined;
+    if (liveLine) {
+      displayLine = liveLine;
       displayKey = `s:${pos.index}`;
       isLive = true;
-    } else if (upcomingText) {
-      displayText = upcomingText;
+    } else if (upcomingLine) {
+      displayLine = upcomingLine;
       displayKey = `s:${pos.interludeBefore}`;
-    } else if (recentText) {
-      displayText = recentText;
+    } else if (recentLine) {
+      displayLine = recentLine;
       displayKey = `s:${pos.index}`;
     } else if (firstLine) {
-      displayText = firstLine;
+      displayLine = firstLine;
       displayKey = "s:0";
     }
   } else if (hasLyrics && firstLine) {
-    displayText = firstLine;
-    displayKey = `p:${firstLine}`;
+    displayLine = firstLine;
+    displayKey = `p:${firstLine.text}`;
     isPlain = true;
   }
+
+  const displayText = displayLine?.text ?? "등록된 가사가 없습니다";
+  const displayTranslation =
+    showTranslation && displayLine?.translation?.trim() ? displayLine.translation.trim() : null;
 
   const [swapState, setSwapState] = useState({ key: displayKey, count: 0 });
   if (swapState.key !== displayKey) {
@@ -332,19 +343,29 @@ const NarrowLyricTeaser = memo(function NarrowLyricTeaser({
       ref={teaserRef}
       type="button"
       className={styles.lyricTeaser}
-      aria-label={hasLyrics ? `가사 펼치기: ${displayText}` : "등록된 가사가 없습니다 · 가사 추가"}
+      aria-label={
+        hasLyrics
+          ? displayTranslation
+            ? `가사 펼치기: ${displayText} (${displayTranslation})`
+            : `가사 펼치기: ${displayText}`
+          : "등록된 가사가 없습니다 · 가사 추가"
+      }
       data-empty={!hasLyrics || undefined}
       data-live={isLive || undefined}
       data-plain={isPlain || undefined}
+      data-translated={displayTranslation ? "" : undefined}
       data-no-sheet-drag=""
       onClick={hasLyrics ? onOpenLyrics : onAddLyrics}
     >
       <span
         key={swapState.count}
-        className={styles.lyricTeaserText}
+        className={styles.lyricTeaserContent}
         data-swapped={swapState.count > 0 || undefined}
       >
-        {displayText}
+        <span className={styles.lyricTeaserText}>{displayText}</span>
+        {displayTranslation ? (
+          <span className={styles.lyricTeaserTranslation}>{displayTranslation}</span>
+        ) : null}
       </span>
     </button>
   );
@@ -405,6 +426,10 @@ export const SongPlayer = memo(function SongPlayer({
   const toggleTranslation = useCallback(() => {
     lyricsHandleRef.current?.captureTranslationFlip();
     setShowTranslation((value) => !value);
+  }, []);
+  const handleBeforeQuickTranslateReload = useCallback(() => {
+    lyricsHandleRef.current?.captureTranslationFlip();
+    setShowTranslation(true);
   }, []);
   const openLyricsDialog = useCallback(() => setLyricsTab("search"), []);
   const openOffsetDialog = useCallback(() => setOffsetOpen(true), []);
@@ -787,13 +812,27 @@ export const SongPlayer = memo(function SongPlayer({
 
   const activeLines = song.lines.length > 0 ? song.lines : (song.musicLyrics?.lines ?? EMPTY_LINES);
   const activeSynced = song.lines.length > 0 ? song.lyricsSynced : Boolean(song.musicLyrics?.synced);
+  const showQuickTranslate = useMemo(
+    () => !hasTranslation && !translationOpen && shouldOfferKoreanTranslation(activeLines),
+    [hasTranslation, translationOpen, activeLines],
+  );
+  const quickTranslateButton = showQuickTranslate ? (
+    <QuickTranslateButton
+      key={`quick-translate:${song.videoId}`}
+      song={song}
+      lines={activeLines}
+      synced={activeSynced}
+      onBeforeReload={handleBeforeQuickTranslateReload}
+      className={styles.quickTranslate}
+    />
+  ) : null;
 
   const lyricsContent =
     song.lines.length > 0 ? (
       song.lyricsSynced ? (
         <LyricsView
           ref={lyricsHandleRef}
-          key={song.videoId}
+          key={`lyrics:${song.videoId}`}
           lines={song.lines}
           clock={clock}
           showTranslation={showTranslation && hasTranslation}
@@ -805,7 +844,7 @@ export const SongPlayer = memo(function SongPlayer({
         // 곡이 바뀌면 맨 위부터 다시 보인다.
         <PlainLyricsView
           ref={lyricsHandleRef}
-          key={song.videoId}
+          key={`lyrics:${song.videoId}`}
           lines={song.lines}
           showTranslation={showTranslation && hasTranslation}
         />
@@ -813,7 +852,8 @@ export const SongPlayer = memo(function SongPlayer({
     ) : song.musicLyrics ? (
       song.musicLyrics.synced ? (
         <LyricsView
-          key={song.videoId}
+          ref={lyricsHandleRef}
+          key={`lyrics:${song.videoId}`}
           lines={song.musicLyrics.lines}
           clock={clock}
           showTranslation={false}
@@ -825,7 +865,8 @@ export const SongPlayer = memo(function SongPlayer({
       ) : (
         // 저장된 가사가 없으면 YouTube Music이 주는 가사를 보인다. 저장하면 같은 자리에서 저장된 가사로 바뀐다(보던 곳이 그대로다).
         <PlainLyricsView
-          key={song.videoId}
+          ref={lyricsHandleRef}
+          key={`lyrics:${song.videoId}`}
           lines={song.musicLyrics.lines}
           showTranslation={false}
           note={musicLyricsNote}
@@ -890,10 +931,11 @@ export const SongPlayer = memo(function SongPlayer({
 
           {narrow && !compact ? (
             <NarrowLyricTeaser
-              key={song.videoId}
+              key={`teaser:${song.videoId}`}
               teaserRef={teaserRef}
               lines={activeLines}
               synced={activeSynced}
+              showTranslation={showTranslation && hasTranslation}
               clock={clock}
               active={active}
               onOpenLyrics={toggleLyrics}
@@ -960,6 +1002,7 @@ export const SongPlayer = memo(function SongPlayer({
             >
               <div ref={lyricsInnerRef} className={styles.lyricsDrawerInner} data-fade-in={lyricsFadeIn || undefined}>
                 {lyricsContent}
+                {!lyricsClosing ? quickTranslateButton : null}
               </div>
             </section>
           ) : null}
@@ -998,6 +1041,7 @@ export const SongPlayer = memo(function SongPlayer({
         {!narrow ? (
           <section className={styles.lyrics} aria-label="가사" data-touch-scroll="">
             {lyricsContent}
+            {quickTranslateButton}
           </section>
         ) : null}
       </main>

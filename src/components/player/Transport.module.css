@@ -294,17 +294,8 @@
   --button-icon: 1.625rem;
 }
 
-/* 좁은·낮은 창에서는 재생 버튼과 제목 크기를 비율에 맞춰 정돈해 480×600에서도 여유를 지킨다. */
+/* 좁은·낮은 창에서는 재생 버튼 크기만 비율에 맞춰 정돈해 480×600에서도 여유를 지키고, 곡 제목·아티스트 글자 크기는 그대로 유지한다. */
 @media (max-width: 860px), (max-height: 680px) {
-  .title {
-    font-size: var(--text-heading);
-  }
-
-  .artist {
-    margin-top: 0.125rem;
-    font-size: var(--text-body);
-  }
-
   .play {
     --button-size: 4rem;
     --button-icon: 3rem;

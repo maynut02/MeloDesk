@@ -3,7 +3,7 @@ import pillLink from "@/components/PillLink.module.css";
 import { Backdrop } from "@/components/player/Backdrop";
 import { usePageTitle } from "@/lib/title";
 import { Link } from "@/router";
-import styles from "./search/search.module.css";
+import page from "./page.module.css";
 
 /** 없는 화면 주소, 없는 영상의 재생 화면에 보이는 안내 */
 export function NotFoundPage({ message = "페이지를 찾을 수 없습니다." }: { message?: string }) {
@@ -12,8 +12,8 @@ export function NotFoundPage({ message = "페이지를 찾을 수 없습니다."
     <>
       <Backdrop />
       <PageScroll>
-        <main className={styles.main}>
-          <p className={styles.message}>
+        <main className={page.main}>
+          <p className={page.message}>
             {message}{" "}
             <Link href="/" className={pillLink.link}>
               홈으로

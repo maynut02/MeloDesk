@@ -128,11 +128,23 @@ export type TranslationSeed = {
 /** AI 가사 번역 프로바이더 */
 export type AiProvider = "openai" | "anthropic" | "gemini" | "custom";
 
+/** AI 번역 성향: 자연스러운 의역 vs 원문 충실 */
+export type TranslationStyle = "natural" | "faithful";
+
+/** AI 번역 말투: 곡에 맞춰 자동 통일 vs 반말 고정 vs 해요체 고정 */
+export type SpeechLevel = "auto" | "casual" | "polite";
+
+/** AI 가사 번역 품질·성향 옵션 */
+export type AiTranslationOptions = {
+  style: TranslationStyle;
+  speechLevel: SpeechLevel;
+  polish: boolean;
+};
+
 /** AI 번역 모델 선택 항목 */
 export type AiModelOption = {
   id: string;
   label: string;
-  recommended?: boolean;
 };
 
 /** 프로바이더별 요약(원본 API 키는 백엔드 밖으로 노출되지 않는다) */
@@ -143,7 +155,6 @@ export type AiProviderSummary = {
   keyHint: string | null;
   baseUrl: string | null;
   customModel: string | null;
-  curatedModels: AiModelOption[];
   fetchedModels: string[];
 };
 
@@ -152,6 +163,7 @@ export type AiConfigSummary = {
   providers: AiProviderSummary[];
   selectedProvider: AiProvider | null;
   selectedModel: string | null;
+  options: AiTranslationOptions;
 };
 
 /** 프로바이더 설정 저장 요청 */
@@ -162,6 +174,7 @@ export type SaveAiProviderInput = {
   customModel?: string;
   selectAsDefault?: boolean;
   activeModel?: string;
+  fetchedModels?: string[];
 };
 
 /** 프로바이더 연결 테스트 요청 */
@@ -186,6 +199,7 @@ export type TranslateLyricsInput = {
   artist: string;
   lines: string[];
   requestId?: string;
+  options?: AiTranslationOptions;
 };
 
 /** AI 한국어 가사 번역 결과 */
@@ -350,6 +364,8 @@ export type Requests = {
   "ai:saveProvider": (input: SaveAiProviderInput) => AiConfigSummary;
   /** 마지막으로 선택한 AI 프로바이더와 모델을 저장한다. */
   "ai:setSelection": (provider: AiProvider, model: string) => AiConfigSummary;
+  /** AI 번역 성향·말투·2단계 윤문 옵션을 저장한다. */
+  "ai:setOptions": (options: AiTranslationOptions) => AiConfigSummary;
   /** 설정된 프로바이더에서 사용 가능한 모델 목록을 새로고침한다. */
   "ai:listModels": (provider: AiProvider) => AiConfigSummary;
   /** API 키와 주소로 연결 가능 여부 및 모델 목록을 확인한다. */
@@ -439,6 +455,7 @@ const LISTED: Record<Channel, true> = {
   "ai:config": true,
   "ai:saveProvider": true,
   "ai:setSelection": true,
+  "ai:setOptions": true,
   "ai:listModels": true,
   "ai:testProvider": true,
   "ai:translateLyrics": true,

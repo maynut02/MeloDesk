@@ -1,56 +1,195 @@
-.tabs {
-  display: grid;
-  width: 100%;
+/* 시안 3: 좌측 사이드바 마스터-디테일 2단 AI 번역 설정 창 */
+.splitShell {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
 }
 
-.panel {
+.sideRail {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 0.875rem;
+  width: 11.25rem;
+  padding: var(--pad) 0.625rem;
+  background-color: rgb(0 0 0 / 0.18);
+  box-shadow: inset -1px 0 0 rgb(255 255 255 / 0.08);
+}
+
+.railTitle {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-height: var(--control-size);
+  padding: 0 0.625rem;
+  font-size: var(--text-title);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.railNav {
   display: flex;
   flex: 1;
   flex-direction: column;
   gap: 0.75rem;
   min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
-.panel[data-enter] {
-  animation: ai-panel-in var(--dur-xl) var(--ease-out) both;
+.railGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1875rem;
 }
 
-.panel[data-enter="forward"] {
-  --enter-from: 20px;
+.railGroupLabel {
+  padding: 0.25rem 0.625rem 0.125rem;
+  color: var(--fg-placeholder);
+  font-size: var(--text-caption);
+  font-weight: 600;
 }
 
-.panel[data-enter="back"] {
-  --enter-from: -20px;
+.railDivider {
+  flex: none;
+  height: 1px;
+  margin-inline: 0.375rem;
+  background-image: var(--divider-line);
 }
 
-@keyframes ai-panel-in {
-  from {
-    opacity: 0;
-    transform: translateX(var(--enter-from));
+.railItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0.4375rem 0.625rem;
+  border: 0;
+  border-radius: 0.75rem;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-body);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    color var(--dur-sm) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.railItem:active {
+  transform: scale(0.98);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .railItem:hover {
+    background-color: var(--glass);
+    color: var(--fg);
   }
 }
 
-.providerHeader {
+.railItem[aria-selected="true"] {
+  background-color: var(--glass-active);
+  color: var(--fg);
+}
+
+.railItem:focus-visible {
+  outline-offset: -2px;
+}
+
+.railItemStacked {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 0.125rem;
+  padding-block: 0.5rem;
+}
+
+.railItemLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.railItemSub {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--fg-placeholder);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.railItem[aria-selected="true"] .railItemSub {
+  color: var(--fg-muted);
+}
+
+.connDot {
+  flex: none;
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 50%;
+  background-color: oklch(78% 0.14 150);
+}
+
+.railFooter {
+  flex: none;
+  padding: 0.25rem 0.625rem 0;
+  color: var(--fg-placeholder);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+
+.mainPane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--pad);
+}
+
+.paneBody {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 0;
+  animation: ai-pane-in var(--dur-md) var(--ease-out) both;
+}
+
+@keyframes ai-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+/* 오른쪽 위 Dialog 닫기 버튼(2.5rem)과 겹치지 않게 오른쪽 여백 확보 */
+.paneHeader {
   display: flex;
   flex: none;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-}
-
-.providerTitleRow {
-  display: flex;
-  align-items: center;
   gap: 0.5rem;
-  min-width: 0;
+  min-height: var(--control-size);
+  padding-right: 3rem;
 }
 
-.providerName {
+.paneTitle {
   font-size: var(--text-title);
   font-weight: 700;
+  line-height: 1.3;
 }
 
 .statusBadge {
+  flex: none;
   padding: 0.125rem 0.5rem;
   border-radius: 999px;
   background-color: var(--glass);
@@ -64,18 +203,68 @@
   color: var(--control-hole);
 }
 
-.compactPill {
-  --button-size: 2rem;
-  --button-pad: 0.75rem;
+/* 이미 연결된 프로바이더의 1줄 요약 바 */
+.keyBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  min-height: 3rem;
+  padding: 0.5rem 0.75rem 0.5rem 0.875rem;
+  border-radius: 1rem;
+  background-color: var(--glass);
+}
 
+.keyBarInfo {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.keyBarLabel {
+  flex: none;
   font-size: var(--text-meta);
+  font-weight: 600;
+}
+
+.keyBarMask {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: var(--text-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keyBarActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.compactPill {
+  --button-size: 1.875rem;
+  --button-pad: 0.6875rem;
+
+  font-size: var(--text-caption);
+}
+
+.inlineTestPill {
+  --button-size: 1.75rem;
+  --button-pad: 0.625rem;
+
+  font-size: var(--text-caption);
 }
 
 .fields {
   display: flex;
   flex: none;
   flex-direction: column;
-  gap: 0.75rem;
+  gap: 0.625rem;
 }
 
 .fieldGroup {
@@ -89,6 +278,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+}
+
+.fieldActions {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
 }
 
 .fieldLabel {
@@ -107,6 +302,7 @@
   font: inherit;
   font-size: var(--text-caption);
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   user-select: none;
   transition:
@@ -119,12 +315,12 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .textAction:hover {
+  .textAction:hover:not(:disabled) {
     background-color: var(--glass);
     color: var(--fg);
   }
 
-  .textAction[data-danger]:hover {
+  .textAction[data-danger]:hover:not(:disabled) {
     background-color: var(--danger-glass);
     color: var(--danger);
   }
@@ -133,6 +329,11 @@
 .textAction:focus-visible {
   background-color: var(--glass-hover);
   outline-offset: -2px;
+}
+
+.textAction:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .input,
@@ -207,7 +408,7 @@
 
 .feedback {
   flex: none;
-  padding: 0.5rem 1rem;
+  padding: 0.5rem 0.875rem;
   border-radius: 999px;
   background-color: var(--danger-glass);
   color: var(--danger);
@@ -229,20 +430,30 @@
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  margin-top: 0.25rem;
 }
 
 .refreshButton {
-  --button-size: 2rem;
-  --button-pad: 0.75rem;
+  --button-size: 1.875rem;
+  --button-pad: 0.6875rem;
 
-  font-size: var(--text-meta);
+  font-size: var(--text-caption);
+}
+
+.modelEmptyHint {
+  margin: 0.25rem 0 0.0625rem;
+  padding: 0.625rem 0.875rem;
+  border-radius: 1rem;
+  background-color: var(--glass);
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  word-break: keep-all;
 }
 
 .modelList {
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 0.3125rem;
   padding-block: 0.25rem 0.5rem;
 }
 
@@ -252,9 +463,9 @@
   gap: 0.5rem;
   width: 100%;
   min-height: var(--control-size);
-  padding: 0.5rem 1rem;
+  padding: 0.5rem 0.875rem;
   border: 0;
-  border-radius: var(--control-radius);
+  border-radius: 1rem;
   background-color: var(--glass);
   color: inherit;
   font: inherit;
@@ -303,16 +514,6 @@
   white-space: nowrap;
 }
 
-.recommendedBadge {
-  flex: none;
-  padding: 0.125rem 0.5rem;
-  border-radius: 999px;
-  background-color: var(--glass-hover);
-  color: var(--fg);
-  font-size: var(--text-caption);
-  font-weight: 600;
-}
-
 .checkIcon {
   flex: none;
   font-size: var(--icon-sm);
@@ -321,7 +522,7 @@
 .customModelCard {
   display: flex;
   flex-direction: column;
-  border-radius: var(--control-radius);
+  border-radius: 1rem;
   background-color: var(--glass);
   transition: background-color var(--dur-sm) var(--ease-out);
 }
@@ -342,9 +543,9 @@
   gap: 0.5rem;
   width: 100%;
   min-height: var(--control-size);
-  padding: 0.5rem 1rem;
+  padding: 0.5rem 0.875rem;
   border: 0;
-  border-radius: var(--control-radius);
+  border-radius: 1rem;
   background: none;
   color: inherit;
   font: inherit;
@@ -400,24 +601,395 @@
   outline: none;
 }
 
+/* 번역 품질 전용 패널 */
+.qualityScroll {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 0;
+  margin-inline: calc(-1 * var(--pad));
+  padding: 0.125rem var(--pad) 0.5rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.qualityCard {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem 0.875rem;
+  border-radius: 1rem;
+  background-color: var(--glass);
+}
+
+.qualityHint {
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  word-break: keep-all;
+}
+
+.segGroup {
+  --seg-pad: 0.2rem;
+  --seg-gap: 0.2rem;
+  --seg-width: calc((100% - 2 * var(--seg-pad) - (var(--seg-count) - 1) * var(--seg-gap)) / var(--seg-count));
+
+  position: relative;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: var(--seg-gap);
+  width: 100%;
+  padding: var(--seg-pad);
+  border-radius: 999px;
+  background-color: var(--glass);
+}
+
+.segIndicator {
+  position: absolute;
+  top: var(--seg-pad);
+  bottom: var(--seg-pad);
+  left: var(--seg-pad);
+  width: var(--seg-width);
+  border-radius: 999px;
+  background-color: var(--glass-active);
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+  transform: translateX(calc(var(--seg-index) * (100% + var(--seg-gap))));
+  transition: transform 240ms var(--ease-out);
+}
+
+.segOption {
+  position: relative;
+  min-width: 0;
+  min-height: 2rem;
+  padding: 0 0.5rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: var(--text-meta);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    color var(--dur-md) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.segOption:not([aria-checked="true"]):active {
+  transform: scale(0.97);
+}
+
+.segOption[aria-checked="true"] {
+  color: var(--fg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .segOption:hover {
+    color: var(--fg);
+  }
+}
+
+.segOption:focus-visible {
+  outline-offset: -2px;
+}
+
+.switchRow {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: var(--control-size);
+  padding: 0.75rem 0.875rem;
+  border: 0;
+  border-radius: 1rem;
+  background-color: var(--glass);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--dur-sm) var(--ease-out),
+    transform var(--dur-xs) var(--ease-out);
+}
+
+.switchRow:active {
+  transform: scale(0.985);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .switchRow:hover {
+    background-color: var(--glass-hover);
+  }
+}
+
+.switchRow:focus-visible {
+  background-color: var(--glass-hover);
+  outline-offset: -2px;
+}
+
+.switchText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.1875rem;
+  min-width: 0;
+}
+
+.switchTitle {
+  font-size: var(--text-meta);
+  font-weight: 600;
+}
+
+.switchDesc {
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
+  line-height: 1.4;
+  word-break: keep-all;
+}
+
+/* 설정 메뉴(TopBar.module.css)와 동일한 스위치 기하·동적 색상 토큰 */
+.switchTrack {
+  --width: 2rem;
+  --knob: 0.875rem;
+  --inset: 0.125rem;
+
+  position: relative;
+  flex: none;
+  width: var(--width);
+  height: calc(var(--knob) + 2 * var(--inset));
+  border-radius: 999px;
+  background-color: var(--control-off);
+  transition: background-color var(--dur-sm) var(--ease-out);
+}
+
+.switchTrack::after {
+  content: "";
+  position: absolute;
+  top: var(--inset);
+  left: var(--inset);
+  width: var(--knob);
+  height: var(--knob);
+  border-radius: 50%;
+  background-color: var(--fg);
+  transition:
+    transform var(--dur-sm) var(--ease-out),
+    background-color var(--dur-sm) var(--ease-out);
+}
+
+.switchRow[aria-checked="true"] .switchTrack {
+  background-color: var(--control-on);
+}
+
+.switchRow[aria-checked="true"] .switchTrack::after {
+  background-color: var(--control-hole);
+  transform: translateX(calc(var(--width) - var(--knob) - 2 * var(--inset)));
+}
+
+.previewCard {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.75rem 0.875rem;
+  border-radius: 1rem;
+  background-color: rgb(255 255 255 / 0.045);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.07);
+}
+
+.previewTag {
+  color: var(--fg-placeholder);
+  font-size: var(--text-caption);
+  font-weight: 600;
+}
+
+.previewSrc {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-weight: 600;
+}
+
+.previewKo {
+  color: var(--fg);
+  font-size: var(--text-meta);
+  font-weight: 600;
+}
+
+/* 좁은 창에서는 좌측 사이드바가 상단 가로 내비게이션 줄로 자연스럽게 접힌다. */
+@media (max-width: 640px) {
+  .splitShell {
+    flex-direction: column;
+  }
+
+  .sideRail {
+    width: auto;
+    gap: 0.625rem;
+    padding: var(--pad) var(--pad) 0.75rem;
+    box-shadow: inset 0 -1px 0 rgb(255 255 255 / 0.08);
+  }
+
+  .railTitle {
+    min-height: var(--control-size);
+    display: flex;
+    align-items: center;
+    padding: 0 3rem 0 0;
+  }
+
+  .railNav {
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    gap: 0.375rem;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .railGroup {
+    flex-direction: row;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .railGroupLabel,
+  .railItemSub,
+  .railFooter {
+    display: none;
+  }
+
+  .railDivider {
+    width: 1px;
+    height: 1.25rem;
+    margin-inline: 0.125rem;
+    background-image: none;
+    background-color: rgb(255 255 255 / 0.14);
+  }
+
+  .railItem,
+  .railItemStacked {
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    width: auto;
+    min-height: 2rem;
+    padding: 0 0.75rem;
+    border-radius: 999px;
+    font-size: var(--text-meta);
+  }
+
+  .mainPane {
+    padding-bottom: calc(var(--pad) + env(safe-area-inset-bottom));
+  }
+
+  .paneHeader {
+    min-height: 0;
+    padding-right: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .panel[data-enter] {
+  .paneBody {
     animation: none;
   }
 
+  .railItem,
   .textAction,
   .input,
   .inputBox,
   .modelRow,
   .customModelCard,
-  .customModelInput {
+  .customModelInput,
+  .segIndicator,
+  .segOption,
+  .switchRow,
+  .switchTrack,
+  .switchTrack::after {
     transition: none;
+  }
+
+  .railItem:active,
+  .segOption:not([aria-checked="true"]):active,
+  .switchRow:active {
+    transform: none;
   }
 }
 
 @media (forced-colors: active) {
-  .statusBadge,
-  .recommendedBadge {
+  .sideRail {
+    background-color: Canvas;
+    box-shadow: none;
+    border-right: 1px solid CanvasText;
+  }
+
+  .railItem[aria-selected="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .railItem[aria-selected="true"] .railItemSub {
+    color: HighlightText;
+  }
+
+  .connDot {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .keyBar,
+  .qualityCard,
+  .previewCard,
+  .segGroup,
+  .switchRow {
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+    color: CanvasText;
+    box-shadow: none;
+  }
+
+  .segIndicator {
+    display: none;
+  }
+
+  .segOption[aria-checked="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .switchTrack {
+    forced-color-adjust: none;
+    border: 1px solid ButtonBorder;
+    background-color: Canvas;
+  }
+
+  .switchTrack::after {
+    top: calc(var(--inset) - 1px);
+    left: calc(var(--inset) - 1px);
+    background-color: CanvasText;
+  }
+
+  .switchRow[aria-checked="true"] .switchTrack {
+    border-color: Highlight;
+    background-color: Highlight;
+  }
+
+  .switchRow[aria-checked="true"] .switchTrack::after {
+    background-color: HighlightText;
+  }
+
+  .statusBadge {
     border: 1px solid ButtonBorder;
   }
 
