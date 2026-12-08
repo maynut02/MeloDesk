@@ -136,7 +136,7 @@
   position: absolute;
   top: var(--pad);
   right: var(--pad);
-  z-index: 6;
+  z-index: 30;
 }
 
 .splitClose > .closeAnchor {
@@ -184,11 +184,13 @@
  * 닫기 버튼과 거기서 펼쳐지는 칸(저장하지 않은 것이 있을 때 닫을지 묻는다). 설정 메뉴처럼 버튼이 그대로 커져 패널이 된다
  * (TopBar.module.css의 .menuAnchor·.morph·.menu). 버튼은 설정 버튼과 같은 크기(2.5rem)라 패널의 모서리와 줄어든 모양도 같다.
  * 패널은 창 안에서 펼쳐진다(창은 모서리를 자르므로 넘치면 잘린다). 폭은 좁은 화면의 창에도 들어가는 값이다.
- * TopBar.module.css의 같은 무게 규칙을 이기도록 부모를 붙여 쓴다.
+ * TopBar.module.css의 같은 무게 규칙(.menuAnchor의 z-index: 2)을 이기고 본문 안의 도구 막대·드롭다운(.aiBar, .modelMenu 등)보다
+ * 늘 위에 쌓이도록 부모를 붙여 z-index: 30으로 올린다.
  */
 .header > .closeAnchor {
   --menu-width: 21rem;
 
+  z-index: 30;
   align-self: flex-start;
 }
 
@@ -307,6 +309,11 @@
  * 패널은 그 줄의 자리를 아래에 비운 채 묻는 말만 담는다. 줄어든 모양은 버튼 오른쪽 끝의 원이다(밝은 버튼 뒤에 숨는다).
  * 폭은 좁은 화면의 창에도 들어가는 값이다. TopBar.module.css의 같은 무게 규칙을 이기도록 부모를 붙여 쓴다.
  */
+/* 본문 안의 도구 막대·드롭다운보다 늘 위에 쌓이도록 닫기 앵커와 같은 최상위 층(z-index: 30)을 쓴다. */
+.footer > .saveAnchor {
+  z-index: 30;
+}
+
 .saveAnchor > .savePanel {
   --collapsed: inset(
     calc(100% - var(--pad) - var(--control-size)) var(--pad) var(--pad) calc(100% - var(--pad) - var(--control-size)) round

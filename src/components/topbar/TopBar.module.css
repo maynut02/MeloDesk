@@ -112,17 +112,24 @@
   }
 }
 
-/* 창 버튼: (업데이트 감지 시 알림 버튼·)미니 플레이어, 최소화, 최대화(또는 이전 크기로), 닫기. */
+/* 창 버튼: (업데이트 감지 시 알림 버튼·)미니 플레이어, 최소화, 최대화(또는 이전 크기로), 닫기.
+ * 닫힌 동안은 z-index: 1로 묶어 내부 업데이트 버튼(.menuAnchor, z-index: 2)이 펼쳐진 설정 메뉴를 뚫지 않게 한다. */
 .windowControls {
   position: absolute;
   top: 1rem;
   right: var(--edge);
+  z-index: 1;
   display: flex;
   gap: var(--gap);
 }
 
 /* 업데이트 패널이 펼쳐진 동안은 가운데 검색칸·설정 메뉴보다 위에 쌓인다. */
 .windowControls:has(.morph:not([hidden])) {
+  z-index: 3;
+}
+
+/* 위쪽 막대의 메뉴(탐색·설정)가 펼쳐진 동안은 닫힌 다른 막대 컨트롤보다 위에 쌓인다. */
+.bar > .menuAnchor:has(.morph:not([hidden])) {
   z-index: 3;
 }
 
@@ -207,6 +214,7 @@
   --search-action-size: 1.75rem;
 
   position: relative;
+  z-index: 1;
   flex: 0 1 26rem;
   min-width: 0;
 }
