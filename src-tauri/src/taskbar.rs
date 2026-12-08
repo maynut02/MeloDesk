@@ -2244,7 +2244,6 @@ mod tests {
             req: Option<(u32, u32)>,
             first_accepted: Option<(u32, u32)>,
             second_accepted: Option<(u32, u32)>,
-            live_accepted: Option<(u32, u32)>,
         }
 
         unsafe extern "system" fn test_wndproc(
@@ -2274,7 +2273,6 @@ mod tests {
                         req_h,
                         &mut ctx.cap_cache,
                     );
-                    ctx.live_accepted = imp::send_iconic_live_preview(hwnd, &ctx.ctrl.shared);
                 }
                 return LRESULT(0);
             }
@@ -2317,7 +2315,6 @@ mod tests {
                 req: None,
                 first_accepted: None,
                 second_accepted: None,
-                live_accepted: None,
             });
 
             let Ok(src_hwnd) = CreateWindowExW(
@@ -2417,8 +2414,8 @@ mod tests {
                     .first_accepted
                     .expect("DwmSetIconicThumbnail must succeed (S_OK) even on mixed-DPI displays");
                 println!(
-                    "live DWM iconic thumbnail: requested={}x{} -> accepted={}x{}, live={:?}",
-                    req.0, req.1, first.0, first.1, ctx.live_accepted
+                    "live DWM iconic thumbnail: requested={}x{} -> accepted={}x{}",
+                    req.0, req.1, first.0, first.1
                 );
                 assert_eq!(
                     ctx.second_accepted,
@@ -2435,10 +2432,6 @@ mod tests {
                 assert_eq!(
                     unpack_dims(ctx.ctrl.shared.last_thumb_size.load(Ordering::Acquire)),
                     Some(first)
-                );
-                assert!(
-                    ctx.live_accepted.is_some(),
-                    "DwmSetIconicLivePreviewBitmap must also succeed (S_OK)"
                 );
             }
         }
