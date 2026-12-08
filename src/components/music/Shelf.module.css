@@ -6,10 +6,14 @@
  * 카드를 가리키면 뒤에 뜨는 바탕(.card::before)이 카드 밖으로 --row-pad만큼 나오고, 나타날 때 살짝 더 커졌다 돌아온다.
  * 스크롤 칸은 넘친 것을 자르므로 그만큼(--bleed) 안쪽 여백을 두고, 같은 만큼 밖으로 넓혀(음수 margin) 카드의 자리는 그대로 둔다.
  */
+/*
+ * --row-pad(0.5rem) + 여유 0.25rem = 0.75rem.
+ * Chromium의 overflow-clip-margin은 calc() 표현식을 거부해 0px로 떨어뜨리므로 계산식이 아닌 고정 길이를 쓴다.
+ */
 .row,
 .shelf,
 .grid {
-  --bleed: calc(var(--row-pad) + 0.25rem);
+  --bleed: 0.75rem;
 }
 
 .row {
