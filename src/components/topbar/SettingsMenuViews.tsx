@@ -1108,27 +1108,11 @@ export function SettingsDrilldownViews({
           <ChevronRightIcon className={styles.itemEnd} />
         </button>
         <button
-          {...enterSub("account")}
           type="button"
           role="menuitem"
-          aria-haspopup="menu"
           tabIndex={-1}
           className={itemClass}
           style={order(3)}
-        >
-          <UserIcon className={styles.itemIcon} />
-          <span className={styles.itemText}>
-            <span className={styles.itemLabel}>Google 계정</span>
-            <AccountSummary />
-          </span>
-          <ChevronRightIcon className={styles.itemEnd} />
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          tabIndex={-1}
-          className={itemClass}
-          style={order(4)}
           onClick={() => {
             onClose();
             openAiSettingsDialog();
@@ -1138,6 +1122,22 @@ export function SettingsDrilldownViews({
           <span className={styles.itemText}>
             <span className={styles.itemLabel}>AI 번역</span>
             <AiTranslationSummary />
+          </span>
+          <ChevronRightIcon className={styles.itemEnd} />
+        </button>
+        <button
+          {...enterSub("account")}
+          type="button"
+          role="menuitem"
+          aria-haspopup="menu"
+          tabIndex={-1}
+          className={itemClass}
+          style={order(4)}
+        >
+          <UserIcon className={styles.itemIcon} />
+          <span className={styles.itemText}>
+            <span className={styles.itemLabel}>Google 계정</span>
+            <AccountSummary />
           </span>
           <ChevronRightIcon className={styles.itemEnd} />
         </button>

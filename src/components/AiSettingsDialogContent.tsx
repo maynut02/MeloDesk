@@ -37,23 +37,15 @@ type SettingsNav = AiProvider | "quality";
 const NAV_ORDER: readonly SettingsNav[] = [...AI_PROVIDER_ORDER, "quality"];
 
 const STYLE_DESCRIPTIONS: Record<TranslationStyle, string> = {
-  natural: "감정과 운율을 살린 자연스러운 한국어 가사로 다듬습니다.",
-  faithful: "원문의 단어와 이미지·구조를 최대한 충실하게 옮깁니다.",
+  natural: "자연스러운 표현으로 의역합니다.",
+  faithful: "원문 뜻에 가깝게 직역합니다.",
 };
 
 const SPEECH_DESCRIPTIONS: Record<SpeechLevel, string> = {
-  auto: "원문 어조에 맞춰 반말 또는 해요체 하나로 끝까지 통일합니다.",
-  casual: "곡 전체를 자연스러운 반말(~해, ~거야)로 통일합니다.",
-  polite: "곡 전체를 부드러운 해요체(~해요, ~거예요)로 통일합니다.",
+  auto: "원문 어조에 맞춰 반말 또는 해요체로 통일합니다.",
+  casual: "곡 전체를 반말로 번역합니다.",
+  polite: "곡 전체를 해요체로 번역합니다.",
 };
-
-function previewTranslation(options: AiTranslationOptions): string {
-  const polite = options.speechLevel === "polite";
-  if (options.style === "faithful") {
-    return polite ? "내가 바라는 모습대로예요 (마지막으로)" : "내가 바라는 모습대로야 (마지막으로)";
-  }
-  return polite ? "내가 바라는 대로예요 (마지막으로)" : "내가 바라는 대로 (마지막으로)";
-}
 
 function formatQualitySubtitle(options: AiTranslationOptions): string {
   const styleLabel = options.style === "natural" ? "의역" : "충실";
@@ -578,17 +570,11 @@ function AiSettingsEditor({ onSaved }: { onSaved: () => void }) {
                 onClick={() => updateOptions({ polish: !effectiveOptions.polish })}
               >
                 <span className={styles.switchText}>
-                  <span className={styles.switchTitle}>2단계 고품질 윤문</span>
-                  <span className={styles.switchDesc}>초벌 번역 후 어조·어감·괄호 백보컬을 한 번 더 다듬습니다</span>
+                  <span className={styles.switchTitle}>2단계 윤문</span>
+                  <span className={styles.switchDesc}>번역 결과를 한 번 더 다듬습니다.</span>
                 </span>
                 <span className={styles.switchTrack} aria-hidden="true" />
               </button>
-
-              <div className={styles.previewCard} aria-label="번역 스타일 예시">
-                <span className={styles.previewTag}>적용 예시</span>
-                <p className={styles.previewSrc}>As I&apos;d like them to be (Last time)</p>
-                <p className={styles.previewKo}>{previewTranslation(effectiveOptions)}</p>
-              </div>
             </div>
           </div>
         ) : (
@@ -651,7 +637,7 @@ function AiSettingsEditor({ onSaved }: { onSaved: () => void }) {
                   <div className={styles.fieldGroup}>
                     <div className={styles.fieldLabelRow}>
                       <label className={styles.fieldLabel} htmlFor={urlInputId}>
-                        API 주소 (OpenAI 호환 Base URL)
+                        API 주소 (OpenAI 호환)
                       </label>
                       <div className={styles.fieldActions}>
                         <button
@@ -784,10 +770,10 @@ function AiSettingsEditor({ onSaved }: { onSaved: () => void }) {
               {listedModels.length === 0 ? (
                 <p className={styles.modelEmptyHint}>
                   {tabConfigured
-                    ? "새로고침을 눌러 사용 가능한 모델을 불러오거나 아래에 직접 입력하세요."
+                    ? "새로고침으로 모델을 불러오거나 아래에 직접 입력하세요."
                     : activeProvider === "custom"
-                      ? "API 주소를 입력하고 연결 테스트를 누르면 사용 가능한 모델을 불러옵니다."
-                      : "API 키를 입력하고 연결 테스트를 누르면 사용 가능한 모델을 불러옵니다."}
+                      ? "API 주소 입력 후 연결 테스트를 누르면 모델 목록을 불러옵니다."
+                      : "API 키 입력 후 연결 테스트를 누르면 모델 목록을 불러옵니다."}
                 </p>
               ) : null}
               <div role="radiogroup" aria-label={`${meta.label} 모델 목록`} className={styles.modelList}>

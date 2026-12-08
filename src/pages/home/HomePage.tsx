@@ -272,7 +272,7 @@ function Shelves() {
       ) : allShelves.length === 0 ? (
         <p className={page.message}>
           {chipParams
-            ? "이 분류에 표시할 음악이 없습니다. 다른 분류를 선택해 보세요."
+            ? "이 분류에 표시할 음악이 없습니다."
             : "추천 음악이 없습니다."}
         </p>
       ) : (

@@ -661,7 +661,6 @@ export function MiniApp() {
           ) : (
             <span className={pillStyles.text}>
               <span className={pillStyles.primary}>재생 중인 곡이 없습니다</span>
-              <span className={pillStyles.secondary}>MeloDesk에서 곡을 골라 재생해 보세요</span>
             </span>
           )}
 

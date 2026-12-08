@@ -223,7 +223,7 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
       setTranslations(
         lines.map((_, idx) => (result.translations[idx] ?? "").replace(/\r?\n/g, " ").trim()),
       );
-      showToast("AI 한국어 번역을 불러왔습니다. 확인 후 저장해 주세요.");
+      showToast("AI 번역이 완료되었습니다");
     } catch (error) {
       if (!mountedRef.current || activeReqIdRef.current !== reqId) return;
       setAiError(apiErrorMessage(error, "AI 번역에 실패했습니다."));
@@ -305,8 +305,8 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
               <SparklesIcon className={styles.aiSetupIcon} />
               <span>
                 {configuredProviders.length > 0
-                  ? "선택한 프로바이더에 모델을 입력해 주세요"
-                  : "AI로 한국어 번역을 자동으로 채울 수 있습니다"}
+                  ? "사용할 모델을 설정해 주세요"
+                  : "AI 번역 API 키를 설정해 주세요"}
               </span>
             </span>
             <button
@@ -333,7 +333,7 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
                 disabled={translating || saving}
                 onClick={() => handleUpdateOptions({ style: opt.value })}
               >
-                {opt.shortLabel}
+                {opt.label}
               </button>
             ))}
           </div>

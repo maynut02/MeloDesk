@@ -100,7 +100,7 @@ export const QuickTranslateButton = memo(function QuickTranslateButton({
     if (!choice || !choice.model) {
       if (mountedRef.current && attemptIdRef.current === attempt) setTranslating(false);
       if (choice && !choice.model) {
-        showToast("선택한 프로바이더의 모델을 설정해 주세요");
+        showToast("사용할 AI 모델을 설정해 주세요");
       }
       openAiSettingsDialog();
       return;
@@ -137,7 +137,7 @@ export const QuickTranslateButton = memo(function QuickTranslateButton({
       markLyricsSaved(targetVideoId, true);
       onBeforeReload();
       reload(targetVideoId);
-      showToast("AI 한국어 번역이 저장되었습니다");
+      showToast("AI 번역이 저장되었습니다");
 
       // reload 직후 hasTranslation이 true가 되어 버튼이 언마운트되기 전 1프레임 깜빡임을 막는다.
       resetTimerRef.current = window.setTimeout(() => {

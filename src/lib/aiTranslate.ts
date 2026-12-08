@@ -26,10 +26,9 @@ export const DEFAULT_AI_TRANSLATION_OPTIONS: AiTranslationOptions = {
 export const TRANSLATION_STYLE_OPTIONS: readonly {
   readonly value: TranslationStyle;
   readonly label: string;
-  readonly shortLabel: string;
 }[] = [
-  { value: "natural", label: "자연스러운 의역", shortLabel: "의역" },
-  { value: "faithful", label: "원문 충실", shortLabel: "원문 충실" },
+  { value: "natural", label: "의역" },
+  { value: "faithful", label: "원문 충실" },
 ];
 
 export const SPEECH_LEVEL_OPTIONS: readonly {
