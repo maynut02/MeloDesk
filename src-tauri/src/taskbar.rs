@@ -17,7 +17,7 @@ const MAX_SNAPSHOT_DIM: u32 = 640;
 const MAX_ART_DIM: u32 = 512;
 const MAX_ICONIC_DIM: u32 = 1024;
 const MAX_PREVIEW_CACHE_ENTRIES: usize = 8;
-const DEFAULT_THUMB_SIZE: (u32, u32) = (200, 120);
+const DEFAULT_THUMB_SIZE: (u32, u32) = (200, 108);
 const DEFAULT_LIVE_SIZE: (u32, u32) = (640, 400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,6 +517,73 @@ fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
     (out_w, out_h)
 }
 
+/// `WM_DWMSENDICONICTHUMBNAIL`의 요청 크기 `(req_w, req_h)`에서 시작해
+/// `DwmSetIconicThumbnail`에 시도할 후보 크기 목록을 고해상도 우선 순서로 생성한다.
+///
+/// Windows 11 혼합 DPI 멀티 모니터(예: 주 모니터 125% + 보조 4K 모니터 175%)에서는
+/// DWM이 전체 모니터 중 최대 DPI로 계산한 크기(예: `350×189`)를 요청하면서도,
+/// 정작 `DwmSetIconicThumbnail` 검증은 주 모니터(시스템) DPI 상한(예: `250×135`)을 적용해
+/// `E_INVALIDARG`를 반환한다. 원래 요청 크기를 먼저 시도해 단일 DPI·정상 환경의 네이티브
+/// 해상도를 유지하고, 거절되면 `sys_dpi`/`window_dpi` 비율로 정확히 보정한 크기와
+/// 단계적 축소 후보를 순서대로 협상한다.
+#[cfg(any(windows, test))]
+fn thumbnail_fallback_candidates(
+    req_w: u32,
+    req_h: u32,
+    sys_dpi: u32,
+    window_dpi: u32,
+    max_monitor_dpi: u32,
+) -> Vec<(u32, u32)> {
+    let req_w = req_w.clamp(1, MAX_ICONIC_DIM);
+    let req_h = req_h.clamp(1, MAX_ICONIC_DIM);
+    let mut out = Vec::with_capacity(14);
+
+    let mut push = |w: u32, h: u32| {
+        let dim = (w.clamp(1, req_w), h.clamp(1, req_h));
+        if !out.contains(&dim) {
+            out.push(dim);
+        }
+    };
+
+    // 1. DWM 요청 크기 그대로 우선 시도
+    push(req_w, req_h);
+
+    // 2. Windows 11 혼합 DPI 불일치 정확 보정(±1px 반올림 여유 포함)
+    if max_monitor_dpi > 0 {
+        for target_dpi in [sys_dpi, window_dpi] {
+            if target_dpi > 0 && target_dpi < max_monitor_dpi {
+                let sw = ((u64::from(req_w) * u64::from(target_dpi)) / u64::from(max_monitor_dpi))
+                    .max(1) as u32;
+                let sh = ((u64::from(req_h) * u64::from(target_dpi)) / u64::from(max_monitor_dpi))
+                    .max(1) as u32;
+                push(sw, sh);
+                if sw > 1 || sh > 1 {
+                    push(sw.saturating_sub(1).max(1), sh.saturating_sub(1).max(1));
+                }
+            }
+        }
+    }
+
+    // 3. 비표준 배율·작업 표시줄 구성 대비 비율 유지 단계 축소 사다리
+    for pct in [85u64, 75, 65, 55, 45, 35, 25] {
+        let sw = ((u64::from(req_w) * pct) / 100).max(1) as u32;
+        let sh = ((u64::from(req_h) * pct) / 100).max(1) as u32;
+        push(sw, sh);
+    }
+
+    // 4. 100% DPI 16:9 기준선 및 최후 안전 하한
+    let (base_w, base_h) = fit_dimensions(
+        req_w,
+        req_h,
+        DEFAULT_THUMB_SIZE.0.min(req_w),
+        DEFAULT_THUMB_SIZE.1.min(req_h),
+    );
+    push(base_w, base_h);
+    push(req_w.min(120), req_h.min(64));
+
+    out
+}
+
 /// BGRA 이미지를 분리형 16비트 고정소수점 박스/바이리니어 보간으로 고품질 리샘플링한다(알파는 불투명 255).
 /// 다운스케일 누적기는 `u64`를 사용해 초고해상도 입력에서도 오버플로를 방지한다(BE-15).
 fn resample_bgra_opaque(src: &CachedBitmap, dst_w: u32, dst_h: u32) -> Vec<u8> {
@@ -942,9 +1009,10 @@ fn glyph_contains(glyph: ToolbarGlyph, x: f32, y: f32) -> bool {
 mod imp {
     use super::{
         compose_album_art_card, compose_fallback_card, fit_dimensions, pack_dims,
-        rasterize_toolbar_glyph, resample_bgra_opaque, unpack_dims, CachedBitmap, PreviewCacheKey,
-        PreviewSourceKey, SnapshotSlot, TaskbarAction, TaskbarShared, ToolbarGlyph,
-        DEFAULT_LIVE_SIZE, DEFAULT_THUMB_SIZE, MAX_ICONIC_DIM, MAX_SNAPSHOT_DIM,
+        rasterize_toolbar_glyph, resample_bgra_opaque, thumbnail_fallback_candidates, unpack_dims,
+        CachedBitmap, PreviewCacheKey, PreviewSourceKey, SnapshotSlot, TaskbarAction,
+        TaskbarShared, ToolbarGlyph, DEFAULT_LIVE_SIZE, DEFAULT_THUMB_SIZE, MAX_ICONIC_DIM,
+        MAX_SNAPSHOT_DIM,
     };
     use crate::audio::lock_unpoison;
     use std::ffi::c_void;
@@ -955,15 +1023,15 @@ mod imp {
     use webview2_com::CapturePreviewCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
     use windows::Win32::Foundation::{
-        GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, S_FALSE, S_OK, WPARAM,
+        GlobalFree, E_INVALIDARG, HGLOBAL, HWND, LPARAM, LRESULT, RECT, S_FALSE, S_OK, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
         DwmInvalidateIconicBitmaps, DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail,
         DwmSetWindowAttribute, DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP,
     };
     use windows::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, HBITMAP,
+        CreateBitmap, CreateDIBSection, DeleteObject, EnumDisplayMonitors, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HMONITOR,
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapSource,
@@ -981,13 +1049,17 @@ mod imp {
     use windows::Win32::System::Registry::{
         RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
     };
+    use windows::Win32::UI::HiDpi::{
+        GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+    };
     use windows::Win32::UI::Shell::{
         DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass, TaskbarList,
         THBF_DISABLED, THBF_ENABLED, THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, GetClientRect, PostMessageW, RegisterWindowMessageW,
-        HICON, ICONINFO, WM_APP, WM_COMMAND, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
+        ChangeWindowMessageFilterEx, CreateIconIndirect, DestroyIcon, GetClientRect, PostMessageW,
+        RegisterWindowMessageW, HICON, ICONINFO, MSGFLT_ALLOW, WM_APP, WM_COMMAND,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
         WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY, WM_SETTINGCHANGE,
     };
     use windows_core::{w, Interface, BOOL};
@@ -1059,6 +1131,12 @@ mod imp {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct ThumbCapCache {
+        pub(super) requested: (u32, u32),
+        pub(super) accepted: (u32, u32),
+    }
+
     /// UI 스레드(HWND STA) 전용 서브클래스 상태. COM 객체와 HICON을 안전하게 한 스레드에만 묶어 둔다.
     struct UiSubclassState {
         shared: Arc<TaskbarShared>,
@@ -1066,6 +1144,8 @@ mod imp {
         taskbar: Option<ITaskbarList3>,
         toolbar_added: bool,
         icons: ToolbarIcons,
+        /// 혼합 DPI 환경에서 2회차부터 1-shot으로 수락 크기를 맞춘다.
+        thumb_cap_cache: Option<ThumbCapCache>,
     }
 
     impl UiSubclassState {
@@ -1124,6 +1204,16 @@ mod imp {
         let _ = win.run_on_main_thread(move || unsafe {
             let hwnd = HWND(hwnd_val as *mut c_void);
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
+            // 관리자 권한 실행 등 UIPI 경계에서도 Explorer/DWM 작업 표시줄 메시지가 드롭되지 않도록 허용한다.
+            for msg in [
+                WM_DWMSENDICONICTHUMBNAIL,
+                WM_DWMSENDICONICLIVEPREVIEWBITMAP,
+                taskbar_created_msg,
+            ] {
+                if msg != 0 {
+                    let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
+                }
+            }
             let icons = ToolbarIcons::create(is_light_taskbar());
             let mut state = Box::new(UiSubclassState {
                 shared: shared_ui,
@@ -1131,6 +1221,7 @@ mod imp {
                 taskbar: None,
                 toolbar_added: false,
                 icons,
+                thumb_cap_cache: None,
             });
             // 창이 이미 작업 표시줄에 등록돼 있다면 즉시 툴바 부착을 시도한다.
             state.sync_toolbar(hwnd, false);
@@ -1208,6 +1299,12 @@ mod imp {
             WM_SETTINGCHANGE => {
                 state.refresh_theme_if_changed(hwnd);
             }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                state.thumb_cap_cache = None;
+                if state.shared.minimized_iconic.load(Ordering::Acquire) {
+                    let _ = DwmInvalidateIconicBitmaps(hwnd);
+                }
+            }
             WM_COMMAND => {
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 let id = (wparam.0 & 0xFFFF) as u32;
@@ -1239,11 +1336,13 @@ mod imp {
                 let max_w = ((((lparam.0 as usize) >> 16) & 0xFFFF) as u32).min(MAX_ICONIC_DIM);
                 let max_h = (((lparam.0 as usize) & 0xFFFF) as u32).min(MAX_ICONIC_DIM);
                 if max_w > 0 && max_h > 0 {
-                    state
-                        .shared
-                        .last_thumb_size
-                        .store(pack_dims(max_w, max_h), Ordering::Release);
-                    send_iconic_thumbnail(hwnd, &state.shared, max_w, max_h);
+                    send_iconic_thumbnail(
+                        hwnd,
+                        &state.shared,
+                        max_w,
+                        max_h,
+                        &mut state.thumb_cap_cache,
+                    );
                 }
                 return LRESULT(0);
             }
@@ -1283,33 +1382,125 @@ mod imp {
         }
     }
 
-    unsafe fn with_preview_dib(
+    unsafe extern "system" fn collect_max_monitor_dpi(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let max_dpi = &mut *(data.0 as *mut u32);
+        let (mut dx, mut dy) = (0u32, 0u32);
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() {
+            *max_dpi = (*max_dpi).max(dx).max(dy);
+        }
+        BOOL(1)
+    }
+
+    unsafe fn query_display_dpis(hwnd: HWND) -> (u32, u32, u32) {
+        let sys_dpi = GetDpiForSystem();
+        let window_dpi = GetDpiForWindow(hwnd);
+        let mut max_dpi = sys_dpi.max(window_dpi);
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_max_monitor_dpi),
+            LPARAM((&mut max_dpi as *mut u32) as isize),
+        );
+        (sys_dpi, window_dpi, max_dpi)
+    }
+
+    unsafe fn with_preview_dib<R>(
         shared: &TaskbarShared,
         max_w: u32,
         max_h: u32,
-        apply: impl FnOnce(HBITMAP),
-    ) {
+        apply: impl FnOnce(HBITMAP) -> R,
+    ) -> Option<R> {
         let bmp = render_preview_bitmap(shared, max_w, max_h);
-        if let Some(hbmp) = create_dib_32(bmp.width, bmp.height, &bmp.bgra) {
-            apply(hbmp);
-            let _ = DeleteObject(hbmp.into());
-        }
+        let hbmp = create_dib_32(bmp.width, bmp.height, &bmp.bgra)?;
+        let res = apply(hbmp);
+        let _ = DeleteObject(hbmp.into());
+        Some(res)
     }
 
-    unsafe fn send_iconic_thumbnail(
+    pub(super) unsafe fn send_iconic_thumbnail(
         hwnd: HWND,
         shared: &TaskbarShared,
-        max_w: u32,
-        max_h: u32,
-    ) {
-        with_preview_dib(shared, max_w, max_h, |hbmp| {
-            let _ = DwmSetIconicThumbnail(hwnd, hbmp, 0);
-        });
+        req_w: u32,
+        req_h: u32,
+        cap_cache: &mut Option<ThumbCapCache>,
+    ) -> Option<(u32, u32)> {
+        let req = (req_w.clamp(1, MAX_ICONIC_DIM), req_h.clamp(1, MAX_ICONIC_DIM));
+        let try_set = |w: u32, h: u32| -> windows_core::Result<()> {
+            with_preview_dib(shared, w, h, |hbmp| DwmSetIconicThumbnail(hwnd, hbmp, 0))
+                .unwrap_or_else(|| Err(windows_core::Error::from(E_INVALIDARG)))
+        };
+
+        let mut failed_cached = None;
+        if let Some(cached) = *cap_cache {
+            if cached.requested == req {
+                let (cw, ch) = cached.accepted;
+                match try_set(cw, ch) {
+                    Ok(()) => {
+                        shared
+                            .last_thumb_size
+                            .store(pack_dims(cw, ch), Ordering::Release);
+                        return Some((cw, ch));
+                    }
+                    Err(err) if err.code() == E_INVALIDARG => {
+                        failed_cached = Some((cw, ch));
+                        *cap_cache = None;
+                    }
+                    Err(err) => {
+                        log::debug!("DwmSetIconicThumbnail cached {}x{} failed: {:?}", cw, ch, err);
+                        return None;
+                    }
+                }
+            }
+        }
+
+        let (sys_dpi, window_dpi, max_monitor_dpi) = query_display_dpis(hwnd);
+        let candidates =
+            thumbnail_fallback_candidates(req.0, req.1, sys_dpi, window_dpi, max_monitor_dpi);
+        for (w, h) in candidates {
+            if Some((w, h)) == failed_cached {
+                continue;
+            }
+            match try_set(w, h) {
+                Ok(()) => {
+                    *cap_cache = Some(ThumbCapCache {
+                        requested: req,
+                        accepted: (w, h),
+                    });
+                    shared
+                        .last_thumb_size
+                        .store(pack_dims(w, h), Ordering::Release);
+                    if (w, h) != req {
+                        log::debug!(
+                            "DwmSetIconicThumbnail accepted {}x{} for DWM request {}x{} (sys_dpi={}, win_dpi={}, max_dpi={})",
+                            w,
+                            h,
+                            req.0,
+                            req.1,
+                            sys_dpi,
+                            window_dpi,
+                            max_monitor_dpi
+                        );
+                    }
+                    return Some((w, h));
+                }
+                Err(err) if err.code() == E_INVALIDARG => continue,
+                Err(err) => {
+                    log::debug!("DwmSetIconicThumbnail {}x{} failed: {:?}", w, h, err);
+                    return None;
+                }
+            }
+        }
+        None
     }
 
-    unsafe fn send_iconic_live_preview(hwnd: HWND, shared: &TaskbarShared) {
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        let (max_w, max_h) = if GetClientRect(hwnd, &mut rect).is_ok()
+    pub(super) unsafe fn send_iconic_live_preview(hwnd: HWND, shared: &TaskbarShared) -> Option<(u32, u32)> {
+        let mut rect = RECT::default();
+        let primary = if GetClientRect(hwnd, &mut rect).is_ok()
             && rect.right > rect.left
             && rect.bottom > rect.top
         {
@@ -1320,12 +1511,41 @@ mod imp {
         } else {
             DEFAULT_LIVE_SIZE
         };
-        shared
-            .last_live_size
-            .store(pack_dims(max_w, max_h), Ordering::Release);
-        with_preview_dib(shared, max_w, max_h, |hbmp| {
-            let _ = DwmSetIconicLivePreviewBitmap(hwnd, hbmp, None, 0);
-        });
+        let candidates = [primary, (320, 200), DEFAULT_THUMB_SIZE];
+        let mut tried = [(0u32, 0u32); 3];
+        let mut tried_len = 0usize;
+        for (w, h) in candidates {
+            let dim = (w.clamp(1, MAX_ICONIC_DIM), h.clamp(1, MAX_ICONIC_DIM));
+            if tried[..tried_len].contains(&dim) {
+                continue;
+            }
+            tried[tried_len] = dim;
+            tried_len += 1;
+            let Some(res) = with_preview_dib(shared, dim.0, dim.1, |hbmp| {
+                DwmSetIconicLivePreviewBitmap(hwnd, hbmp, None, 0)
+            }) else {
+                break;
+            };
+            match res {
+                Ok(()) => {
+                    shared
+                        .last_live_size
+                        .store(pack_dims(dim.0, dim.1), Ordering::Release);
+                    return Some(dim);
+                }
+                Err(err) if err.code() == E_INVALIDARG => continue,
+                Err(err) => {
+                    log::debug!(
+                        "DwmSetIconicLivePreviewBitmap {}x{} failed: {:?}",
+                        dim.0,
+                        dim.1,
+                        err
+                    );
+                    return None;
+                }
+            }
+        }
+        None
     }
 
     fn get_or_render(
@@ -1940,5 +2160,287 @@ mod tests {
         let first = imp::render_preview_bitmap(&ctrl.shared, 200, 120);
         let second = imp::render_preview_bitmap(&ctrl.shared, 200, 120);
         assert!(Arc::ptr_eq(&first, &second), "warm cache hit must reuse Arc without cloning");
+    }
+
+    #[test]
+    fn thumbnail_fallback_candidates_covers_single_and_mixed_dpi_setups() {
+        // 1. Single-DPI (125%): native request is first and all fallbacks stay within bounds & unique.
+        let single = thumbnail_fallback_candidates(250, 135, 120, 120, 120);
+        assert_eq!(single[0], (250, 135));
+        for &(w, h) in &single {
+            assert!((1..=250).contains(&w) && (1..=135).contains(&h));
+        }
+        let unique_single: std::collections::HashSet<_> = single.iter().copied().collect();
+        assert_eq!(unique_single.len(), single.len());
+
+        // 2. Windows 11 mixed-DPI (primary 125% = 120 DPI + secondary 4K 175% = 168 DPI):
+        // DWM requests 350x189, but DwmSetIconicThumbnail enforces primary-DPI cap 250x135.
+        let mixed = thumbnail_fallback_candidates(350, 189, 120, 168, 168);
+        assert_eq!(mixed[0], (350, 189));
+        assert_eq!(mixed[1], (250, 135));
+        assert_eq!(mixed[2], (249, 134));
+        assert!(mixed.contains(&(200, 108)));
+        assert!(mixed.contains(&(120, 64)));
+
+        // 3. Mixed-DPI (primary 100% = 96 DPI + secondary 200% = 192 DPI): 400x216 -> 200x108.
+        let mixed_2x = thumbnail_fallback_candidates(400, 216, 96, 192, 192);
+        assert_eq!(mixed_2x[0], (400, 216));
+        assert_eq!(mixed_2x[1], (200, 108));
+
+        // 4. Primary 150% (144) + window on 125% (120) + 3rd monitor 175% (168): both DPIs included.
+        let tri = thumbnail_fallback_candidates(350, 189, 144, 120, 168);
+        assert_eq!(tri[0], (350, 189));
+        assert_eq!(tri[1], (300, 162));
+        assert!(tri.contains(&(250, 135)));
+
+        // 5. Degenerate / extreme dimensions never panic and stay clamped within 1..=MAX_ICONIC_DIM.
+        for &(rw, rh) in &[(0, 0), (1, 1), (65535, 65535)] {
+            let cands = thumbnail_fallback_candidates(rw, rh, 0, 0, 0);
+            assert!(!cands.is_empty());
+            for &(w, h) in &cands {
+                assert!((1..=MAX_ICONIC_DIM).contains(&w));
+                assert!((1..=MAX_ICONIC_DIM).contains(&h));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dwm_iconic_thumbnail_negotiation_succeeds_on_live_desktop() {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::Graphics::Dwm::{
+            DwmInvalidateIconicBitmaps, DwmIsCompositionEnabled, DwmRegisterThumbnail,
+            DwmSetWindowAttribute, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+            DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP, DWM_THUMBNAIL_PROPERTIES,
+            DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
+        };
+        use windows::Win32::UI::HiDpi::{
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
+            PeekMessageW, RegisterClassW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+            UnregisterClassW, GWLP_USERDATA, MSG, PM_REMOVE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+            WM_DWMSENDICONICTHUMBNAIL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        };
+        use windows_core::{w, BOOL};
+
+        struct DpiGuard(DPI_AWARENESS_CONTEXT);
+        impl Drop for DpiGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = SetThreadDpiAwarenessContext(self.0);
+                    }
+                }
+            }
+        }
+
+        struct TestCtx {
+            ctrl: TaskbarController,
+            cap_cache: Option<imp::ThumbCapCache>,
+            req: Option<(u32, u32)>,
+            first_accepted: Option<(u32, u32)>,
+            second_accepted: Option<(u32, u32)>,
+            live_accepted: Option<(u32, u32)>,
+        }
+
+        unsafe extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_DWMSENDICONICTHUMBNAIL {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TestCtx;
+                if !ptr.is_null() {
+                    let ctx = &mut *ptr;
+                    let req_w = ((((lparam.0 as usize) >> 16) & 0xFFFF) as u32).min(MAX_ICONIC_DIM);
+                    let req_h = (((lparam.0 as usize) & 0xFFFF) as u32).min(MAX_ICONIC_DIM);
+                    ctx.req = Some((req_w, req_h));
+                    ctx.first_accepted = imp::send_iconic_thumbnail(
+                        hwnd,
+                        &ctx.ctrl.shared,
+                        req_w,
+                        req_h,
+                        &mut ctx.cap_cache,
+                    );
+                    ctx.second_accepted = imp::send_iconic_thumbnail(
+                        hwnd,
+                        &ctx.ctrl.shared,
+                        req_w,
+                        req_h,
+                        &mut ctx.cap_cache,
+                    );
+                    ctx.live_accepted = imp::send_iconic_live_preview(hwnd, &ctx.ctrl.shared);
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            if !DwmIsCompositionEnabled().map(|b| b.as_bool()).unwrap_or(false) {
+                return;
+            }
+            let _dpi_guard = DpiGuard(SetThreadDpiAwarenessContext(
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            ));
+
+            let cls = w!("MeloDeskDwmThumbTestClass");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wndproc),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            let _atom = RegisterClassW(&wc);
+
+            let ctrl = TaskbarController::new(reqwest::Client::new());
+            ctrl.shared.has_track.store(true, Ordering::Release);
+            let art = Arc::new(CachedArtwork {
+                id: 99,
+                url: "https://lh3.googleusercontent.com/live-dwm".to_string(),
+                bitmap: CachedBitmap {
+                    width: 64,
+                    height: 64,
+                    bgra: [180, 120, 90, 255].repeat(64 * 64),
+                },
+                ambient_rgb: (40, 50, 70),
+            });
+            *lock_unpoison(&ctrl.shared.album_art) = Some(art);
+
+            let mut ctx = Box::new(TestCtx {
+                ctrl,
+                cap_cache: None,
+                req: None,
+                first_accepted: None,
+                second_accepted: None,
+                live_accepted: None,
+            });
+
+            let Ok(src_hwnd) = CreateWindowExW(
+                Default::default(),
+                cls,
+                w!("MeloDeskDwmSrc"),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                640,
+                400,
+                None,
+                None,
+                None,
+                None,
+            ) else {
+                let _ = UnregisterClassW(cls, None);
+                return;
+            };
+            SetWindowLongPtrW(
+                src_hwnd,
+                GWLP_USERDATA,
+                (&mut *ctx as *mut TestCtx) as *mut c_void as isize,
+            );
+            let _ = ShowWindow(src_hwnd, SW_SHOWMINNOACTIVE);
+
+            let on = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                src_hwnd,
+                DWMWA_FORCE_ICONIC_REPRESENTATION,
+                (&on as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                src_hwnd,
+                DWMWA_HAS_ICONIC_BITMAP,
+                (&on as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let _ = DwmInvalidateIconicBitmaps(src_hwnd);
+
+            let Ok(dst_hwnd) = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                cls,
+                w!("MeloDeskDwmDst"),
+                WS_POPUP,
+                -2000,
+                -2000,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            ) else {
+                let _ = DestroyWindow(src_hwnd);
+                let _ = UnregisterClassW(cls, None);
+                return;
+            };
+            let _ = ShowWindow(dst_hwnd, SW_SHOWNOACTIVATE);
+
+            let thumb = DwmRegisterThumbnail(dst_hwnd, src_hwnd).ok();
+            if let Some(t) = thumb {
+                let props = DWM_THUMBNAIL_PROPERTIES {
+                    dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE,
+                    rcDestination: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 250,
+                        bottom: 150,
+                    },
+                    fVisible: BOOL(1),
+                    ..Default::default()
+                };
+                let _ = DwmUpdateThumbnailProperties(t, &props);
+
+                let start = Instant::now();
+                let mut msg = MSG::default();
+                while start.elapsed() < Duration::from_millis(1500) && ctx.req.is_none() {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let _ = DwmUnregisterThumbnail(t);
+            }
+
+            SetWindowLongPtrW(src_hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(dst_hwnd);
+            let _ = DestroyWindow(src_hwnd);
+            let _ = UnregisterClassW(cls, None);
+
+            // On interactive Windows desktops DWM delivers WM_DWMSENDICONICTHUMBNAIL; assert full S_OK negotiation.
+            if let Some(req) = ctx.req {
+                let first = ctx
+                    .first_accepted
+                    .expect("DwmSetIconicThumbnail must succeed (S_OK) even on mixed-DPI displays");
+                println!(
+                    "live DWM iconic thumbnail: requested={}x{} -> accepted={}x{}, live={:?}",
+                    req.0, req.1, first.0, first.1, ctx.live_accepted
+                );
+                assert_eq!(
+                    ctx.second_accepted,
+                    Some(first),
+                    "cached 2nd DwmSetIconicThumbnail call must succeed with same accepted size"
+                );
+                assert_eq!(
+                    ctx.cap_cache,
+                    Some(imp::ThumbCapCache {
+                        requested: req,
+                        accepted: first,
+                    })
+                );
+                assert_eq!(
+                    unpack_dims(ctx.ctrl.shared.last_thumb_size.load(Ordering::Acquire)),
+                    Some(first)
+                );
+                assert!(
+                    ctx.live_accepted.is_some(),
+                    "DwmSetIconicLivePreviewBitmap must also succeed (S_OK)"
+                );
+            }
+        }
     }
 }
