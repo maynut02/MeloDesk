@@ -8,7 +8,7 @@ import button from "./Button.module.css";
 import { CheckIcon } from "./icons";
 import { LyricsComparisonDialog } from "./LyricsComparisonDialog";
 import { LyricsPager, LYRICS_PAGE_SIZE } from "./LyricsPager";
-import { useNowPlaying, useQueue } from "./player/nowPlayingContext";
+import { useNowPlaying } from "./player/nowPlayingContext";
 import { useDialogMounted } from "./player/useSongWhileOpen";
 import styles from "./LyricsRestoreDialog.module.css";
 
@@ -114,7 +114,6 @@ function DuplicateRow({ song, checked, disabled, onChange, onCompare }: {
 
 function RestoreForm({ preview, onDone }: { preview: LyricsBackupPreview; onDone: () => void }) {
   const { reload } = useNowPlaying();
-  const queue = useQueue();
   const [selected, setSelected] = useState(() => new Set<string>());
   const [comparing, setComparing] = useState<{ videoId: string; title: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -138,8 +137,8 @@ function RestoreForm({ preview, onDone }: { preview: LyricsBackupPreview; onDone
     try {
       const result = await api.applyLyricsBackup(token, [...selected]);
       markLyricsRestored(result.videoIds);
-      const current = queue.tracks[queue.index];
-      if (current && result.videoIds.includes(current.videoId)) reload(current.videoId);
+      // 복원 중 다음 곡으로 넘어갔을 수 있으므로 플레이어가 완료 시점의 재생 대상을 확인한다.
+      reload(result.videoIds);
       const replaced = result.videoIds.filter((id) => selected.has(id)).length;
       showToast(`가사 복원 완료: ${format(result.videoIds.length - replaced)}곡 추가, ${format(replaced)}곡 교체`, "success");
     } catch (error) {

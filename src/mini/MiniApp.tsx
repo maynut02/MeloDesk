@@ -82,7 +82,7 @@ export function canCommitMiniBackdrop(phase: MiniRevealPhase, exiting: boolean):
  */
 export function MiniApp() {
   const { track, title, artist, lines, alone, hasNext, player, previous, next, exitMini, refresh } =
-    useMiniPlayerState();
+    useMiniPlayerState("player");
   const { advancing, clockVersion, volume, muted, readMs, togglePlay, seek, toggleMute } = player;
   const clock = usePlaybackClock(readMs, advancing && track !== null, clockVersion);
   const colors = useAlbumColors(track?.videoId ?? "");

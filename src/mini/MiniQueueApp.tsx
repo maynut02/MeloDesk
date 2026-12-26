@@ -11,6 +11,7 @@ import {
   type PointerEvent,
 } from "react";
 import { useAlbumColors } from "@/components/player/useAlbumColors";
+import { ToastLayer } from "@/components/Toast";
 import {
   MINI_QUEUE_STATE_EVENT,
   prefersReducedMotion,
@@ -33,7 +34,7 @@ const SEEK_STEP_MS = 5000;
  */
 export function MiniQueueApp() {
   const { track, tracks, currentIndex, upcoming, alone, hasNext, player, previous, next, jumpTo, exitMini, refresh } =
-    useMiniPlayerState();
+    useMiniPlayerState("queue");
   const { playing, readMs, readSound, togglePlay, seek, setVolume, toggleMute } = player;
   const colors = useAlbumColors(track?.videoId ?? "");
 
@@ -363,6 +364,7 @@ export function MiniQueueApp() {
           </div>
         </section>
       ) : null}
+      <ToastLayer />
     </div>
   );
 }
