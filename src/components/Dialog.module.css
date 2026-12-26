@@ -46,8 +46,12 @@
 }
 
 /* 내용이 많은 창(가사 추가) */
-.wide {
+.wide,
+.wideFit {
   width: min(38rem, calc(100vw - 2rem));
+}
+
+.wide {
   height: min(44rem, calc(100dvh - 4rem));
   max-height: none;
 }

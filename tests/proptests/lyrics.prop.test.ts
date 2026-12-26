@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  buildSyncDraft,
   carryTranslations,
   ensureSortedLines,
   findLineIndex,
@@ -11,13 +12,191 @@ import {
   interludeGap,
   locate,
   nextLyricCueMs,
+  parseManualLyrics,
   plainLyricLines,
   readLyricsText,
+  syncedLines,
+  syncEditText,
 } from "@/lib/lyrics";
 import type { LyricLine } from "@/lib/song";
+import { lyricsFileText } from "@/lib/lyricsExport";
+import { manualLyricsMode, readLyricsFile } from "@/lib/lyricsFile";
 import { forall, gens, noShrink, shrinkArray, shrinkFloat, shrinkString } from "./harness";
 
 const ORACLE_STRIP = /[\s\p{P}\p{S}]+/gu;
+
+test("일반 가사 파일에 섞인 번역과 연 구분은 원문과 구별된다", () => {
+  const original = { synced: false, lines: [
+    { startMs: 0, text: "First", translation: "첫 줄" },
+    { startMs: 0, text: "↳ Second", stanza: true as const },
+    { startMs: 0, text: "[00:01]Literal", translation: "셋째" },
+  ] };
+  assert.deepEqual(readLyricsText(lyricsFileText(original)), original);
+  assert.deepEqual(parseManualLyrics(lyricsFileText(original)), original);
+});
+
+test("번역을 합치기 전 시각 태그가 5,000개를 넘는 LRC는 거절한다", async () => {
+  const file = new File([Array.from({ length: 2501 }, (_, i) => `[00:${i}]A\n[00:${i}]가`).join("\n")], "long.lrc");
+  await assert.rejects(readLyricsFile(file), /5,000/);
+});
+
+test("LRC 5,000개는 재입력되고 번역 2,501쌍이나 간주로 초과하면 내보내기 전에 JSON을 안내한다", async () => {
+  const lines = Array.from({ length: 2500 }, (_, i) => ({ startMs: i * 11, text: `Line ${i}`, translation: `번역 ${i}` }));
+  const lyrics = { synced: true, lines };
+  const opened = await readLyricsFile(new File([lyricsFileText(lyrics)], "limit.lrc"));
+  assert.deepEqual(parseManualLyrics(opened), lyrics);
+  assert.throws(() => lyricsFileText({ synced: true, lines: [{ ...lines[0], endMs: 7 }, ...lines.slice(1)] }), /5,000.*JSON/);
+  lines.push({ startMs: 30_000, text: "마지막", translation: "Last" });
+  assert.throws(() => lyricsFileText(lyrics), /5,000.*JSON/);
+  const plain = { synced: false, lines: lines.map((line) => ({ ...line, startMs: 0 })) };
+  assert.deepEqual(parseManualLyrics(await readLyricsFile(new File([lyricsFileText(plain)], "plain.txt"))), plain);
+});
+
+test("내보내기 검사는 문자 수와 마지막 줄바꿈, 24시간 한계를 실제 파일 열기와 동일하게 적용한다", async () => {
+  const text = "𐐀".repeat(199_999);
+  const plain = { synced: false, lines: [{ startMs: 0, text }] };
+  assert.deepEqual(parseManualLyrics(await readLyricsFile(new File([lyricsFileText(plain)], "edge.txt"))), plain);
+  assert.throws(() => lyricsFileText({ synced: false, lines: [{ startMs: 0, text: text + "A" }] }), /20만.*JSON/);
+  assert.throws(() => lyricsFileText({ synced: true, lines: [{ startMs: 86_400_001, text: "A" }] }), /24시간.*JSON/);
+  assert.throws(() => lyricsFileText({ synced: true, lines: [{ startMs: 0, text: " ", translation: "A" }] }), /JSON/);
+  assert.throws(() => lyricsFileText({ synced: true, lines: [{ startMs: 0, text: "A\0B" }] }), /JSON/);
+});
+
+test("밀리초 LRC는 10ms로 표현할 수 있는 태그만 두 자리로 적고, 표시용 시각은 그대로 둔다", async () => {
+  const lyrics = { synced: true, lines: [
+    { startMs: 0, endMs: 1, text: "처음" },
+    { startMs: 1, endMs: 2, text: "둘째", translation: "Second" },
+    { startMs: 3, text: "[00:12] 가사", translation: "\u200B[00:13] literal" },
+    { startMs: 59_999, endMs: 60_000, text: "마지막" },
+    { startMs: 60_000, endMs: 60_009, text: "분 경계" },
+    { startMs: 86_399_999, endMs: 86_400_000, text: "하루 경계" },
+  ] };
+  const text = lyricsFileText(lyrics);
+  assert.match(text, /^\[00:00\.00\] 처음\r\n\[00:00\.001\]\r\n\[00:00\.001\] 둘째\r\n\[00:00\.001\] Second/);
+  assert.match(text, /\[00:59\.999\] 마지막\r\n\[01:00\.00\]/);
+  assert.match(text, /\[1439:59\.999\] 하루 경계\r\n\[1440:00\.00\]/);
+  assert.equal(formatStamp(59_999), "1:00.00");
+  assert.deepEqual(parseManualLyrics(await readLyricsFile(new File([text], "high.lrc"))), lyrics);
+  assert.equal(parseManualLyrics("[00:59.9995]round").lines[0].startMs, 60_000);
+  assert.throws(() => parseManualLyrics("[1439:59.9995]ok\n[1440:00.0005]bad"), /24시간/);
+});
+
+test("동일한 시작을 분리해도 이후 시각이 누적 이동하지 않고, 잘못된 간주는 다음 줄에 붙지 않는다", () => {
+  const lines = [
+    { startMs: 1000, endMs: 1040, text: "A" },
+    { startMs: 1000, endMs: 1001, text: "B", translation: "비" },
+    { startMs: 1002, endMs: 999, text: "C" },
+    { startMs: 1003, endMs: NaN, text: "D" },
+    { startMs: 1004, endMs: 1005, text: "E" },
+    { startMs: 1005, text: "F" },
+  ];
+  assert.deepEqual(parseManualLyrics(formatLrc(lines)).lines, [
+    { startMs: 1000, text: "A" },
+    { startMs: 1001, text: "B", translation: "비" },
+    { startMs: 1002, text: "C" },
+    { startMs: 1003, text: "D" },
+    { startMs: 1004, endMs: 1005, text: "E" },
+    { startMs: 1005, text: "F" },
+  ]);
+});
+
+test("중복된 시각 직후에 1ms 간격의 가사가 이어지면 앞 여유를 쓰고 24시간 경계도 넘지 않는다", () => {
+  const lines = [
+    { startMs: 0, endMs: 1000, text: "first" },
+    { startMs: 1000, text: "A" },
+    { startMs: 1000, text: "B" },
+    { startMs: 1001, text: "C" },
+    { startMs: 1002, text: "D" },
+    { startMs: 86_400_000, text: "E" },
+    { startMs: 86_400_000, text: "F" },
+  ];
+  const restored = parseManualLyrics(lyricsFileText({ synced: true, lines }));
+  assert.deepEqual(restored.lines.map((line) => line.startMs), [0, 999, 1000, 1001, 1002, 86_399_999, 86_400_000]);
+  assert.ok(restored.lines.every((line) => line.endMs === undefined));
+});
+
+test("24시간 끝에 연속된 중복 묶음 모두의 자리를 먼저 확보한다", () => {
+  const lines = [86_399_999, 86_399_999, 86_400_000, 86_400_000].map((startMs, i) => ({ startMs, text: `가사 ${i}` }));
+  const restored = parseManualLyrics(lyricsFileText({ synced: true, lines }));
+  assert.deepEqual(restored.lines.map((line) => line.startMs), [86_399_997, 86_399_998, 86_399_999, 86_400_000]);
+  assert.deepEqual(restored.lines.map((line) => line.text), lines.map((line) => line.text));
+});
+
+test("파일을 읽는 동안 현재 가사로 바꾸기와 싱크 시작·재개를 모두 막는다", () => {
+  assert.equal(manualLyricsMode(true, "", null, false), "busy");
+  assert.equal(manualLyricsMode(true, "기존 가사", null, true), "busy");
+  assert.equal(manualLyricsMode(true, "초안", "초안", false), "busy");
+  assert.equal(manualLyricsMode(false, "기존 가사", null, true), "sync");
+});
+
+test("여러 시각이 공유하던 원문을 풀어 쓴 뒤 20만 자를 넘어도 편집 전까지 부분 싱크를 재개한다", () => {
+  const text = `[00:01.001][00:02.003]${"가".repeat(105_000)}`;
+  const entered = buildSyncDraft(parseManualLyrics(text));
+  const partial = { cursor: 1, lines: [entered.lines[0], { ...entered.lines[1], startMs: null }] };
+  const edited = syncEditText(text, entered, partial);
+  assert.throws(() => parseManualLyrics(edited), /20만/);
+  assert.equal(manualLyricsMode(false, edited, edited, false), "resume");
+  assert.equal(manualLyricsMode(false, edited + "수정", edited, false), "replace");
+  assert.equal(manualLyricsMode(false, edited, null, false), "replace");
+});
+
+test("싱크에서 커서만 이동하거나 시간을 되돌리면 원문과 빈 줄을 그대로 돌려준다", () => {
+  for (const text of [
+    "  첫째  \n둘째\n\n\n  셋째 \n",
+    "[MeloDesk TXT v1]\n첫째\n↳ First\n\n둘째\n",
+    "[ar:Artist]\n[00:00.001][00:00.003]  A  \n[00:00.005]\n",
+  ]) {
+    const entered = buildSyncDraft(parseManualLyrics(text));
+    assert.equal(syncEditText(text, entered, { ...entered, cursor: 1 }), text);
+    assert.equal(syncEditText(text, entered, { lines: entered.lines.map((line) => ({ ...line })), cursor: 0 }), text);
+  }
+});
+
+test("부분 싱크에서 연과 번역을 유지하고, 오타 수정·줄 삽입 뒤에도 기존 시각과 간주를 이어 쓴다", () => {
+  const text = "[MeloDesk TXT v1]\n첫째\n↳ First\n\n둘째\n셋째";
+  const entered = buildSyncDraft(parseManualLyrics(text));
+  const partial = { cursor: 1, lines: [
+    { ...entered.lines[0], startMs: 1001, endMs: 1003 },
+    entered.lines[1],
+    { ...entered.lines[2], startMs: 1007 },
+  ] };
+  const edited = syncEditText(text, entered, partial);
+  assert.deepEqual(parseManualLyrics(edited), parseManualLyrics(text));
+  const resumed = buildSyncDraft(parseManualLyrics(edited.replace("둘째", "두 번째")), partial);
+  assert.equal(resumed.cursor, 1);
+  assert.equal(resumed.lines[1].stanza, true);
+  assert.equal(resumed.lines[0].translation, "First");
+  assert.equal(resumed.lines[0].endMs, 1003);
+  assert.equal(syncedLines(resumed), null);
+  const inserted = buildSyncDraft(parseManualLyrics(edited.replace("셋째", "추가\n셋째")), partial);
+  assert.deepEqual(inserted.lines.map((line) => line.startMs), [1001, null, null, 1007]);
+  const full = { cursor: 2, lines: resumed.lines.map((line) => ({ ...line, startMs: line.startMs ?? 1004 })) };
+  const lrc = syncEditText(edited, resumed, full);
+  assert.match(lrc, /\[00:01\.003\]\n\n\[00:01\.004\] 두 번째/);
+  const timed = buildSyncDraft(parseManualLyrics(lrc), full);
+  assert.deepEqual(timed.lines, full.lines);
+  const undone = { ...timed, lines: timed.lines.map((line, i) => (i === 1 ? { ...line, startMs: null } : line)) };
+  assert.deepEqual(parseManualLyrics(syncEditText(lrc, timed, undone)), parseManualLyrics(edited.replace("둘째", "두 번째")));
+});
+
+test("TXT 속 시각·머리말·번역처럼 보이는 글도 원문으로 남긴다", async () => {
+  const text = "First\n[00:10]Literal\n[ar:Words]\n\n↳ 원문\n\\끝";
+  const opened = await readLyricsFile(new File([text], "plain.TXT"));
+  const lyrics = parseManualLyrics(opened);
+  assert.equal(lyrics.synced, false);
+  assert.deepEqual(lyrics.lines.map((l) => l.text), text.split("\n").filter(Boolean));
+  assert.equal(lyrics.lines[3].stanza, true);
+  assert.equal(lyrics.lines.some((l) => l.translation), false);
+  const marked = lyricsFileText({ synced: false, lines: [{ startMs: 0, text: "A", translation: "가" }] });
+  assert.equal(parseManualLyrics(await readLyricsFile(new File([marked], "one.txt"))).lines[0].translation, "가");
+});
+
+test("기존 번역을 반복되는 가사에 옮길 때도 확장 한도를 지킨다", () => {
+  const from = [{ startMs: 0, text: "A", translation: "가".repeat(100_000) }];
+  const to = parseManualLyrics("A\n".repeat(11)).lines;
+  assert.throws(() => carryTranslations(from, to), /번역/);
+  assert.equal(to.some((l) => l.translation), false);
+});
 
 function oracleMatchKey(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(ORACLE_STRIP, "") || text.trim();
@@ -165,7 +344,7 @@ describe("lyrics.ts property suite (FE-17, FE-18, B1, B52, B53)", () => {
     );
   });
 
-  test("[FE-18][B53] formatLrc/readLyricsText lossless round-trip, 10ms slot separation, tag escaping & overflow/bomb rejection", () => {
+  test("[FE-18][B53] formatLrc/readLyricsText lossless round-trip, ms slot separation, tag escaping & overflow/bomb rejection", () => {
     forall(
       "formatLrc -> readLyricsText lossless round-trip for 10ms-aligned strictly increasing lines",
       400,
@@ -210,7 +389,7 @@ describe("lyrics.ts property suite (FE-17, FE-18, B1, B52, B53)", () => {
 
     // FE-18: Centisecond collision (e.g. 1000ms and 1004ms) must NEVER collapse into translation
     forall(
-      "formatLrc pushes colliding sub-10ms lines to strictly increasing 10ms slots",
+      "formatLrc separates collisions while preserving distinct millisecond positions",
       300,
       (rng) => {
         const base = rng.int(0, 60_000);
@@ -228,9 +407,8 @@ describe("lyrics.ts property suite (FE-17, FE-18, B1, B52, B53)", () => {
         for (let i = 0; i < lines.length; i += 1) {
           assert.equal(parsed.lines[i].text, lines[i].text);
           assert.equal(parsed.lines[i].translation, undefined);
-          if (i > 0) {
-            assert.ok(parsed.lines[i].startMs > parsed.lines[i - 1].startMs, "serialized slots must be strictly increasing");
-          }
+          if (i > 0) assert.ok(parsed.lines[i].startMs > parsed.lines[i - 1].startMs);
+          assert.ok(Math.abs(parsed.lines[i].startMs - lines[i].startMs) <= lines.length + 4);
         }
       },
     );

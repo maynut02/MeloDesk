@@ -19,6 +19,7 @@ import {
   cancelAiTranslation,
   getConfiguredProviders,
   getProviderModels,
+  mergeTranslationDraft,
   refreshAiConfig,
   resolveActiveSelection,
   resolveAiOptions,
@@ -62,7 +63,7 @@ function TranslationDialogBody({ song: playing, open, onClose }: Props) {
   const label = song.lines.some((line) => line.translation) ? "번역 수정" : "번역 추가";
   return (
     <Dialog song={song} open={open} onClose={onClose} label={label} wide>
-      <TranslationEditor song={song} onSaved={onClose} />
+      <TranslationEditor key={song.videoId} song={song} onSaved={onClose} />
     </Dialog>
   );
 }
@@ -146,7 +147,6 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
     };
   }, []);
 
-  // 창을 닫은 뒤에도 이 편집기는 남아 있다. 그사이 가사를 바꿔 줄 수가 줄었으면 넘치는 줄에는 처음 값이 없다.
   const changed = translations.some((text, index) => text.trim() !== (initial[index] ?? ""));
   const filled = translations.reduce((count, text) => count + (text.trim() ? 1 : 0), 0);
 
@@ -220,16 +220,16 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
         options: activeOptions,
       });
       if (!mountedRef.current || activeReqIdRef.current !== reqId) return;
-      setTranslations(
-        lines.map((_, idx) => (result.translations[idx] ?? "").replace(/\r?\n/g, " ").trim()),
-      );
+      setTranslations((current) => mergeTranslationDraft(translations, current, result.translations));
       showToast("AI 번역이 완료되었습니다");
     } catch (error) {
       if (!mountedRef.current || activeReqIdRef.current !== reqId) return;
       setAiError(apiErrorMessage(error, "AI 번역에 실패했습니다."));
     } finally {
-      if (activeReqIdRef.current === reqId) activeReqIdRef.current = null;
-      if (mountedRef.current) setTranslating(false);
+      if (activeReqIdRef.current === reqId) {
+        activeReqIdRef.current = null;
+        if (mountedRef.current) setTranslating(false);
+      }
     }
   };
 
@@ -247,7 +247,7 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
     const seed = isDefaultLyrics
       ? { source: "ytmusic" as const, synced, lines }
       : undefined;
-    await run(() => api.saveTranslations(song.videoId, trimmed, seed).then(() => {}));
+    await run(() => api.saveTranslations(song.videoId, trimmed, song.lyricsVersion, seed).then(() => {}));
   };
 
   return (
@@ -266,7 +266,7 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
                 <>
                   <span className={styles.translatingStatus} role="status" aria-live="polite">
                     <span className={styles.spinner} aria-hidden="true" />
-                    {activeOptions.polish ? "번역 · 윤문 중…" : "번역 중…"}
+                    {activeOptions.polish ? "번역 및 윤문 중…" : "번역 중…"}
                   </span>
                   <button
                     type="button"
@@ -392,7 +392,7 @@ function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void 
         status={
           <span className={styles.count}>
             {isDefaultLyrics
-              ? `번역 ${filled}/${translations.length}줄 · 저장 시 기본 가사 함께 저장`
+              ? `번역 ${filled}/${translations.length}줄, 저장 시 기본 가사 함께 저장`
               : `번역 ${filled}/${translations.length}줄`}
           </span>
         }
@@ -513,9 +513,6 @@ const ModelPicker = memo(function ModelPicker({
       >
         <span className={styles.modelTriggerLabel}>
           <span className={styles.modelTriggerProvider}>{providerLabel}</span>
-          <span className={styles.modelTriggerSep} aria-hidden="true">
-            ·
-          </span>
           <span className={styles.modelTriggerName}>{modelLabel}</span>
         </span>
         <ChevronDownIcon className={styles.modelChevron} />

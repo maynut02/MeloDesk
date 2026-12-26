@@ -9,6 +9,7 @@ type Props = {
   onCreate: (name: string, privacy: PlaylistPrivacy) => void;
   /** 만들기 버튼의 글자 */
   submitLabel?: string;
+  disabled?: boolean;
   /** 있으면 취소 버튼이 생긴다. */
   onCancel?: () => void;
   /** 공개 범위 선택 버튼을 표시한다. */
@@ -20,6 +21,7 @@ type Props = {
 export function NewPlaylistForm({
   onCreate,
   submitLabel = "만들기",
+  disabled = false,
   onCancel,
   showPrivacy = false,
   autoFocus = false,
@@ -32,6 +34,7 @@ export function NewPlaylistForm({
       className={showPrivacy ? controls.stackForm : `${controls.form} ${group.group}`}
       onSubmit={(event) => {
         event.preventDefault();
+        if (disabled) return;
         onCreate(name, privacy);
         setName("");
       }}
@@ -57,7 +60,7 @@ export function NewPlaylistForm({
             취소
           </button>
         ) : null}
-        <button type="submit" className={`${button.pill} ${button.primary}`}>
+        <button type="submit" className={`${button.pill} ${button.primary}`} disabled={disabled}>
           {submitLabel}
         </button>
       </div>

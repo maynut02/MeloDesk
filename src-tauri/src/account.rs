@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
@@ -132,6 +132,20 @@ impl CookieStore {
     }
 }
 
+/// Keeps a synchronous cache update and a login/logout from crossing one another.
+/// Never hold this across a network await.
+pub(crate) struct AccountRead<'a>(RwLockReadGuard<'a, CookieStore>);
+
+impl AccountRead<'_> {
+    pub(crate) fn cookie(&self) -> Arc<str> {
+        Arc::clone(&self.0.header)
+    }
+}
+
+pub(crate) fn account_changed() -> AppError {
+    AppError::user("계정이 변경되었습니다. 다시 시도해 주세요.")
+}
+
 type StatusChangeCallback = Arc<dyn Fn(AccountStatus) + Send + Sync>;
 type LoginClosedCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -190,12 +204,26 @@ pub struct AccountManager {
     last_connected: Arc<Mutex<Option<bool>>>,
     on_status_change: Arc<RwLock<Option<StatusChangeCallback>>>,
     on_login_closed: Arc<RwLock<Option<LoginClosedCallback>>>,
+    #[cfg(test)]
+    read_only: bool,
 }
 
 impl AccountManager {
     pub fn new(data_dir: PathBuf) -> Self {
         sweep_pending_partition_wipe(&data_dir);
         let cookies = load_persisted_cookies(&data_dir, true).unwrap_or_default();
+        Self::from_cookies(data_dir, cookies)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_only(data_dir: PathBuf) -> Option<Self> {
+        let cookies = load_persisted_cookies(&data_dir, false)?;
+        let mut account = Self::from_cookies(data_dir, cookies);
+        account.read_only = true;
+        Some(account)
+    }
+
+    fn from_cookies(data_dir: PathBuf, cookies: BTreeMap<String, String>) -> Self {
         let store = CookieStore::from_map(cookies);
         let has_sapisid = store.has_sapisid;
         Self {
@@ -211,6 +239,8 @@ impl AccountManager {
             last_connected: Arc::new(Mutex::new(None)),
             on_status_change: Arc::new(RwLock::new(None)),
             on_login_closed: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            read_only: false,
         }
     }
 
@@ -298,6 +328,10 @@ impl AccountManager {
     }
 
     fn persist_if_generation(&self, expected_gen: u64, map: &BTreeMap<String, String>) -> bool {
+        #[cfg(test)]
+        if self.read_only {
+            return false;
+        }
         let _persist = self
             .persist_lock
             .lock()
@@ -358,6 +392,14 @@ impl AccountManager {
         self.session_gen.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn read_session(&self, expected_gen: u64) -> AppResult<AccountRead<'_>> {
+        let cookies = self.cookies.read().unwrap_or_else(|e| e.into_inner());
+        if self.disconnecting.load(Ordering::SeqCst) || self.session_generation() != expected_gen {
+            return Err(account_changed());
+        }
+        Ok(AccountRead(cookies))
+    }
+
     pub(crate) fn cached_profile(&self) -> Option<(Option<String>, Option<String>)> {
         if !self.is_connected() {
             return None;
@@ -379,14 +421,14 @@ impl AccountManager {
         email: Option<String>,
         name: Option<String>,
     ) -> bool {
-        if !self.is_connected() || self.session_generation() != expected_gen {
+        let Ok(account) = self.read_session(expected_gen) else {
             return false;
-        }
+        };
+        let Some(sapisid) = account.0.map.get("SAPISID").filter(|s| !s.is_empty()) else {
+            return false;
+        };
         let changed = {
             let mut guard = self.profile.write().unwrap_or_else(|e| e.into_inner());
-            if !self.is_connected() || self.session_generation() != expected_gen {
-                return false;
-            }
             let same = guard.as_ref().is_some_and(|prev| {
                 prev.session_gen == expected_gen && prev.email == email && prev.name == name
             });
@@ -400,19 +442,13 @@ impl AccountManager {
             !same
         };
         if email.is_some() || name.is_some() {
-            if let Some(key) = self.current_profile_cache_key() {
-                let cache = self
-                    .profile_cache
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(cache) = cache {
-                    cache.set_json(
-                        &key,
-                        &PersistedAccountProfile { email, name },
-                        LOOKUP_TTL_MS,
-                    );
-                }
+            let cache = self.profile_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cache) = cache.as_ref() {
+                cache.set_json(
+                    &account_profile_cache_key(sapisid),
+                    &PersistedAccountProfile { email, name },
+                    LOOKUP_TTL_MS,
+                );
             }
         }
         changed
@@ -441,7 +477,7 @@ impl AccountManager {
         }
     }
 
-    pub(crate) fn merge_set_cookies<'a>(&self, headers: impl Iterator<Item = &'a str>) {
+    pub(crate) fn merge_set_cookies<'a>(&self, expected_gen: u64, headers: impl Iterator<Item = &'a str>) {
         if self.disconnecting.load(Ordering::SeqCst) || !self.has_sapisid.load(Ordering::Acquire) {
             return;
         }
@@ -452,11 +488,14 @@ impl AccountManager {
         }
         let snapshot = {
             let mut guard = self.cookies.write().unwrap_or_else(|e| e.into_inner());
-            if self.disconnecting.load(Ordering::SeqCst) || !guard.has_sapisid {
+            if self.disconnecting.load(Ordering::SeqCst)
+                || !guard.has_sapisid
+                || self.session_generation() != expected_gen
+            {
                 return;
             }
-            let gen = self.session_gen.load(Ordering::SeqCst);
             let mut changed = false;
+            let mut sapisid_changed = false;
             for raw in headers {
                 if let Some(pair) = raw.split(';').next() {
                     if let Some((name, value)) = pair.split_once('=') {
@@ -468,6 +507,7 @@ impl AccountManager {
                         {
                             guard.map.insert(name.to_string(), value.to_string());
                             changed = true;
+                            sapisid_changed |= name == "SAPISID";
                         }
                     }
                 }
@@ -475,13 +515,24 @@ impl AccountManager {
             if changed {
                 guard.rebuild_cached();
                 self.has_sapisid.store(guard.has_sapisid, Ordering::Release);
-                Some((gen, guard.map.clone()))
+                let gen = if sapisid_changed {
+                    self.session_gen.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    expected_gen
+                };
+                Some((gen, sapisid_changed, guard.map.clone()))
             } else {
                 None
             }
         };
-        if let Some((gen, map)) = snapshot {
+        if let Some((gen, sapisid_changed, map)) = snapshot {
+            if sapisid_changed {
+                self.clear_cached_profile();
+            }
             self.persist_if_generation(gen, &map);
+            if sapisid_changed {
+                self.publish(true);
+            }
         }
     }
 
@@ -632,8 +683,11 @@ impl AccountManager {
             return Err(AppError::user("계정 연결 해제가 진행 중입니다."));
         };
         let prev_profile_key = self.current_profile_cache_key();
-        // Invalidate any in-flight cookie persistence snapshot captured before disconnect.
-        self.session_gen.fetch_add(1, Ordering::SeqCst);
+        // Serialize the generation change with synchronous account-bound cache updates.
+        {
+            let _cookies = self.cookies.write().unwrap_or_else(|e| e.into_inner());
+            self.session_gen.fetch_add(1, Ordering::SeqCst);
+        }
         self.clear_cached_profile();
         self.remove_persisted_profile(prev_profile_key);
 
@@ -1117,7 +1171,7 @@ mod tests {
         assert!(mgr.read_cookie().contains("PREF=tz=Asia.Seoul"));
 
         // merge_set_cookies updates cached cookie header immediately.
-        mgr.merge_set_cookies(["GPS=1; Path=/; HttpOnly"].into_iter());
+        mgr.merge_set_cookies(mgr.session_generation(), ["GPS=1; Path=/; HttpOnly"].into_iter());
         assert!(mgr.read_cookie().contains("GPS=1"));
 
         // Explicit publish(true) emits exactly once.
@@ -1131,6 +1185,27 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn response_cookies_cannot_cross_accounts_or_resurrect_an_old_generation() {
+        let dir = std::env::temp_dir().join(format!(
+            "melodesk-cookie-generation-{}-{}", std::process::id(), crate::models::now_unix_ms()
+        ));
+        let account = AccountManager::new(dir.clone());
+        let login = |id: &str| account.replace_cookies(BTreeMap::from([("SAPISID".into(), id.into())]));
+        login("a");
+        let first = account.session_generation();
+        account.merge_set_cookies(first, ["PREF=1"].into_iter());
+        assert!(account.read_session(first).is_ok());
+        account.merge_set_cookies(first, ["SAPISID=b"].into_iter());
+        assert!(account.read_session(first).is_err());
+        account.merge_set_cookies(first, ["SAPISID=a", "PREF=2"].into_iter());
+        assert_eq!(extract_sapisid_str(&account.read_cookie_arc()), Some("b"));
+        assert!(account.read_cookie().contains("PREF=1"));
+        login("a");
+        assert!(account.read_session(first).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(windows)]

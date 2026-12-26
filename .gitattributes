@@ -9,3 +9,5 @@
 *.ico binary
 *.jpg binary
 *.woff2 binary
+
+docs/design-system/index.html linguist-generated=true -diff

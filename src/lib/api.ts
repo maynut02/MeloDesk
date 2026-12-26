@@ -98,27 +98,46 @@ function callRead<K extends Channel>(channel: K, ...args: Parameters<Requests[K]
   return promise;
 }
 
-function callMutate<K extends Channel>(channel: K, ...args: Parameters<Requests[K]>): Promise<ReturnType<Requests[K]>> {
+async function callMutate<K extends Channel>(channel: K, ...args: Parameters<Requests[K]>): Promise<ReturnType<Requests[K]>> {
   inFlightReads.clear();
-  return call(channel, ...args);
+  const result = await call(channel, ...args);
+  // 저장을 기다리는 동안 시작한 조회도 저장 전 데이터를 읽었을 수 있다.
+  inFlightReads.clear();
+  return result;
 }
+
+function expectedVersion(version: number | null): number {
+  if (version === null) throw new ApiError("가사 정보를 불러온 뒤 다시 시도해 주세요.");
+  return version;
+}
+
+const lyricsSnapshot = (videoId: string) => callRead("lyrics:stored", videoId);
 
 /** 화면이 백엔드에 시키는 일. 요청마다 무엇을 하는지는 lib/bridge의 Requests에 적혀 있다. */
 export const api = {
   searchSongs: (query: string, offset: number, limit: number) => callRead("songs:search", query, offset, limit),
   song: (videoId: string) => callRead("songs:get", videoId),
   songPreview: (videoId: string) => callRead("songs:preview", videoId),
-  songsWithLyrics: (limit: number) => callRead("songs:withLyrics", limit),
+  songsWithLyrics: (limit: number, offset = 0) => callRead("songs:withLyrics", limit, offset),
+  lyricsSnapshot,
+  storedLyrics: async (videoId: string) => (await lyricsSnapshot(videoId)).lyrics,
+  exportLyrics: (name: string, synced: boolean, text: string) => call("lyrics:export", name, synced, text),
+  backupLyrics: () => call("lyrics:backup"),
+  previewLyricsBackup: () => call("lyrics:previewBackup"),
+  compareLyricsBackup: (token: string, videoId: string) => callRead("lyrics:compareBackup", token, videoId),
+  applyLyricsBackup: (token: string, overwriteIds: string[]) => callMutate("lyrics:applyBackup", token, overwriteIds),
+  cancelLyricsBackup: (token: string) => call("lyrics:cancelBackup", token),
   searchLyrics: (search: LyricsSearch) => callRead("lyrics:search", search),
-  saveLyrics: (videoId: string, request: SaveLyricsRequest) => callMutate("lyrics:save", videoId, request),
-  deleteLyrics: (videoId: string) => callMutate("lyrics:delete", videoId),
-  shiftLyrics: (videoId: string, deltaMs: number) => callMutate("lyrics:shift", videoId, deltaMs),
-  saveTranslations: (videoId: string, translations: string[], seed?: TranslationSeed) =>
-    seed
-      ? callMutate("lyrics:translate", videoId, translations, seed)
-      : callMutate("lyrics:translate", videoId, translations),
+  saveLyrics: (videoId: string, request: SaveLyricsRequest, version: number | null) =>
+    callMutate("lyrics:save", videoId, request, expectedVersion(version)),
+  deleteLyrics: (videoId: string, version: number | null) => callMutate("lyrics:delete", videoId, expectedVersion(version)),
+  shiftLyrics: (videoId: string, deltaMs: number, version: number | null) =>
+    callMutate("lyrics:shift", videoId, deltaMs, expectedVersion(version)),
+  saveTranslations: (videoId: string, translations: string[], version: number | null, seed?: TranslationSeed) =>
+    callMutate("lyrics:translate", videoId, translations, seed ?? null, expectedVersion(version)),
   lyricsHistory: (videoId: string) => callRead("lyrics:history", videoId),
-  restoreLyrics: (videoId: string, historyId: number) => callMutate("lyrics:restore", videoId, historyId),
+  restoreLyrics: (videoId: string, historyId: number, version: number | null) =>
+    callMutate("lyrics:restore", videoId, historyId, expectedVersion(version)),
   musicHome: (params?: string) => callRead("music:home", params),
   musicHomeMore: (continuation: string) => callRead("music:homeMore", continuation),
   refreshMusic: () => callMutate("music:refresh"),
@@ -126,8 +145,11 @@ export const api = {
   musicHistory: () => callRead("music:history"),
   trackMenu: (videoId: string) => callRead("music:trackMenu", videoId),
   searchMusic: (query: string) => callRead("music:search", query),
+  collectionInfo: (kind: MusicCollection["kind"], id: string) => callRead("music:collectionInfo", kind, id),
   album: (id: string) => callRead("music:album", id),
   playlist: (id: string) => callRead("music:playlist", id),
+  playlistPage: (id: string, mode: "first" | "next" | "all" = "first", visible = 0) =>
+    callRead("music:playlistPage", id, mode, visible),
   artist: (id: string) => callRead("music:artist", id),
   browse: (id: string, params: string) => callRead("music:browse", id, params),
   upNext: (videoId: string) => callRead("music:upNext", videoId),
@@ -149,8 +171,9 @@ export const api = {
   deletePlaylist: (id: string) => callMutate("library:deletePlaylist", id),
   addToPlaylist: (id: string, videoId: string, allowDuplicate?: boolean) =>
     callMutate("library:addToPlaylist", id, videoId, allowDuplicate),
-  removeFromPlaylist: (id: string, videoId: string) => callMutate("library:removeFromPlaylist", id, videoId),
-  movePlaylistTrack: (id: string, videoId: string, target: MoveTarget) => callMutate("library:movePlaylistTrack", id, videoId, target),
+  removeFromPlaylist: (id: string, videoId: string, entryId?: string) => callMutate("library:removeFromPlaylist", id, videoId, entryId),
+  movePlaylistTrack: (id: string, videoId: string, target: MoveTarget, entryId?: string, anchorId?: string) =>
+    callMutate("library:movePlaylistTrack", id, videoId, target, entryId, anchorId),
   playerState: () => call("player:state"),
   loadTrack: (videoId: string, autoplay: boolean, startMs?: number, durationMs?: number) =>
     call("player:load", videoId, autoplay, startMs, durationMs),
@@ -165,7 +188,7 @@ export const api = {
   setNormalize: (enabled: boolean) => call("player:setNormalize", enabled),
   setEq: (bands: EqBands) => call("player:setEq", bands),
   triggerPlayerKey: (key: PlayerKey) => call("player:triggerKey", key),
-  jumpToTrack: (videoId: string) => call("player:jumpTo", videoId),
+  jumpToTrack: (videoId: string, index?: number) => call("player:jumpTo", videoId, index),
   airplayState: () => call("airplay:state"),
   refreshAirPlay: () => call("airplay:refresh"),
   connectAirPlay: (speakerId: string) => call("airplay:connect", speakerId),
@@ -173,7 +196,7 @@ export const api = {
   setAirPlayLatency: (latencyMs: number) => call("airplay:setLatency", latencyMs),
   onPlayerState: (handler: (state: PlayerState) => void) => window.bridge.onPlayerState(handler),
   onPlayerKey: (handler: (key: PlayerKey) => void) => window.bridge.onPlayerKey(handler),
-  onPlayerJumpTo: (handler: (videoId: string) => void) => window.bridge.onPlayerJumpTo(handler),
+  onPlayerJumpTo: (handler: (videoId: string, index?: number) => void) => window.bridge.onPlayerJumpTo(handler),
   onPlayerCrossfaded: (handler: (videoId: string) => void) => window.bridge.onPlayerCrossfaded(handler),
   onAirPlayState: (handler: (state: AirPlayState) => void) => window.bridge.onAirPlayState(handler),
   accountStatus: () =>
@@ -182,6 +205,7 @@ export const api = {
       return status;
     }),
   openLogin: () => callMutate("account:login"),
+  connectForPlayback: () => callMutate("player:connect"),
   disconnectAccount: () => callMutate("account:disconnect"),
   onAccountChange: (handler: (status: AccountStatus) => void) => {
     ensureAccountBridge();

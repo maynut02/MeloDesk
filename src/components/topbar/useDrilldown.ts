@@ -93,9 +93,10 @@ export function useDrilldown(open: boolean, onMenuKeyDown: (event: KeyboardEvent
     if (how === "back") {
       triggersRef.current[depth + 1]?.focus({ preventScroll: true });
     } else if (how === "enter") {
-      // 글자를 받는 화면이면 입력칸에 둔다. 아니면 첫 항목이 뒤로 버튼이므로 그다음 항목(고를 것)이 있으면 거기에 둔다.
+      // 지정된 항목이나 입력칸을 우선하고, 없으면 뒤로 버튼 다음 항목에 둔다.
       const items = active.querySelectorAll<HTMLElement>('[role^="menuitem"]');
-      (active.querySelector<HTMLElement>("input") ?? items[1] ?? items[0])?.focus({ preventScroll: true });
+      const target = active.querySelector<HTMLElement>("[data-initial-focus], input") ?? items[1] ?? items[0];
+      target?.focus({ preventScroll: true });
     }
     return () => observer.disconnect();
   }, [open, depth]);

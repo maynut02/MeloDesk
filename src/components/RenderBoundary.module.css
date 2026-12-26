@@ -1,0 +1,36 @@
+.recovery {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+  background: var(--c0);
+}
+
+.page {
+  inset: var(--page-top) var(--page-right) var(--now-playing-space) var(--page-left);
+  background: transparent;
+}
+
+.actions {
+  display: flex;
+  gap: 0.5rem;
+  color: var(--fg);
+}
+
+.player {
+  z-index: 20;
+}
+
+.compact {
+  border-radius: 1.25rem;
+  background: var(--surface);
+}
+
+.window {
+  z-index: 1;
+}

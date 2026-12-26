@@ -1,7 +1,10 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { getAccountStatus } from "./account";
 import { api, apiErrorMessage } from "./api";
-import type { EditablePlaylist, MoveTarget, MusicCollection, PlaylistPrivacy } from "./music";
+import {
+  MAX_NEW_PLAYLIST_TRACKS, PLAYLIST_LIMIT_MESSAGE,
+  type EditablePlaylist, type MoveTarget, type MusicCollection, type PlaylistPrivacy,
+} from "./music";
 import type { Track } from "./song";
 import { showToast } from "./toast";
 
@@ -159,7 +162,7 @@ function subscribeEpoch(listener: () => void): () => void {
   };
 }
 
-function getRevision(): number {
+export function getLibraryRevision(): number {
   return revision;
 }
 
@@ -181,7 +184,7 @@ export function useLiked(videoId: string): boolean {
 
 /** 계정의 좋아요·플레이리스트를 고친 횟수. 값이 달라지면 보관함과 플레이리스트 화면을 새로 받는다. */
 export function useLibraryRevision(): number {
-  return useSyncExternalStore(subscribeRevision, getRevision);
+  return useSyncExternalStore(subscribeRevision, getLibraryRevision);
 }
 
 /** 계정을 연결하거나 해제한 횟수. 값이 달라지면 앞 계정에서 받아 둔 화면을 버린다. */
@@ -253,6 +256,10 @@ export async function createPlaylist(
   privacy?: PlaylistPrivacy,
   description?: string,
 ): Promise<EditablePlaylist | null> {
+  if (tracks.length > MAX_NEW_PLAYLIST_TRACKS) {
+    showToast(PLAYLIST_LIMIT_MESSAGE);
+    return null;
+  }
   const videoIds = tracks.map((track) => track.videoId);
   const created = await edit(
     () => api.createPlaylist(name, videoIds, privacy, description),
@@ -284,11 +291,12 @@ export async function addToPlaylist(playlist: EditablePlaylist, track: Track, al
 }
 
 export async function removeFromPlaylist(id: string, track: Track): Promise<boolean> {
-  return (await edit(() => api.removeFromPlaylist(id, track.videoId), "곡을 삭제하지 못했습니다.")) !== null;
+  return (await edit(() => api.removeFromPlaylist(id, track.videoId, track.setVideoId), "곡을 삭제하지 못했습니다.")) !== null;
 }
 
-export async function movePlaylistTrack(id: string, videoId: string, target: MoveTarget): Promise<boolean> {
-  return (await edit(() => api.movePlaylistTrack(id, videoId, target), "순서를 바꾸지 못했습니다.")) !== null;
+export async function movePlaylistTrack(id: string, track: Track, anchor: Track, before: boolean): Promise<boolean> {
+  const target: MoveTarget = before ? { before: anchor.videoId } : { after: anchor.videoId };
+  return (await edit(() => api.movePlaylistTrack(id, track.videoId, target, track.setVideoId, anchor.setVideoId), "순서를 바꾸지 못했습니다.")) !== null;
 }
 
 /** 싫어요를 켜거나 끈다. 켜면 YouTube가 그 곡의 좋아요를 거두므로 하트도 비운다. 계정에 적었는지를 돌려준다. */
@@ -334,10 +342,13 @@ export async function sendFeedback(token: string, done: string): Promise<boolean
   return sent !== null;
 }
 
-/** 앨범·플레이리스트의 곡들과 보관함 저장 여부. 들어가지 않고 바로 재생하거나 메뉴를 열 때 받는다. 받지 못하면 알리고 null을 돌려준다. */
-export async function loadCollection(kind: MusicCollection["kind"], id: string): Promise<MusicCollection | null> {
+/** 바로 재생은 첫 페이지부터, 셔플의 첫 곡은 전체에서 고른다. */
+export async function loadCollection(kind: MusicCollection["kind"], id: string, shuffle = false): Promise<MusicCollection | null> {
   try {
-    return await (kind === "album" ? api.album(id) : api.playlist(id));
+    if (kind === "album") return await api.album(id);
+    const page = await api.playlistPage(id, shuffle ? "all" : "first");
+    if (!shuffle && page.playlistProgress && !page.tracks.length) return await api.playlistPage(id, "next");
+    return page;
   } catch (error) {
     showToast(apiErrorMessage(error, kind === "album" ? "앨범을 불러올 수 없습니다." : "플레이리스트를 불러올 수 없습니다."));
     return null;

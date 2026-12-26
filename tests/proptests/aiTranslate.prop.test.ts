@@ -6,6 +6,7 @@ import {
   formatAiConfigSummary,
   getConfiguredProviders,
   getProviderModels,
+  mergeTranslationDraft,
   resolveActiveSelection,
   resolveAiOptions,
   shouldOfferKoreanTranslation,
@@ -30,6 +31,14 @@ function makeProvider(
 }
 
 describe("aiTranslate.ts property & invariant suite", () => {
+  test("AI 응답을 기다리며 고치거나 비운 번역은 그대로 남긴다", () => {
+    const requested = ["", "삭제할 번역", "다시 번역", "유지할 번역"];
+    const current = ["직접 입력", "", "다시 번역", "유지할 번역"];
+    assert.deepEqual(mergeTranslationDraft(requested, current, ["덮기", "복원", " 새\n번역 "]), [
+      "직접 입력", "", "새 번역", "유지할 번역",
+    ]);
+  });
+
   test("resolveActiveSelection always picks a configured provider when available and null otherwise", () => {
     const modelPool = ["gpt-4.1-mini", "claude-sonnet-4-5", "gemini-2.5-flash", "qwen2.5:14b", ""];
     forall(
@@ -143,13 +152,13 @@ describe("aiTranslate.ts property & invariant suite", () => {
       provider: "anthropic",
       model: "claude-sonnet-4-5",
     });
-    assert.equal(formatAiConfigSummary(fallbackConfig), "Claude · claude-sonnet-4-5");
+    assert.equal(formatAiConfigSummary(fallbackConfig), "Claude, claude-sonnet-4-5");
     assert.equal(
       formatAiConfigSummary({
         ...fallbackConfig,
         options: { style: "faithful", speechLevel: "polite", polish: true },
       }),
-      "Claude · claude-sonnet-4-5 · 2단계",
+      "Claude, claude-sonnet-4-5, 2단계",
     );
     assert.deepEqual(resolveAiOptions(null), DEFAULT_AI_TRANSLATION_OPTIONS);
     assert.deepEqual(

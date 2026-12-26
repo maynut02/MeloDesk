@@ -2,6 +2,7 @@ import { memo, useCallback, useImperativeHandle, useRef, useState, type Ref } fr
 import {
   CheckIcon,
   ChevronRightIcon,
+  DownloadIcon,
   HeartIcon,
   MixIcon,
   MoreHorizontalIcon,
@@ -11,6 +12,7 @@ import {
   TrashIcon,
 } from "@/components/icons";
 import { MarqueeText } from "@/components/MarqueeText";
+import { exportLyrics } from "@/lib/lyricsExport";
 import scrollFade from "@/components/ScrollFade.module.css";
 import { useNowPlaying, useQueue } from "@/components/player/nowPlayingContext";
 import { menuPlaceProps, placeMenu, type MenuOrigin, type MenuPlace } from "@/components/topbar/floatingPlace";
@@ -21,7 +23,7 @@ import { useDrilldown } from "@/components/topbar/useDrilldown";
 import { useFloating } from "@/components/topbar/useFloating";
 import { useMenu } from "@/components/topbar/useMenu";
 import { removeFromPlaylist, toggleLike, useLiked } from "@/lib/library";
-import { withoutTrack } from "@/lib/queue";
+import { nextTrackIndex, queueIndexOf, withoutTrack } from "@/lib/queue";
 import type { Track } from "@/lib/song";
 import { PlaylistPicker } from "./PlaylistPicker";
 import { TrackAccountItems, TrackGoItems, useTrackMenuInfo } from "./TrackMusicItems";
@@ -40,6 +42,7 @@ type Props = {
    * (지금 곡은 삭제하지 못한다). 자동 재생 구간의 곡이면 "자동 재생에서 삭제"가 생긴다.
    */
   fromQueue?: boolean;
+  withLyrics?: boolean;
   /** 재생 기록의 줄에서 여는 메뉴다. "기록에서 삭제"가 생기고, 누르면 그 곡으로 부른다. */
   onRemoveFromHistory?: (track: Track) => void;
   /** 앨범·아티스트 화면으로 갈 때 부른다. 이 메뉴를 띄운 패널(현재 재생목록, 검색칸 목록)을 닫는 데 쓴다. */
@@ -58,6 +61,7 @@ export const TrackMenu = memo(function TrackMenu({
   ref,
   fromPlaylistId,
   fromQueue = false,
+  withLyrics,
   onRemoveFromHistory,
   onNavigate,
 }: Props) {
@@ -160,7 +164,23 @@ export const TrackMenu = memo(function TrackMenu({
                 <span className={topbar.itemLabel}>플레이리스트에 담기</span>
                 <ChevronRightIcon className={topbar.itemEnd} />
               </button>
-              <TrackGoItems track={track} info={info} order={8} onDone={close} onNavigate={onNavigate} />
+              {withLyrics ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className={`${topbar.item} ${topbar.reveal}`}
+                  style={revealOrder(8)}
+                  onClick={() => {
+                    close();
+                    void exportLyrics(track);
+                  }}
+                >
+                  <DownloadIcon className={topbar.itemIcon} />
+                  <span className={topbar.itemLabel}>가사 내보내기</span>
+                </button>
+              ) : null}
+              <TrackGoItems track={track} info={info} order={withLyrics ? 9 : 8} onDone={close} onNavigate={onNavigate} />
               <RemovalItem
                 track={track}
                 fromPlaylistId={fromPlaylistId}
@@ -233,8 +253,9 @@ function RemovalItem({
 function QueueRemovalItem({ track, onDone }: { track: Track; onDone: () => void }) {
   const queue = useQueue();
   const { editQueue } = useNowPlaying();
-  if (queue.tracks[queue.index]?.videoId === track.videoId) return null;
-  const queued = queue.tracks.some((candidate) => candidate.videoId === track.videoId);
+  const at = queueIndexOf(queue.tracks, track);
+  if (at === queue.index || (at === -1 && !queue.upcoming.includes(track))) return null;
+  const queued = at !== -1;
   return (
     <button
       type="button"
@@ -243,7 +264,7 @@ function QueueRemovalItem({ track, onDone }: { track: Track; onDone: () => void 
       className={`${topbar.item} ${topbar.itemDanger} ${topbar.reveal}`}
       style={revealOrder(13)}
       onClick={() => {
-        editQueue((current) => withoutTrack(current, track.videoId));
+        editQueue((current) => withoutTrack(current, track.videoId, track));
         onDone();
       }}
     >
@@ -259,11 +280,14 @@ function QueueRemovalItem({ track, onDone }: { track: Track; onDone: () => void 
  * 현재 재생목록의 줄에서 연 메뉴(fromQueue && inQueue)에는 "현재 재생목록에 추가"가 없다. 이미 그 목록의 곡이다.
  */
 function QueueItems({ track, onDone, fromQueue }: { track: Track; onDone: () => void; fromQueue: boolean }) {
-  const { tracks, index } = useQueue();
+  const queue = useQueue();
+  const { tracks, index, upcoming } = queue;
   const { queueNext, queueLast } = useNowPlaying();
-  const isCurrent = tracks[index]?.videoId === track.videoId;
-  const isNext = tracks[index + 1]?.videoId === track.videoId;
-  const inQueue = tracks.some((candidate) => candidate.videoId === track.videoId);
+  const at = fromQueue ? queueIndexOf(tracks, track) : nextTrackIndex(queue, track);
+  if (fromQueue && at === -1 && !upcoming.includes(track)) return null;
+  const isCurrent = at !== -1 && at === index;
+  const isNext = at === index + 1;
+  const inQueue = fromQueue ? at !== -1 : tracks.some((candidate) => candidate.videoId === track.videoId);
   const listed = fromQueue && inQueue;
 
   return (

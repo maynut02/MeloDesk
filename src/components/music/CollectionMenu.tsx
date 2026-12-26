@@ -26,11 +26,9 @@ import { useMenu } from "@/components/topbar/useMenu";
 import controls from "@/components/tracks/controls.module.css";
 import { api } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
-import { deletePlaylist, loadCollection, renamePlaylist, setSaved } from "@/lib/library";
+import { deletePlaylist, renamePlaylist, setSaved } from "@/lib/library";
 import { LIKED_PLAYLIST_ID, MAX_PLAYLIST_NAME_LENGTH, type MusicCollection } from "@/lib/music";
-import { shuffled } from "@/lib/queue";
 import { musicHref } from "@/lib/routes";
-import type { Track } from "@/lib/song";
 import { showToast } from "@/lib/toast";
 import { musicShareUrl } from "@/lib/youtube";
 import { useRouter } from "@/router";
@@ -63,9 +61,9 @@ function useCollectionInfo(target: CollectionMenuTarget | null, session: number,
   useEffect(() => {
     if (!open || !kind || !id) return;
     let stale = false;
-    (kind === "album" ? api.album(id) : api.playlist(id)).then(
-      (collection) => {
-        if (!stale) setResult({ key, info: { saved: collection.saved, editable: collection.editable, artistRuns: collection.artistRuns } });
+    api.collectionInfo(kind, id).then(
+      (info) => {
+        if (!stale) setResult({ key, info });
       },
       // 받지 못하면 그 항목이 꺼진 채로 남는다.
       () => {},
@@ -93,7 +91,7 @@ export const CollectionMenu = memo(function CollectionMenu({
   /** 아티스트 화면으로 갈 때 부른다. 이 메뉴를 띄운 패널(검색칸 목록)을 닫는 데 쓴다. */
   onNavigate?: () => void;
 }) {
-  const { playTracks, queueLast } = useNowPlaying();
+  const { playCollection, queueLast } = useNowPlaying();
   const router = useRouter();
   const menu = useMenu();
   const { open, setOpen, rootRef, buttonRef, menuId } = menu;
@@ -132,13 +130,6 @@ export const CollectionMenu = memo(function CollectionMenu({
       run();
     },
   });
-  /** 곡 목록을 받아서 하는 항목. 메뉴는 바로 닫고, 받는 대로 한다. */
-  const action = (index: number, run: (tracks: Track[]) => void) =>
-    item(index, () => {
-      void loadCollection(kind, id).then((collection) => {
-        if (collection) run(collection.tracks);
-      });
-    });
   /** 하위 화면을 여는 항목. 무엇을 보일지 정하고 연다. */
   const enter = drill.enterProps(1);
   const enterSub = (which: Sub) => ({
@@ -177,15 +168,15 @@ export const CollectionMenu = memo(function CollectionMenu({
               </span>
             </p>
             <div className={`${topbar.menuItems} ${scrollFade.fade}`}>
-              <button {...action(1, (tracks) => playTracks(tracks, 0))}>
+              <button {...item(1, () => void playCollection(kind, id))}>
                 <PlayIcon className={topbar.itemIcon} />
                 <span className={topbar.itemLabel}>재생</span>
               </button>
-              <button {...action(2, (tracks) => playTracks(shuffled(tracks), 0))}>
+              <button {...item(2, () => void playCollection(kind, id, true))}>
                 <ShuffleIcon className={topbar.itemIcon} />
                 <span className={topbar.itemLabel}>셔플 재생</span>
               </button>
-              <button {...action(3, (tracks) => queueLast(tracks))}>
+              <button {...item(3, () => queueLast([], { kind, id }))}>
                 <PlusIcon className={topbar.itemIcon} />
                 <span className={topbar.itemLabel}>현재 재생목록에 추가</span>
               </button>

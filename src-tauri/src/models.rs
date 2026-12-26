@@ -175,6 +175,7 @@ pub struct Song {
     pub art_track: Option<bool>,
     pub lines: Vec<LyricLine>,
     pub lyrics_synced: bool,
+    pub lyrics_version: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub info: Option<TrackInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,6 +201,7 @@ pub enum SaveLyricsRequest {
     },
     Manual {
         text: String,
+        preview: Option<Lyrics>,
     },
     Ytmusic,
 }
@@ -282,6 +284,9 @@ pub enum RankTrend {
 #[serde(rename_all = "camelCase")]
 pub struct Track {
     pub video_id: String,
+    /// Identifies one occurrence, not the underlying video.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub set_video_id: Option<String>,
     pub title: String,
     pub artist: String,
     pub duration_sec: Option<u64>,
@@ -557,6 +562,20 @@ impl PlaylistPrivacy {
     }
 }
 
+/// Only the loading status is sent to the UI. Continuation tokens stay in the session cache.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistProgress {
+    pub retry: bool,
+    #[serde(skip)]
+    pub(crate) token: String,
+    #[serde(skip)]
+    pub(crate) visited: std::collections::HashSet<String>,
+    #[serde(skip)]
+    pub(crate) paging: std::sync::Arc<tokio::sync::Mutex<()>>,
+    #[serde(skip)]
+    pub(crate) empty_pages: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MusicCollection {
@@ -569,6 +588,8 @@ pub struct MusicCollection {
     pub artist_runs: Vec<ArtistRun>,
     pub thumbnail: Option<String>,
     pub tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_progress: Option<PlaylistProgress>,
     pub editable: bool,
     pub saved: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -606,6 +627,8 @@ pub struct MusicArtist {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MusicSearch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_sections: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_result: Option<MusicTopResult>,
     pub videos: Vec<Track>,
@@ -698,6 +721,15 @@ impl PlayerStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlaybackError {
+    Account,
+    Offline,
+    Unavailable,
+    Interrupted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerState {
@@ -708,7 +740,7 @@ pub struct PlayerState {
     pub duration_ms: u64,
     pub volume: u8,
     pub muted: bool,
-    pub error: Option<String>,
+    pub error: Option<PlaybackError>,
     pub ad: bool,
 }
 

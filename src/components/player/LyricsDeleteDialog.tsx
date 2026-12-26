@@ -34,7 +34,7 @@ function DeleteConfirm({ song, onDone }: { song: Song; onDone: () => void }) {
   const translated = song.lines.filter((line) => line.translation).length;
 
   const remove = async () => {
-    await run(() => api.deleteLyrics(song.videoId).then(() => {}));
+    await run(() => api.deleteLyrics(song.videoId, song.lyricsVersion).then(() => {}));
   };
 
   return (

@@ -25,8 +25,8 @@ import scrollFade from "@/components/ScrollFade.module.css";
 import skeleton from "@/components/Skeleton.module.css";
 import { TrackMenu, type TrackMenuHandle } from "@/components/tracks/TrackMenu";
 import { api } from "@/lib/api";
-import { markLyricsPresence, useHasLyrics } from "@/lib/lyricsPresence";
-import type { MusicLink, SearchSuggestions } from "@/lib/music";
+import { getLyricsRevision, markLyricsPresence, useHasLyrics } from "@/lib/lyricsPresence";
+import { displaySubtitle, type MusicLink, type SearchSuggestions } from "@/lib/music";
 import { musicHref, searchHref } from "@/lib/routes";
 import { addSearchHistory, removeSearchHistory, useSearchHistory } from "@/lib/searchHistory";
 import { trackMeta, type SongPreview, type Track } from "@/lib/song";
@@ -134,9 +134,12 @@ async function fetchUnifiedSuggestions(query: string): Promise<SearchSuggestions
   } catch {
     // 자동완성 실패 시 곡 검색으로 폴백한다.
   }
+  const revision = getLyricsRevision();
   const page = await api.searchSongs(query, 0, DROPDOWN_RESULTS);
-  for (const item of page.results) {
-    if (item.hasLyrics) markLyricsPresence(item.videoId, true);
+  if (revision === getLyricsRevision()) {
+    for (const item of page.results) {
+      if (item.hasLyrics) markLyricsPresence(item.videoId, true);
+    }
   }
   return {
     queries: [],
@@ -920,7 +923,7 @@ const LinkOption = memo(function LinkOption({
           <MarqueeText text={link.title} singleLine flowing={selected || flow.flowing} />
         </span>
         <span className={styles.resultMeta}>
-          <span className={styles.resultMetaText}>{link.subtitle || KIND_FALLBACK[link.kind]}</span>
+          <span className={styles.resultMetaText}>{link.subtitle ? displaySubtitle(link.subtitle) : KIND_FALLBACK[link.kind]}</span>
         </span>
       </span>
       {selected && <kbd className={styles.enterHint}>Enter</kbd>}

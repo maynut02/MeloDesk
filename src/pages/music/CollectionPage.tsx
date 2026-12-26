@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import button from "@/components/Button.module.css";
 import group from "@/components/ButtonGroup.module.css";
 import {
@@ -13,7 +13,7 @@ import {
   TrashIcon,
 } from "@/components/icons";
 import { Cover } from "@/components/music/Cover";
-import { PageScroll } from "@/components/PageScroll";
+import { PAGE_SCROLL_SELECTOR, PageScroll } from "@/components/PageScroll";
 import pillLink from "@/components/PillLink.module.css";
 import { Backdrop } from "@/components/player/Backdrop";
 import { useNowPlaying, useQueue } from "@/components/player/nowPlayingContext";
@@ -27,6 +27,7 @@ import { useFloating } from "@/components/topbar/useFloating";
 import { useMenu } from "@/components/topbar/useMenu";
 import { SkeletonRows, useContentFade } from "@/components/tracks/SkeletonRows";
 import { TrackList } from "@/components/tracks/TrackList";
+import { useTrackAnchor } from "@/components/tracks/useTrackAnchor";
 import { TrackMenu, type TrackMenuHandle } from "@/components/tracks/TrackMenu";
 import controls from "@/components/tracks/controls.module.css";
 import { api } from "@/lib/api";
@@ -39,6 +40,7 @@ import {
   useLibraryRevision,
 } from "@/lib/library";
 import {
+  displaySubtitle,
   LIKED_PLAYLIST_ID,
   MAX_PLAYLIST_DESCRIPTION_LENGTH,
   MAX_PLAYLIST_NAME_LENGTH,
@@ -46,7 +48,7 @@ import {
   type MusicCollection,
   type PlaylistPrivacy,
 } from "@/lib/music";
-import { moved, shuffled } from "@/lib/queue";
+import { missingTracks, moved, shuffled } from "@/lib/queue";
 import { LIBRARY_HREF, musicHref } from "@/lib/routes";
 import { tracksSummary, type Track } from "@/lib/song";
 import { usePageTitle } from "@/lib/title";
@@ -80,7 +82,6 @@ function isChartCollection(collection: MusicCollection): boolean {
 }
 
 const loadAlbum = (id: string) => api.album(id);
-const loadPlaylist = (id: string) => api.playlist(id);
 
 /** 앨범(/album/ID)이나 플레이리스트(/playlist/ID) 하나의 화면. 창 제목은 받은 이름으로 건다. */
 export function CollectionPage({ kind, id }: Props) {
@@ -90,7 +91,7 @@ export function CollectionPage({ kind, id }: Props) {
       <Backdrop />
       <PageScroll>
         <main className={page.main}>
-          <CollectionView key={account} kind={kind} id={id} />
+          <CollectionView key={`${account}:${kind}:${id}`} kind={kind} id={id} />
         </main>
       </PageScroll>
     </>
@@ -99,6 +100,17 @@ export function CollectionPage({ kind, id }: Props) {
 
 function CollectionView({ kind, id }: Props) {
   const revision = useLibraryRevision();
+  const visibleRef = useRef<MusicCollection | null>(null);
+  const loadPlaylist = useCallback(async (key: string) => {
+    const depth = visibleRef.current?.tracks.length ?? 0;
+    // 캐시가 비었어도 전에 보던 깊이까지 받은 뒤 교체해 가상 목록이 위로 튀지 않게 한다.
+    const result = depth ? await api.playlistPage(key, "next", depth - 1) : await api.playlistPage(key);
+    const previous = visibleRef.current;
+    if (result.playlistProgress && previous && result.tracks.length < previous.tracks.length) {
+      return { ...previous, playlistProgress: result.playlistProgress };
+    }
+    return result;
+  }, []);
   const loaded = useLoaded(kind === "album" ? loadAlbum : loadPlaylist, id, revision);
   const [deleted, setDeleted] = useState(false);
   useEffect(() => () => setDeleted(false), []);
@@ -145,16 +157,36 @@ function CollectionView({ kind, id }: Props) {
   }
   return (
     <div ref={contentFadeRef}>
-      <Found collection={loaded.value} onDelete={() => setDeleted(true)} />
+      <Found collection={loaded.value} visibleRef={visibleRef} container={contentFadeRef} onDelete={() => setDeleted(true)} />
     </div>
   );
 }
 
-function Found({ collection, onDelete }: { collection: MusicCollection; onDelete: () => void }) {
+function Found({ collection: initial, visibleRef, container, onDelete }: {
+  collection: MusicCollection;
+  visibleRef: RefObject<MusicCollection | null>;
+  container: RefObject<HTMLDivElement | null>;
+  onDelete: () => void;
+}) {
+  const [pageState, setPageState] = useState<{
+    base: MusicCollection;
+    value: MusicCollection;
+    loading: boolean;
+    failed: boolean;
+  } | null>(null);
+  const pageData = pageState?.base === initial ? pageState : null;
+  const collection = pageData?.value ?? initial;
+  const pending = collection.playlistProgress;
+  const loading = !!pageData?.loading;
+  const retry = pending?.retry || pageData?.failed;
+  const footer = useRef<HTMLDivElement>(null);
+  const request = useRef<Promise<MusicCollection> | null>(null);
   const { id, title, editable, description, privacy, radioId, radioParams } = collection;
   const liked = collection.kind === "playlist" && id === LIKED_PLAYLIST_ID;
   const router = useRouter();
-  const { playTracks } = useNowPlaying();
+  const { playTracks, retryQueue, watchPlaylist } = useNowPlaying();
+  useLayoutEffect(() => { visibleRef.current = collection; }, [visibleRef, collection]);
+  useTrackAnchor(container, collection.tracks);
   const [reordered, setReordered] = useState<{ base: readonly Track[]; tracks: readonly Track[] } | null>(null);
   const tracks = reordered?.base === collection.tracks ? reordered.tracks : collection.tracks;
   const [saving, setSaving] = useState<{ base: MusicCollection; saved: boolean } | null>(null);
@@ -171,15 +203,64 @@ function Found({ collection, onDelete }: { collection: MusicCollection; onDelete
       if (!track || from === to || !tracks[to]) return;
       const next = moved(tracks, from, to);
       setReordered({ base: collection.tracks, tracks: next });
-      const target = to === 0 ? { before: next[1].videoId } : { after: next[to - 1].videoId };
-      void movePlaylistTrack(id, track.videoId, target).then((done) => {
+      const anchor = next[to === 0 ? 1 : to - 1];
+      void movePlaylistTrack(id, track, anchor, to === 0).then((done) => {
         if (!done) setReordered(null);
       });
     },
     [collection.tracks, id, tracks],
   );
 
-  const handlePlay = useCallback((index: number) => playTracks(tracks, index), [playTracks, tracks]);
+  const observe = useCallback((task: Promise<MusicCollection> | null) => {
+    request.current = task;
+    const update = (loading: boolean, value?: MusicCollection) => {
+      setPageState((prev) => {
+        const current = prev?.base === initial ? prev.value : initial;
+        const keep = !value || (value.playlistProgress && value.tracks.length < current.tracks.length);
+        return { base: initial, value: keep ? current : value, loading, failed: !loading && !!keep };
+      });
+    };
+    update(!!task);
+    if (!task) return;
+    const settle = (value?: MusicCollection) => {
+      if (request.current !== task) return;
+      request.current = null;
+      update(false, value);
+    };
+    void task.then(settle, () => settle());
+  }, [initial]);
+
+  useEffect(() => {
+    if (initial.kind !== "playlist") return;
+    const unsubscribe = watchPlaylist(id, observe);
+    return () => {
+      unsubscribe();
+      request.current = null;
+    };
+  }, [initial.kind, watchPlaylist, id, observe]);
+
+  const load = useCallback(() => {
+    if (request.current || retryQueue(id)) return;
+    observe(api.playlistPage(id, "next", collection.tracks.length));
+  }, [collection.tracks.length, id, observe, retryQueue]);
+
+  useEffect(() => {
+    const target = footer.current;
+    if (!target || !pending || loading || retry) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting || request.current) return;
+      observer.disconnect();
+      load();
+    }, { root: target.closest(PAGE_SCROLL_SELECTOR), rootMargin: "0px 0px 600px 0px" });
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [pending, loading, retry, load]);
+
+  // 재생은 바로 시작하고, 사용자가 다른 목록을 선택하지 않은 경우에만 남은 곡을 합친다.
+  const handlePlay = useCallback(
+    (index: number) => playTracks(tracks, index, pending ? { kind: "playlist", id } : undefined),
+    [playTracks, tracks, pending, id],
+  );
   const handleMenu = useCallback((track: Track, origin: MenuOrigin) => menuRef.current?.open(track, origin), []);
 
   const startRadio = () => {
@@ -215,7 +296,9 @@ function Found({ collection, onDelete }: { collection: MusicCollection; onDelete
             ) : null}
           </div>
           <About collection={collection} />
-          <p className={styles.summary}>{summary}</p>
+          <p className={styles.summary} aria-live="polite">
+            {pending ? `${tracks.length.toLocaleString("ko-KR")}곡 불러옴` : summary}
+          </p>
           {description ? <p className={styles.descriptionInline}>{description}</p> : null}
           <div className={styles.actions}>
             <div className={group.group}>
@@ -223,7 +306,7 @@ function Found({ collection, onDelete }: { collection: MusicCollection; onDelete
                 type="button"
                 className={`${button.pill} ${button.primary}`}
                 disabled={empty}
-                onClick={() => playTracks(tracks, 0)}
+                onClick={() => handlePlay(0)}
               >
                 <PlayIcon />
                 재생
@@ -235,7 +318,7 @@ function Found({ collection, onDelete }: { collection: MusicCollection; onDelete
                 data-tooltip=""
                 onClick={() => {
                   if (tracks.length < 2) return;
-                  playTracks(shuffled(tracks), 0);
+                  playTracks(shuffled(tracks), 0, pending ? { kind: "playlist", id, shuffle: true } : undefined);
                 }}
               >
                 <ShuffleIcon />
@@ -253,7 +336,7 @@ function Found({ collection, onDelete }: { collection: MusicCollection; onDelete
                   <span className={styles.label}>믹스</span>
                 </button>
               ) : null}
-              <QueueAllButton tracks={tracks} />
+              <QueueAllButton tracks={tracks} pendingId={pending ? id : undefined} loading={loading} />
               {saved === null ? null : (
                 <button
                   type="button"
@@ -286,7 +369,7 @@ function Found({ collection, onDelete }: { collection: MusicCollection; onDelete
           </div>
         </div>
       </header>
-      {empty ? (
+      {empty && pending ? null : empty ? (
         <p className={page.message}>
           {liked
             ? "좋아요 표시한 곡이 없습니다."
@@ -304,6 +387,16 @@ function Found({ collection, onDelete }: { collection: MusicCollection; onDelete
           onMenu={handleMenu}
         />
       )}
+      {pending ? (
+        <div ref={footer} className={styles.moreFooter} aria-busy={loading}>
+          {retry && !loading ? (
+            <button type="button" className={`${button.pill} ${button.quiet}`} onClick={load}>
+              <RefreshIcon />
+              다시 시도
+            </button>
+          ) : loading ? <span role="status">불러오는 중…</span> : null}
+        </div>
+      ) : null}
       <TrackMenu ref={menuRef} fromPlaylistId={editable ? id : undefined} />
     </>
   );
@@ -325,27 +418,23 @@ const About = memo(function About({ collection }: { collection: MusicCollection 
             ),
           )
         : artist}
-      {artist && subtitle ? " · " : null}
-      {subtitle}
+      {artist && subtitle ? "\u2002" : null}
+      {subtitle && displaySubtitle(subtitle)}
     </p>
   );
 });
 
-const QueueAllButton = memo(function QueueAllButton({ tracks }: { tracks: readonly Track[] }) {
+const QueueAllButton = memo(function QueueAllButton({ tracks, pendingId, loading }: {
+  tracks: readonly Track[];
+  pendingId?: string;
+  loading: boolean;
+}) {
   const { queueLast } = useNowPlaying();
   const queue = useQueue();
   const empty = tracks.length === 0;
-  const allQueued = useMemo(() => {
-    if (tracks.length === 0) return true;
-    if (queue.tracks.length === 0) return false;
-    const queued = new Set<string>();
-    for (const track of queue.tracks) queued.add(track.videoId);
-    for (const track of tracks) {
-      if (!queued.has(track.videoId)) return false;
-    }
-    return true;
-  }, [queue.tracks, tracks]);
-  const disabled = empty || allQueued;
+  const allQueued = useMemo(() => missingTracks(queue.tracks, tracks).length === 0, [queue.tracks, tracks]);
+  const complete = allQueued && !pendingId;
+  const disabled = empty || complete || loading;
   return (
     <button
       type="button"
@@ -354,11 +443,11 @@ const QueueAllButton = memo(function QueueAllButton({ tracks }: { tracks: readon
       data-tooltip=""
       onClick={() => {
         if (disabled) return;
-        queueLast(tracks);
+        queueLast(tracks, pendingId ? { kind: "playlist", id: pendingId } : undefined);
       }}
     >
-      {allQueued && !empty ? <CheckIcon /> : <PlusIcon />}
-      <span className={styles.label}>{allQueued && !empty ? "현재 재생목록에 추가됨" : "현재 재생목록에 추가"}</span>
+      {complete && !empty ? <CheckIcon /> : <PlusIcon />}
+      <span className={styles.label}>{complete && !empty ? "현재 재생목록에 추가됨" : "현재 재생목록에 추가"}</span>
     </button>
   );
 });

@@ -15,7 +15,7 @@ use crate::audio::resolver::{
 use crate::audio::smtc::SmtcButton;
 use crate::audio::smtc::{SmtcController, SmtcStatus};
 use crate::audio::tracking::PlaybackTracker;
-use crate::models::{now_unix_ms, AudioQuality, PlayerKey, PlayerState, PlayerStatus};
+use crate::models::{now_unix_ms, AudioQuality, PlaybackError, PlayerKey, PlayerState, PlayerStatus};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use rtrb::RingBuffer;
@@ -1158,6 +1158,15 @@ impl EngineInner {
             if st.player.video_id.is_none() {
                 return;
             }
+            // A stop from SMTC/AirPlay cancels a pending playlist continuation even after EOF.
+            if st.player.status == PlayerStatus::Ended {
+                st.player.status = PlayerStatus::Paused;
+                st.player.position_ms = 0;
+                st.start_ms = 0;
+                st.player.at = now_unix_ms();
+                paused_now = true;
+                return;
+            }
             if matches!(
                 st.player.status,
                 PlayerStatus::Loading | PlayerStatus::Playing | PlayerStatus::Buffering
@@ -1559,7 +1568,13 @@ impl EngineInner {
             st.cancel_draining();
             st.cancel_preload();
             st.player.status = PlayerStatus::Error;
-            st.player.error = Some(message);
+            // Keep backend diagnostics out of the UI and give both windows the same recovery action.
+            st.player.error = Some(match message.as_str() {
+                ERR_NEED_ACCOUNT => PlaybackError::Account,
+                ERR_OFFLINE => PlaybackError::Offline,
+                ERR_CRASHED => PlaybackError::Interrupted,
+                _ => PlaybackError::Unavailable,
+            });
             st.player.ad = false;
             st.player.at = now_unix_ms();
             did_fail = true;
@@ -1655,27 +1670,36 @@ impl EngineInner {
         if !self.is_current_generation(generation, &cancel) {
             return;
         }
-        if extract_sapisid(&cookie).is_none() {
-            self.fail_generation(generation, ERR_NEED_ACCOUNT.to_string());
-            return;
-        }
-
-        // 2. Resolve audio stream URL + metadata + playbackTracking for the selected audio quality.
         let quality = self.quality();
-        let mut resolved = match self.runtime.block_on(resolver::resolve_audio_stream(
-            &self.http,
-            &video_id,
-            &cookie,
-            quality,
-            &cancel,
-        )) {
-            Ok(r) => r,
-            Err(resolver::ResolveError::Cancelled) => return,
-            Err(err) => {
-                if self.is_current_generation(generation, &cancel) {
-                    self.fail_generation(generation, err.user_message());
-                }
+        #[cfg(all(debug_assertions, feature = "e2e"))]
+        let fixture = (crate::e2e::enabled() && video_id.starts_with("MDE") && video_id != "MDE00000002")
+            .then(|| fixture_audio(&video_id));
+        #[cfg(not(all(debug_assertions, feature = "e2e")))]
+        let fixture: Option<ResolvedAudio> = None;
+        let mut resolved = if let Some(fixture) = fixture {
+            fixture
+        } else {
+            if extract_sapisid(&cookie).is_none() {
+                self.fail_generation(generation, ERR_NEED_ACCOUNT.to_string());
                 return;
+            }
+
+            // 2. Resolve audio stream URL + metadata + playbackTracking for the selected audio quality.
+            match self.runtime.block_on(resolver::resolve_audio_stream(
+                &self.http,
+                &video_id,
+                &cookie,
+                quality,
+                &cancel,
+            )) {
+                Ok(r) => r,
+                Err(resolver::ResolveError::Cancelled) => return,
+                Err(err) => {
+                    if self.is_current_generation(generation, &cancel) {
+                        self.fail_generation(generation, err.user_message());
+                    }
+                    return;
+                }
             }
         };
 
@@ -2733,6 +2757,12 @@ impl EngineInner {
         cancel: &Arc<AtomicBool>,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<OpenedStream, OpenProbeError> {
+        #[cfg(all(debug_assertions, feature = "e2e"))]
+        if crate::e2e::enabled() && resolved.url.is_empty() {
+            let path = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("silent.m4a");
+            let source = std::fs::File::open(path).map_err(|_| OpenProbeError::Unavailable)?;
+            return probe_source(resolved, MediaSourceStream::new(Box::new(source), Default::default()));
+        }
         let first = open_and_probe_stream(
             resolved,
             &self.http,
@@ -3019,6 +3049,17 @@ enum OpenProbeError {
     Offline,
 }
 
+#[cfg(all(debug_assertions, feature = "e2e"))]
+fn fixture_audio(video_id: &str) -> ResolvedAudio {
+    ResolvedAudio {
+        video_id: video_id.to_string(), url: String::new(), headers: Vec::new(),
+        title: String::new(), artist: String::new(), duration_ms: 12_000,
+        thumbnail_url: None, itag: None, bitrate: 0, mime_type: Some("audio/mp4".into()),
+        content_length: None, initial_chunk: None, loudness_db: None,
+        playback_tracking: None, source: ResolveSource::InnerTube("local-test"),
+    }
+}
+
 fn open_and_probe_stream(
     resolved: &ResolvedAudio,
     http: &reqwest::Client,
@@ -3045,6 +3086,10 @@ fn open_and_probe_stream(
     })?;
 
     let mss = MediaSourceStream::new(Box::new(source), MediaSourceStreamOptions::default());
+    probe_source(resolved, mss)
+}
+
+fn probe_source(resolved: &ResolvedAudio, mss: MediaSourceStream) -> Result<OpenedStream, OpenProbeError> {
     let mut hint = Hint::new();
     if let Some(ext) = resolved.hint_extension() {
         hint.with_extension(ext);
@@ -5493,6 +5538,15 @@ impl NativeAudioEngine {
     pub fn dispose(&self) {
         self.inner.dispose();
     }
+
+    pub(crate) fn on_account_status(&self, connected: bool) {
+        // Closing sign-in without connecting must keep the recovery button. A successful
+        // sign-in parks the selected track at Paused until the user presses play.
+        let needs_account = self.state().error == Some(PlaybackError::Account);
+        if connected == needs_account {
+            self.dispose();
+        }
+    }
 }
 
 // Compile-time Send + Sync verification for Tauri managed state.
@@ -6428,7 +6482,14 @@ mod tests {
         while Instant::now() < deadline {
             let cur = engine.state();
             if cur.status == PlayerStatus::Error {
-                assert_eq!(cur.error.as_deref(), Some(ERR_NEED_ACCOUNT));
+                assert_eq!(cur.error, Some(PlaybackError::Account));
+                assert_eq!(serde_json::to_value(&cur).unwrap()["error"], "account");
+                engine.on_account_status(false);
+                assert_eq!(engine.state().error, Some(PlaybackError::Account));
+                engine.on_account_status(true);
+                assert_eq!(engine.state().error, None);
+                assert_eq!(engine.state().status, PlayerStatus::Paused);
+                assert_eq!(engine.state().video_id.as_deref(), Some("dQw4w9WgXcQ"));
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -6752,6 +6813,25 @@ mod tests {
     }
 
     #[test]
+    fn pause_after_end_cancels_deferred_advance_and_rewinds() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (engine, emitted) = test_engine_with_state(rt.handle());
+        engine.load("abcdefghijk".to_string(), false);
+        {
+            let mut guard = engine.inner.state.lock().unwrap();
+            guard.player.status = PlayerStatus::Ended;
+            guard.player.position_ms = 12_000;
+            guard.start_ms = 7_000;
+        }
+        engine.pause();
+        let log = emitted.lock().unwrap();
+        let paused = log.last().unwrap();
+        assert_eq!(paused.status, PlayerStatus::Paused);
+        assert_eq!(paused.position_ms, 0);
+        assert_eq!(engine.inner.state.lock().unwrap().start_ms, 0);
+    }
+
+    #[test]
     fn seek_after_ended_transitions_to_paused_and_play_preserves_seek_ms() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -6864,14 +6944,15 @@ mod tests {
         (decoded_packets, decoded_frames, sample_rate, channels, peak)
     }
 
-    /// Live network integration test verifying end-to-end YouTube Music stream resolution,
+    /// Live network integration test using the signed-in session and an installed yt-dlp.
+    /// Exercises end-to-end YouTube Music stream resolution,
     /// HTTP Range fetching (start + mid + tail), Symphonia container probing & AAC PCM decoding,
     /// seeking across byte ranges without HTTP 403, yt-dlp fallback, and CPAL device discovery.
     ///
     /// Marked `#[ignore]` so offline `cargo test` stays deterministic; run explicitly via:
-    /// `cargo test live_resolve_stream_decode_and_seek_real_tracks -- --ignored --nocapture`
+    /// `cargo test live_resolve_stream_decode_and_seek_real_tracks -- --ignored`
     #[test]
-    #[ignore]
+    #[ignore = "live playback uses the signed-in account, may affect history and requires yt-dlp"]
     fn live_resolve_stream_decode_and_seek_real_tracks() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -6882,7 +6963,11 @@ mod tests {
             .build()
             .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let cookie = "SAPISID=live_integration_check";
+        // A synthetic SAPISID alone skips signed-in stream resolution. Like the
+        // quality-tier tests, exercise the session the application actually uses.
+        let data_dir = std::path::PathBuf::from(std::env::var_os("APPDATA").expect("APPDATA")).join("MeloDesk");
+        let cookie = crate::account::load_persisted_cookie_header_readonly(&data_dir)
+            .expect("a connected YouTube Music account is required for live playback");
 
         // Verify both a real YouTube Music Art Track (I0_ZXHzKysc) and a Music Video (dQw4w9WgXcQ).
         for (label, video_id) in [
@@ -6893,7 +6978,7 @@ mod tests {
                 .block_on(resolver::resolve_audio_stream(
                     &http,
                     video_id,
-                    cookie,
+                    &cookie,
                     AudioQuality::High,
                     &cancel,
                 ))
@@ -6954,7 +7039,7 @@ mod tests {
             .block_on(resolver::resolve_via_yt_dlp_only(
                 &http,
                 "I0_ZXHzKysc",
-                cookie,
+                &cookie,
                 AudioQuality::High,
                 &cancel,
             ))
@@ -6987,7 +7072,7 @@ mod tests {
                 http.clone(),
                 rt.handle().clone(),
                 AudioEngineCallbacks {
-                    read_cookie: Arc::new(move || cookie.to_string()),
+                    read_cookie: Arc::new(move || cookie.clone()),
                     on_state: Arc::new(|_| {}),
                     on_key: Arc::new(|_| {}),
                     on_crossfaded: Arc::new(|_| {}),

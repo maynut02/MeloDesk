@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isAirPlayVolumeActive } from "@/lib/airplay";
 import { api } from "@/lib/api";
+import { showToast } from "@/lib/toast";
 import { IDLE_PLAYER, isPlaying, type PlayerState } from "@/lib/player";
 import {
   clampSeekTarget,
@@ -51,7 +52,7 @@ export type Player = {
   durationMs: number;
   volume: number;
   muted: boolean;
-  error: string | null;
+  error: PlayerState["error"];
   /** YouTube Music이 광고를 틀고 있다(Premium이 아닌 계정). */
   ad: boolean;
   readMs: () => number;
@@ -66,8 +67,8 @@ export type Player = {
 type Options = {
   /** 끝까지 재생하면 처음부터 다시 재생한다. */
   loop: boolean;
-  /** 반복하지 않는 곡이 끝까지 재생됐을 때 한 번 부른다(다음 곡으로 넘기기). */
-  onEnded: () => void;
+  /** null이면 마지막 곡의 자연 종료를 다음 페이지가 도착할 때까지 보류한다. */
+  onEnded: (() => void) | null;
   /** 바뀌면 지금 곡의 재생을 시작한다(멈춰 있으면 이어서, 끝났으면 처음부터). 재생 중이면 아무 일도 없다. */
   playRequest: number;
   /** 첫 곡을 바로 재생할지. 끄면 넣어만 두고 재생 조작을 기다린다. 그 뒤에 바뀌는 곡은 늘 바로 재생한다. */
@@ -106,8 +107,6 @@ export function usePlayer(
   { loop, onEnded, playRequest, autoplay, fallbackDurationMs = 0 }: Options,
 ): Player {
   const videoIdRef = useRef(videoId);
-  const loopRef = useRef(loop);
-  const onEndedRef = useRef(onEnded);
   /** 이번 재생의 끝을 이미 처리했는지. 끝났다는 상태가 거듭 와도 다음 곡으로 한 번만 넘어가게 한다. */
   const endHandledRef = useRef(false);
   /** 엔진이 마지막으로 알려 온 상태. 재생 위치는 여기서 읽는다. */
@@ -152,10 +151,28 @@ export function usePlayer(
     setClockVersion((value) => value + 1);
   }
 
+  const playRequestRef = useRef(playRequest);
+  useLayoutEffect(() => {
+    if (playRequestRef.current === playRequest) return;
+    playRequestRef.current = playRequest;
+    // 같은 영상의 다른 항목을 직접 고르면 이전 항목이 남긴 종료 이벤트를 소비하지 않는다.
+    if (stateRef.current.status === "ended") endHandledRef.current = true;
+    send(api.play());
+  }, [playRequest]);
+
+  // 이어받기가 끝나거나 사용자가 직접 뒤에 곡을 넣으면, 여전히 같은 곡이 끝난 상태일 때만 한 번 넘긴다.
   useEffect(() => {
-    loopRef.current = loop;
-    onEndedRef.current = onEnded;
-  }, [loop, onEnded]);
+    const state = stateRef.current;
+    if (view.status !== "ended" || state.status !== "ended" || state.videoId !== videoId ||
+        endHandledRef.current || (!loop && !onEnded)) return;
+    endHandledRef.current = true;
+    if (loop) {
+      send(api.seek(0));
+      send(api.play());
+    } else {
+      onEnded?.();
+    }
+  }, [videoId, view.status, loop, onEnded]);
 
   const showFlash = useCallback((action: PlayFlash["action"]) => {
     flashIdRef.current += 1;
@@ -260,14 +277,6 @@ export function usePlayer(
       }
 
       if (status === "playing" || status === "loading") endHandledRef.current = false;
-      if (status !== "ended" || endHandledRef.current) return;
-      endHandledRef.current = true;
-      if (loopRef.current) {
-        send(api.seek(0));
-        send(api.play());
-      } else {
-        onEndedRef.current();
-      }
     },
     [showFlash, bumpClock, viewSoundRef],
   );
@@ -368,12 +377,11 @@ export function usePlayer(
         startMs > 0 ? startMs : undefined,
         restoredDurationMs > 0 ? restoredDurationMs : undefined,
       )
-      .catch((error: unknown) => {
-      if (videoIdRef.current !== videoId) return;
-      const message = error instanceof Error ? error.message : "재생할 수 없습니다.";
-      viewRef.current = { ...viewRef.current, status: "error", error: message };
-      setView((current) => ({ ...current, status: "error", error: message }));
-    });
+      .catch(() => {
+        if (videoIdRef.current !== videoId) return;
+        viewRef.current = { ...viewRef.current, status: "error", error: "load" };
+        setView((current) => ({ ...current, status: "error", error: "load" }));
+      });
   }, [videoId, receive, bumpClock]);
 
   // 앱 시작 시 저장된 재생목록에 곡 길이가 없었더라도 곡 정보(`song.info.durationSec`)가 뒤늦게 도착하면
@@ -395,19 +403,20 @@ export function usePlayer(
     bumpClock();
   }, [videoId, fallbackDurationMs, bumpClock]);
 
-  const playRequestRef = useRef(playRequest);
-  useEffect(() => {
-    if (playRequestRef.current === playRequest) return;
-    playRequestRef.current = playRequest;
-    send(api.play());
-  }, [playRequest]);
-
   const readMs = useCallback(() => {
     const state = stateRef.current;
     return readInterpolatedMs(state.status, state.durationMs, anchorRef.current, performance.now());
   }, []);
 
   const togglePlay = useCallback(() => {
+    if (viewRef.current.error === "account") {
+      void api.connectForPlayback().catch(() => showToast("로그인 창을 열 수 없습니다."));
+      return;
+    }
+    if (viewRef.current.error === "load") {
+      void api.loadTrack(videoIdRef.current, true).catch(() => showToast("곡을 불러올 수 없습니다."));
+      return;
+    }
     // 상태 변화가 엔진에서 돌아오기 전에 효과부터 띄워 누른 즉시 반응하게 한다.
     const action = isPlaying(stateRef.current.status) ? "pause" : "play";
     pendingFlashRef.current = { action, until: performance.now() + FLASH_MATCH_MS };

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
-import { ensureSortedLines } from "@/lib/lyrics";
+import { MINI_LYRICS_VERSION_KEY } from "@/lib/lyricsPresence";
 import { prefersReducedMotion } from "@/lib/motion";
-import { IDLE_PLAYER, isPlaying, type PlayerState } from "@/lib/player";
+import { IDLE_PLAYER, isPlaying, playbackMessages, type PlayerState } from "@/lib/player";
 import {
   clampSeekTarget,
   clampVolume,
@@ -18,8 +18,11 @@ import {
   type PendingSeek,
 } from "@/lib/playerStores";
 import { QUEUE_STORAGE_KEY, readStoredQueue, upcomingOf, type Queue } from "@/lib/queue";
-import type { LyricLine, Song, Track } from "@/lib/song";
+import type { LyricLine, Track } from "@/lib/song";
+import { showToast } from "@/lib/toast";
 import type { Player } from "@/components/player/usePlayer";
+import { listenForQueueLogin, requestQueueLogin } from "./miniLogin";
+import { watchMiniSong, type MiniSong, type MiniSongWatcher } from "./miniSong";
 
 type View = Pick<PlayerState, "videoId" | "status" | "durationMs" | "volume" | "muted" | "error" | "ad">;
 
@@ -125,7 +128,7 @@ export type MiniPlayerController = {
   player: Player;
   previous: () => void;
   next: () => void;
-  jumpTo: (videoId: string) => void;
+  jumpTo: (videoId: string, index?: number) => void;
   exitMini: () => void;
   refresh: () => void;
 };
@@ -136,10 +139,10 @@ export type MiniPlayerController = {
  * - 전체 재생목록·자동 재생 예정 곡은 같은 origin의 `localStorage`(`lyrics-player:queue`)와 `songs:get`(SQLite 가사)에서 즉시 동기화한다.
  * - 곡 넘김·특정 곡 선택은 `player:triggerKey`·`player:jumpTo`를 통해 메인 창 큐 로직에 위임한다.
  */
-export function useMiniPlayerState(): MiniPlayerController {
+export function useMiniPlayerState(kind: "player" | "queue"): MiniPlayerController {
   const [bootstrap] = useState(readInitialBootstrap);
   const [queue, setQueue] = useState<Queue | null>(bootstrap.queue);
-  const [song, setSong] = useState<Song | null>(null);
+  const [song, setSong] = useState<MiniSong | null>(null);
   const [view, setView] = useState<View>(bootstrap.view);
 
   const stateRef = useRef<PlayerState>({
@@ -152,7 +155,9 @@ export function useMiniPlayerState(): MiniPlayerController {
   });
   const lastQueueRawRef = useRef<string | null>(bootstrap.rawQueue);
   const queueRef = useRef<Queue | null>(bootstrap.queue);
-  const songRef = useRef<Song | null>(null);
+  const songRef = useRef<MiniSong | null>(null);
+  const songWatcherRef = useRef<MiniSongWatcher | null>(null);
+  const pendingLoginRef = useRef<string | null>(null);
   const anchorRef = useRef({ posMs: bootstrap.initialPosMs, perfMs: 0 });
   const syncAnchorRef = useRef({ posMs: bootstrap.initialPosMs, perfMs: 0 });
   const pendingSeekRef = useRef<PendingSeek | null>(null);
@@ -278,12 +283,16 @@ export function useMiniPlayerState(): MiniPlayerController {
     const onStorage = (event: StorageEvent) => {
       if (event.key === QUEUE_STORAGE_KEY) {
         syncQueueFromStorage(event.newValue);
+      } else if (event.key === MINI_LYRICS_VERSION_KEY) {
+        if (kind === "player" && !document.hidden) void songWatcherRef.current?.refresh();
       } else if (event.key === null) {
         syncQueueFromStorage();
       }
     };
     const onVisibilityChange = () => {
-      if (!document.hidden) syncQueueFromStorage();
+      if (document.hidden) return;
+      syncQueueFromStorage();
+      void songWatcherRef.current?.refresh();
     };
     window.addEventListener("storage", onStorage);
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -294,43 +303,42 @@ export function useMiniPlayerState(): MiniPlayerController {
       window.removeEventListener("storage", onStorage);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [receive, syncQueueFromStorage]);
+  }, [kind, receive, syncQueueFromStorage]);
+
+  useEffect(() => {
+    if (kind === "player") return listenForQueueLogin(() => stateRef.current);
+  }, [kind]);
 
   const queueTrack = queue ? (queue.tracks[queue.index] ?? null) : null;
   const activeVideoId = view.videoId ?? queueTrack?.videoId ?? null;
 
   useEffect(() => {
     if (!activeVideoId) return;
-    let cancelled = false;
-    api.song(activeVideoId).then(
-      (loaded) => {
-        if (!cancelled && loaded && loaded.videoId === activeVideoId) {
-          const sortedLines = ensureSortedLines(loaded.lines);
-          const nextSong = sortedLines === loaded.lines ? loaded : { ...loaded, lines: sortedLines as LyricLine[] };
-          songRef.current = nextSong;
-          setSong(nextSong);
-          const hintMs = (nextSong.info?.durationSec ?? 0) * 1000;
-          const cur = stateRef.current;
-          if (hintMs > 0 && cur.videoId === activeVideoId && cur.durationMs === 0) {
-            const resolved = resolveRestoredDurationMs(cur.durationMs, cur.status, hintMs);
-            if (resolved > 0) {
-              const updated = { ...cur, durationMs: resolved };
-              stateRef.current = updated;
-              setView((current) => {
-                const next = viewOf(updated);
-                return sameView(current, next) ? current : next;
-              });
-              bumpClock();
-            }
-          }
+    const watcher = watchMiniSong(activeVideoId, kind === "player", (nextSong) => {
+      songRef.current = nextSong;
+      setSong(nextSong);
+      const hintMs = (nextSong.info?.durationSec ?? 0) * 1000;
+      const cur = stateRef.current;
+      if (hintMs > 0 && cur.videoId === activeVideoId && cur.durationMs === 0) {
+        const resolved = resolveRestoredDurationMs(cur.durationMs, cur.status, hintMs);
+        if (resolved > 0) {
+          const updated = { ...cur, durationMs: resolved };
+          stateRef.current = updated;
+          setView((current) => {
+            const next = viewOf(updated);
+            return sameView(current, next) ? current : next;
+          });
+          bumpClock();
         }
-      },
-      () => {},
-    );
+      }
+    });
+    songWatcherRef.current = watcher;
+    void watcher.refresh();
     return () => {
-      cancelled = true;
+      watcher.stop();
+      songWatcherRef.current = null;
     };
-  }, [activeVideoId, bumpClock]);
+  }, [activeVideoId, bumpClock, kind]);
 
   const activeSong = activeVideoId && song?.videoId === activeVideoId ? song : null;
   const track = useMemo<Track | null>(() => {
@@ -355,9 +363,23 @@ export function useMiniPlayerState(): MiniPlayerController {
   const readSound = useCallback(() => viewSoundRef.current, [viewSoundRef]);
 
   const togglePlay = useCallback(() => {
+    if (stateRef.current.error === "account") {
+      const id = stateRef.current.videoId;
+      if (!id || pendingLoginRef.current === id) return;
+      pendingLoginRef.current = id;
+      const login = kind === "queue" ? requestQueueLogin(id) : api.connectForPlayback();
+      void login.catch(() => {
+        if (stateRef.current.videoId !== id || stateRef.current.error !== "account") return;
+        if (kind === "queue") showToast(playbackMessages.loginFailed, "error");
+        else setView((current) => ({ ...current, error: "loginFailed" }));
+      }).finally(() => {
+        if (pendingLoginRef.current === id) pendingLoginRef.current = null;
+      });
+      return;
+    }
     const playingNow = isPlaying(stateRef.current.status);
     send(playingNow ? api.pause() : api.play());
-  }, []);
+  }, [kind]);
 
   const seek = useCallback(
     (ms: number) => {
@@ -408,12 +430,12 @@ export function useMiniPlayerState(): MiniPlayerController {
   }, []);
 
   const jumpTo = useCallback(
-    (videoId: string) => {
-      if (videoId === stateRef.current.videoId) {
+    (videoId: string, index?: number) => {
+      if (videoId === stateRef.current.videoId && index === queueRef.current?.index) {
         togglePlay();
         return;
       }
-      send(api.jumpToTrack(videoId));
+      send(api.jumpToTrack(videoId, index));
     },
     [togglePlay],
   );
@@ -425,6 +447,7 @@ export function useMiniPlayerState(): MiniPlayerController {
 
   const refresh = useCallback(() => {
     syncQueueFromStorage();
+    void songWatcherRef.current?.refresh();
     api.playerState().then(receive, () => {});
   }, [receive, syncQueueFromStorage]);
 
@@ -478,7 +501,7 @@ export function useMiniPlayerState(): MiniPlayerController {
   const hasNext = (currentIndex >= 0 && currentIndex < count - 1) || upcoming.length > 0;
   const title = activeSong?.title || track?.title || "";
   const artist = activeSong?.artist || track?.artist || "";
-  const lines = activeSong?.lyricsSynced ? activeSong.lines : NO_LINES;
+  const lines = activeSong?.lines ?? NO_LINES;
 
   return {
     track,

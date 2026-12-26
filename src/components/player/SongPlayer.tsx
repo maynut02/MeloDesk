@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type RefObject,
 } from "react";
 import button from "@/components/Button.module.css";
@@ -25,6 +26,8 @@ import { locate, nextLyricCueMs } from "@/lib/lyrics";
 import { markLyricsSaved } from "@/lib/lyricsPresence";
 import { prefersReducedMotion } from "@/lib/motion";
 import type { BackdropColors } from "@/lib/palette";
+import { playbackMessages, recoveryLabel } from "@/lib/player";
+import { useLyricSize } from "@/lib/settings";
 import { useNarrowPlayer } from "@/lib/sidePanels";
 import type { LyricLine, Song } from "@/lib/song";
 import { showToast } from "@/lib/toast";
@@ -161,11 +164,13 @@ function findAnchorLyricTextEl(container: HTMLElement | null): HTMLElement | nul
  */
 const MusicLyricsNote = memo(function MusicLyricsNote({
   videoId,
+  lyricsVersion,
   credit,
   synced,
   onTranslate,
 }: {
   videoId: string;
+  lyricsVersion: number;
   credit: string;
   synced: boolean;
   onTranslate: () => void;
@@ -177,7 +182,7 @@ const MusicLyricsNote = memo(function MusicLyricsNote({
     if (saving) return;
     setSaving(true);
     try {
-      await api.saveLyrics(videoId, { source: "ytmusic" });
+      await api.saveLyrics(videoId, { source: "ytmusic" }, lyricsVersion);
       markLyricsSaved(videoId, true);
       reload(videoId);
       showToast("가사가 저장되었습니다");
@@ -192,7 +197,7 @@ const MusicLyricsNote = memo(function MusicLyricsNote({
     <div className={styles.lyricsNote}>
       <p className={styles.lyricsCredit}>
         {synced ? "YouTube Music 싱크 가사" : "YouTube Music 가사"}
-        {credit ? ` · ${credit}` : ""}
+        {credit ? ` (${credit})` : ""}
       </p>
       <div className={group.group}>
         <button
@@ -348,7 +353,7 @@ const NarrowLyricTeaser = memo(function NarrowLyricTeaser({
           ? displayTranslation
             ? `가사 펼치기: ${displayText} (${displayTranslation})`
             : `가사 펼치기: ${displayText}`
-          : "등록된 가사가 없습니다 · 가사 추가"
+          : "등록된 가사가 없습니다. 가사 추가"
       }
       data-empty={!hasLyrics || undefined}
       data-live={isLive || undefined}
@@ -390,6 +395,7 @@ export const SongPlayer = memo(function SongPlayer({
 }: Props) {
   const tabsId = useId();
   const narrow = useNarrowPlayer();
+  const lyricSize = useLyricSize();
   const [lyricsOpen, setLyricsOpen] = useState(false);
   const [lyricsClosingBox, setLyricsClosingBox] = useState<ClosingBox | null>(null);
   const [lyricsFadeIn, setLyricsFadeIn] = useState(false);
@@ -405,8 +411,9 @@ export const SongPlayer = memo(function SongPlayer({
   const [drawerEnter, setDrawerEnter] = useState<"forward" | "back">();
   const [seenRelated, setSeenRelated] = useState(false);
   const [showTranslation, setShowTranslation] = useState(true);
-  /** 가사 창을 열 때 보일 탭. 닫혀 있으면 null이다. */
-  const [lyricsTab, setLyricsTab] = useState<LyricsTab | null>(null);
+  /** 목록 미리보기에서 여는 경우 저장된 가사와 버전을 먼저 읽는다. */
+  const [lyricsEditor, setLyricsEditor] = useState<{ song: Song; tab: LyricsTab } | null>(null);
+  const lyricsTab = lyricsEditor && lyricsEditor.song.lyricsVersion !== null ? lyricsEditor.tab : null;
   const [offsetOpen, setOffsetOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [translationOpen, setTranslationOpen] = useState(false);
@@ -418,6 +425,7 @@ export const SongPlayer = memo(function SongPlayer({
   const [shownVideoId, setShownVideoId] = useState(song.videoId);
   if (shownVideoId !== song.videoId) {
     setShownVideoId(song.videoId);
+    if (lyricsEditor?.song.lyricsVersion === null) setLyricsEditor(null);
     setShowTranslation(true);
     if (lyricsClosingBox !== null) setLyricsClosingBox(null);
   }
@@ -431,11 +439,29 @@ export const SongPlayer = memo(function SongPlayer({
     lyricsHandleRef.current?.captureTranslationFlip();
     setShowTranslation(true);
   }, []);
-  const openLyricsDialog = useCallback(() => setLyricsTab("search"), []);
+  const editLyrics = useCallback((tab: LyricsTab) => {
+    const editor = { song, tab };
+    setLyricsEditor(editor);
+    if (song.lyricsVersion !== null) return;
+    void api.lyricsSnapshot(song.videoId).then(({ lyricsVersion, lyrics }) => {
+      const target = {
+        ...song,
+        lyricsVersion,
+        lines: lyrics?.lines ?? song.lines,
+        lyricsSynced: lyrics?.synced ?? song.lyricsSynced,
+        lyricsSource: lyrics?.source,
+      };
+      setLyricsEditor((current) => current === editor ? { song: target, tab } : current);
+    }, () => {
+      setLyricsEditor((current) => current === editor ? null : current);
+      showToast("저장된 가사를 불러올 수 없습니다.", { tone: "error" });
+    });
+  }, [song]);
+  const openLyricsDialog = useCallback(() => editLyrics("search"), [editLyrics]);
   const openOffsetDialog = useCallback(() => setOffsetOpen(true), []);
   const openDeleteDialog = useCallback(() => setDeleteOpen(true), []);
   const openTranslationDialog = useCallback(() => setTranslationOpen(true), []);
-  const closeLyricsDialog = useCallback(() => setLyricsTab(null), []);
+  const closeLyricsDialog = useCallback(() => setLyricsEditor(null), []);
   const closeOffsetDialog = useCallback(() => setOffsetOpen(false), []);
   const closeDeleteDialog = useCallback(() => setDeleteOpen(false), []);
   const closeTranslationDialog = useCallback(() => setTranslationOpen(false), []);
@@ -763,9 +789,9 @@ export const SongPlayer = memo(function SongPlayer({
 
   const statusNotice = useMemo(
     () =>
-      player.error ? (
+      player.error === "account" ? null : player.error ? (
         <p role="alert" className={styles.error}>
-          {player.error}
+          {playbackMessages[player.error]}
         </p>
       ) : player.ad ? (
         <p role="status" className={styles.notice}>
@@ -785,29 +811,30 @@ export const SongPlayer = memo(function SongPlayer({
         />
         <SongMenu
           song={song}
-          onEditLyrics={setLyricsTab}
+          onEditLyrics={editLyrics}
           onAdjustSync={openOffsetDialog}
           onEditTranslation={openTranslationDialog}
           onDeleteLyrics={openDeleteDialog}
         />
       </>
     ),
-    [track, song, openOffsetDialog, openTranslationDialog, openDeleteDialog],
+    [track, song, editLyrics, openOffsetDialog, openTranslationDialog, openDeleteDialog],
   );
 
   const musicLyricsCredit = song.musicLyrics?.credit;
   const musicLyricsSynced = Boolean(song.musicLyrics?.synced);
   const musicLyricsNote = useMemo(
     () =>
-      musicLyricsCredit !== undefined ? (
+      musicLyricsCredit !== undefined && song.lyricsVersion !== null ? (
         <MusicLyricsNote
           videoId={song.videoId}
+          lyricsVersion={song.lyricsVersion}
           credit={musicLyricsCredit}
           synced={musicLyricsSynced}
           onTranslate={openTranslationDialog}
         />
       ) : undefined,
-    [song.videoId, musicLyricsCredit, musicLyricsSynced, openTranslationDialog],
+    [song.videoId, song.lyricsVersion, musicLyricsCredit, musicLyricsSynced, openTranslationDialog],
   );
 
   const activeLines = song.lines.length > 0 ? song.lines : (song.musicLyrics?.lines ?? EMPTY_LINES);
@@ -818,7 +845,7 @@ export const SongPlayer = memo(function SongPlayer({
   );
   const quickTranslateButton = showQuickTranslate ? (
     <QuickTranslateButton
-      key={`quick-translate:${song.videoId}`}
+      key={`quick-translate:${song.videoId}:${song.lyricsVersion}`}
       song={song}
       lines={activeLines}
       synced={activeSynced}
@@ -827,6 +854,7 @@ export const SongPlayer = memo(function SongPlayer({
     />
   ) : null;
 
+  const lyricStyle = activeLines.length > 0 ? { "--text-lyric": `${lyricSize / 16}rem` } as CSSProperties : undefined;
   const lyricsContent =
     song.lines.length > 0 ? (
       song.lyricsSynced ? (
@@ -882,7 +910,7 @@ export const SongPlayer = memo(function SongPlayer({
     );
 
   return (
-    <div className={styles.root}>
+    <div className={styles.root} style={lyricStyle}>
       <Backdrop colors={colors} animated={active && player.advancing} />
       {/* 위쪽 막대(검색·설정)는 레이아웃에 따로 있어 패널 위에 그대로 남는다. 접기 버튼은 아래 가운데, 접으면 미니 플레이어가 놓일 자리다. */}
       <button type="button" className={styles.collapse} aria-label="재생 화면 접기" data-tooltip="" onClick={onCollapse}>
@@ -896,7 +924,7 @@ export const SongPlayer = memo(function SongPlayer({
                 <PlayerCover
                   videoId={song.videoId}
                   artTrack={song.artTrack}
-                  ariaLabel={compact ? "플레이어로 돌아가기" : "재생 또는 일시정지"}
+                  ariaLabel={compact ? "플레이어로 돌아가기" : player.error ? recoveryLabel(player.error) : "재생 또는 일시정지"}
                   tooltip={compact ? "플레이어로 돌아가기" : undefined}
                   onToggle={compact ? closeCompact : player.togglePlay}
                 />
@@ -1048,7 +1076,7 @@ export const SongPlayer = memo(function SongPlayer({
       {lyricsMounted ? (
         <Suspense fallback={null}>
           <LyricsDialog
-            song={song}
+            song={lyricsEditor?.song.videoId === song.videoId ? lyricsEditor.song : song}
             // 자동 생성 음원은 YouTube Music이 알려 준 길이, 그 밖에는 플레이어가 알려 준 길이를 쓴다.
             durationSec={song.info?.durationSec || Math.round(player.durationMs / 1000)}
             player={player}

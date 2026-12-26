@@ -19,8 +19,6 @@ import { formatTime } from "@/lib/lyrics";
 import type { Song } from "@/lib/song";
 import {
   NextIcon,
-  PauseIcon,
-  PlayIcon,
   PreviousIcon,
   RepeatIcon,
   RepeatOneIcon,
@@ -35,6 +33,7 @@ import { MarqueeText } from "@/components/MarqueeText";
 import tooltip from "@/components/Tooltip.module.css";
 import type { RepeatMode } from "@/lib/queue";
 import { useNowPlaying, useQueue } from "./nowPlayingContext";
+import { PlaybackButton } from "./PlaybackButton";
 import { useProgressBarAnimation, type Clock } from "./usePlaybackClock";
 import { useTrackSkip } from "./useTrackSkip";
 import type { Player } from "./usePlayer";
@@ -71,7 +70,7 @@ type Props = {
   compact?: boolean;
   /** FLIP 공유 요소 전환용 ref 묶음 */
   flipRefs?: TransportFlipRefs;
-  /** 오류·광고 안내 문구(일반 모드에서 제목 위쪽에 표시) */
+  /** 오류는 복구 버튼과 함께, 광고는 일반 모드의 제목 위에 표시한다. */
   notice?: ReactNode;
   showTranslation: boolean;
   hasTranslation: boolean;
@@ -95,6 +94,7 @@ function areTransportPropsEqual(prev: Props, next: Props): boolean {
     prev.onToggleTranslation === next.onToggleTranslation &&
     prev.onToggleQueue === next.onToggleQueue &&
     prev.actions === next.actions &&
+    prev.player.error === next.player.error &&
     prev.player.playing === next.player.playing &&
     prev.player.advancing === next.player.advancing &&
     prev.player.durationMs === next.player.durationMs &&
@@ -127,7 +127,7 @@ export const Transport = memo(function Transport({
   onToggleQueue,
   actions,
 }: Props) {
-  const { playing, advancing, durationMs, seek, togglePlay, readMs, readSound, setVolume, toggleMute } = player;
+  const { advancing, durationMs, seek, togglePlay, readMs, readSound, setVolume, toggleMute } = player;
   const { cycleRepeat } = useNowPlaying();
   const { hasNext, previous, next } = useTrackSkip(player);
 
@@ -250,7 +250,7 @@ export const Transport = memo(function Transport({
     <>
       <div ref={flipRefs?.meta} className={styles.meta} data-compact={compact || undefined}>
         <div className={styles.metaText}>
-          {!compact ? notice : null}
+          {!compact && !player.error ? notice : null}
           <h1 className={styles.title}>
             <MarqueeText text={song.title} />
           </h1>
@@ -303,16 +303,14 @@ export const Transport = memo(function Transport({
         >
           <PreviousIcon />
         </button>
-        <button
-          type="button"
-          className={`${button.icon} ${styles.play}`}
-          aria-label={playing ? "일시정지" : "재생"}
-          data-tooltip=""
-          data-shortcut="Space"
-          onClick={togglePlay}
-        >
-          <IconSwap active={playing} on={<PauseIcon />} off={<PlayIcon />} />
-        </button>
+        {player.error && notice ? (
+          <div className={styles.recovery}>
+            {notice}
+            <PlaybackButton player={player} className={styles.play} />
+          </div>
+        ) : (
+          <PlaybackButton player={player} className={styles.play} />
+        )}
         <button
           type="button"
           className={`${button.icon} ${styles.jump}`}

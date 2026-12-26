@@ -318,7 +318,7 @@ export function formatReleaseNotes(raw: string | null | undefined): string {
       }
       return stripped
         .replace(/^#{1,6}\s+/, "")
-        .replace(/^[-*]\s+/, "• ")
+        .replace(/^[-*]\s+/, "– ")
         .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
         .replace(/\*\*([^*]+)\*\*/g, "$1")
         .replace(/__([^_]+)__/g, "$1")
@@ -369,7 +369,7 @@ export function getTransferDisplay(status: UpdaterStatus, progress: UpdateProgre
 
   const progressRatio = rawPercent !== null ? rawPercent / 100 : 0.16;
   const counter = hasTotal
-    ? `${formatBytesMb(downloaded)} / ${formatBytesMb(progress.totalBytes!)} MB · ${Math.round(rawPercent ?? 0)}%`
+    ? `${formatBytesMb(downloaded)} / ${formatBytesMb(progress.totalBytes!)} MB, ${Math.round(rawPercent ?? 0)}%`
     : rawPercent !== null
       ? `${Math.round(rawPercent)}%`
       : downloaded > 0

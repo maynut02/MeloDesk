@@ -60,7 +60,7 @@ export function UpdateReleaseOverview({
           </span>
           <span className={styles.aboutVersionPill}>v{updateInfo.latestVersion}</span>
         </span>
-        {metaParts.length > 0 ? <span className={styles.aboutReleaseMeta}>{metaParts.join(" · ")}</span> : null}
+        {metaParts.length > 0 ? <span className={styles.aboutReleaseMeta}>{metaParts.join("\u2002")}</span> : null}
       </div>
       {releaseNotes ? (
         <div

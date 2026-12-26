@@ -4,9 +4,11 @@ import type { PlayerKey, PlayerState } from "./player";
 import type { AudioQuality, EqBands } from "./settings";
 import type {
   LyricLine,
+  Lyrics,
   LyricsCandidate,
   LyricsHistoryEntry,
   LyricsProviderFilter,
+  LyricsSource,
   SaveLyricsRequest,
   SaveLyricsResult,
   Song,
@@ -122,7 +124,7 @@ export type UpdateProgress = {
 export type TranslationSeed = {
   source: "ytmusic";
   synced: boolean;
-  lines: LyricLine[];
+  lines: readonly LyricLine[];
 };
 
 /** AI 가사 번역 프로바이더 */
@@ -209,37 +211,52 @@ export type TranslateLyricsResult = {
   model: string;
 };
 
+export type LyricsBackupPreview = {
+  token: string;
+  newSongs: number;
+  duplicates: { videoId: string; firstLine: string }[];
+};
+
 /** 요청 이름 → 인자와 돌려주는 값 */
 export type Requests = {
   /** 곡을 검색해 `offset`번째부터 `limit`개. 가사가 저장된 곡인지 붙여 준다. */
   "songs:search": (query: string, offset: number, limit: number) => SongSearchPage;
-  /** 곡 전체(제목·아티스트·곡 정보·가사). YouTube에 없는 영상이면 null이다. */
+  /** 곡 전체(제목·아티스트·곡 정보·가사). 영상 정보가 없어도 저장한 가사가 있으면 영상 ID를 제목으로 쓴다. */
   "songs:get": (videoId: string) => Song | null;
-  /** 검색칸 미리보기용 곡 요약. YouTube에 없는 영상이면 null이다. */
+  /** 검색칸 미리보기용 곡 요약. 영상 정보와 저장한 가사가 모두 없으면 null이다. */
   "songs:preview": (videoId: string) => SongPreview | null;
-  /** 가사가 저장된 곡을 최근에 저장하거나 고친 것부터 `limit`개 */
-  "songs:withLyrics": (limit: number) => Track[];
+  /** 최근에 저장하거나 고친 순서로 `offset`부터 `limit`곡과 저장된 전체 곡 수. */
+  "songs:withLyrics": (limit: number, offset: number) => { tracks: Track[]; total: number };
+  /** 가사가 없어도 버전은 함께 받는다. 편집을 시작할 때 읽은 버전으로만 저장할 수 있다. */
+  "lyrics:stored": (videoId: string) => { lyricsVersion: number; lyrics: (Lyrics & { source: LyricsSource }) | null };
+  "lyrics:export": (name: string, synced: boolean, text: string) => boolean;
+  "lyrics:backup": () => boolean;
+  "lyrics:previewBackup": () => LyricsBackupPreview | null;
+  "lyrics:compareBackup": (token: string, videoId: string) => { current: Lyrics; backup: Lyrics };
+  "lyrics:applyBackup": (token: string, overwriteIds: string[]) => { videoIds: string[] };
+  "lyrics:cancelBackup": (token: string) => null;
   /** 통합 가사 검색(LRCLIB · NetEase · QQ Music · YouTube Music 공식 싱크 가사). */
   "lyrics:search": (search: LyricsSearch) => LyricsCandidate[];
   /**
    * 곡의 가사를 저장한다(이미 있으면 바꾼다. 바꾸기 전 가사는 변경 기록에 남는다).
    * 바꾸기 전 가사의 번역은 새 가사의 글이 같은 줄에 옮겨 붙는다.
    */
-  "lyrics:save": (videoId: string, request: SaveLyricsRequest) => SaveLyricsResult;
+  "lyrics:save": (videoId: string, request: SaveLyricsRequest, expectedVersion: number) => SaveLyricsResult;
   /** 저장된 가사를 지운다. 지운 가사는 변경 기록에 남는다. */
-  "lyrics:delete": (videoId: string) => null;
+  "lyrics:delete": (videoId: string, expectedVersion: number) => null;
   /** 시간이 붙은 가사 전체를 deltaMs만큼 늦춘다(음수면 당긴다). 옮기기 전 가사는 변경 기록에 남는다. */
-  "lyrics:shift": (videoId: string, deltaMs: number) => null;
+  "lyrics:shift": (videoId: string, deltaMs: number, expectedVersion: number) => null;
   /** 저장된 가사의 줄마다 번역을 넣는다. 저장된 가사가 없는 기본 YouTube Music 가사는 `seed`를 함께 보내 한 번에 저장한다. */
   "lyrics:translate": (
     videoId: string,
     translations: string[],
-    seed?: TranslationSeed,
+    seed: TranslationSeed | null,
+    expectedVersion: number,
   ) => { translatedCount: number };
   /** 이 곡의 가사 변경 기록(바뀌기 전에 쓰던 가사들). 최근에 바뀐 것부터다. */
   "lyrics:history": (videoId: string) => LyricsHistoryEntry[];
   /** 변경 기록의 가사를 지금 가사로 되돌린다. 그때까지 쓰던 가사는 변경 기록으로 간다. */
-  "lyrics:restore": (videoId: string, historyId: number) => null;
+  "lyrics:restore": (videoId: string, historyId: number, expectedVersion: number) => null;
   /** YouTube Music 홈의 추천 묶음과 상단 분위기·활동 칩. 계정을 연결해야 한다. */
   "music:home": (params?: string) => MusicHome;
   /** YouTube Music 홈의 다음 추천 묶음 페이지를 이어 불러온다. */
@@ -254,9 +271,11 @@ export type Requests = {
   "music:trackMenu": (videoId: string) => TrackMenuInfo;
   /** 검색 결과의 상위 결과·동영상·아티스트·앨범·플레이리스트. 노래는 songs:search가 준다. */
   "music:search": (query: string) => MusicSearch;
+  "music:collectionInfo": (kind: MusicCollection["kind"], id: string) => Pick<MusicCollection, "saved" | "editable" | "artistRuns">;
   "music:album": (id: string) => MusicCollection;
   /** 플레이리스트와 그 곡 전부. "좋아요 표시한 음악"은 ID가 LM이다. */
   "music:playlist": (id: string) => MusicCollection;
+  "music:playlistPage": (id: string, mode: "first" | "next" | "all", visible: number) => MusicCollection;
   "music:artist": (id: string) => MusicArtist;
   /** 카드를 모아 보이는 화면(둘러보기와 거기서 가는 화면들, 아티스트의 앨범 전체). `params`는 그 화면에 붙는 글자이고 없으면 빈 글자다. */
   "music:browse": (id: string, params: string) => MusicBrowse;
@@ -297,14 +316,15 @@ export type Requests = {
   "library:deletePlaylist": (id: string) => null;
   /** 곡을 맨 뒤에 담는다. allowDuplicate가 아니면 이미 담긴 곡일 때 실패한다. */
   "library:addToPlaylist": (id: string, videoId: string, allowDuplicate?: boolean) => null;
-  "library:removeFromPlaylist": (id: string, videoId: string) => null;
-  "library:movePlaylistTrack": (id: string, videoId: string, target: MoveTarget) => null;
+  "library:removeFromPlaylist": (id: string, videoId: string, entryId?: string) => null;
+  "library:movePlaylistTrack": (id: string, videoId: string, target: MoveTarget, entryId?: string, anchorId?: string) => null;
   /** 재생 엔진의 지금 상태. 그 뒤의 변화는 onPlayerState로 온다. */
   "player:state": () => PlayerState;
   /** 곡을 넣는다. `autoplay`가 아니면 넣어만 두고 재생(player:play)을 기다린다. `startMs`/`durationMs`로 복원 위치와 길이를 미리 알릴 수 있다. */
   "player:load": (videoId: string, autoplay: boolean, startMs?: number, durationMs?: number) => null;
   /** 멈춘 곡을 잇거나, 넣어 둔 곡·끝난 곡의 재생을 시작한다. */
   "player:play": () => null;
+  "player:connect": () => null;
   "player:pause": () => null;
   "player:seek": (ms: number) => null;
   /** 음량(0~100). 0보다 크게 하면 음소거도 풀린다. */
@@ -323,7 +343,7 @@ export type Requests = {
   /** 미니 플레이어 창에서 메인 창의 이전/다음 곡 탐색을 실행한다. */
   "player:triggerKey": (key: PlayerKey) => null;
   /** 미니 플레이어 재생목록에서 선택한 곡으로 즉시 이동·재생한다. */
-  "player:jumpTo": (videoId: string) => null;
+  "player:jumpTo": (videoId: string, index?: number) => null;
   /** AirPlay 장치 목록과 연결 상태 */
   "airplay:state": () => AirPlayState;
   /** Windows DNS-SD로 AirPlay 장치를 다시 찾는다 */
@@ -384,6 +404,13 @@ const LISTED: Record<Channel, true> = {
   "songs:get": true,
   "songs:preview": true,
   "songs:withLyrics": true,
+  "lyrics:stored": true,
+  "lyrics:export": true,
+  "lyrics:backup": true,
+  "lyrics:previewBackup": true,
+  "lyrics:compareBackup": true,
+  "lyrics:applyBackup": true,
+  "lyrics:cancelBackup": true,
   "lyrics:search": true,
   "lyrics:save": true,
   "lyrics:delete": true,
@@ -398,8 +425,10 @@ const LISTED: Record<Channel, true> = {
   "music:history": true,
   "music:trackMenu": true,
   "music:search": true,
+  "music:collectionInfo": true,
   "music:album": true,
   "music:playlist": true,
+  "music:playlistPage": true,
   "music:artist": true,
   "music:browse": true,
   "music:upNext": true,
@@ -423,6 +452,7 @@ const LISTED: Record<Channel, true> = {
   "player:state": true,
   "player:load": true,
   "player:play": true,
+  "player:connect": true,
   "player:pause": true,
   "player:seek": true,
   "player:setVolume": true,
@@ -495,7 +525,7 @@ export type Bridge = {
   /** 미디어 키의 다음·이전 곡이 눌릴 때마다 부른다. 돌려주는 함수로 그만 듣는다. */
   onPlayerKey(handler: (key: PlayerKey) => void): () => void;
   /** 미니 플레이어 재생목록에서 특정 곡을 선택할 때마다 부른다. */
-  onPlayerJumpTo(handler: (videoId: string) => void): () => void;
+  onPlayerJumpTo(handler: (videoId: string, index?: number) => void): () => void;
   /** 자연 종료 크로스페이드로 다음 곡 전환이 시작될 때마다 부른다. 돌려주는 함수로 그만 듣는다. */
   onPlayerCrossfaded(handler: (videoId: string) => void): () => void;
   /** AirPlay 장치 목록·연결 상태가 바뀔 때마다 부른다. 돌려주는 함수로 그만 듣는다. */
@@ -580,7 +610,7 @@ function createTauriBridge(): Bridge {
     onWindowMiniMode: (handler) => subscribe<boolean>(WINDOW_MINI_MODE, handler),
     onPlayerState: (handler) => subscribe<PlayerState>(PLAYER_STATE, handler),
     onPlayerKey: (handler) => subscribe<PlayerKey>(PLAYER_KEY, handler),
-    onPlayerJumpTo: (handler) => subscribe<string>(PLAYER_JUMP_TO, handler),
+    onPlayerJumpTo: (handler) => subscribe<{videoId: string; index?: number}>(PLAYER_JUMP_TO, ({ videoId, index }) => handler(videoId, index)),
     onPlayerCrossfaded: (handler) => subscribe<string>(PLAYER_CROSSFADED, handler),
     onAirPlayState: (handler) => subscribe<AirPlayState>(AIRPLAY_STATE, handler),
     onUpdateProgress: (handler) => subscribe<UpdateProgress>(APP_UPDATE_PROGRESS, handler),

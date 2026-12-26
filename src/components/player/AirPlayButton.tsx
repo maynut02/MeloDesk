@@ -41,9 +41,9 @@ export const AirPlayButton = memo(function AirPlayButton({ className }: Props) {
     setLastDeviceKind(connectedSpeaker.deviceKind);
   }
   const label = connectedSpeaker
-    ? `AirPlay · ${connectedSpeaker.name}`
+    ? `AirPlay, ${connectedSpeaker.name}`
     : isBusy && airplay.activeSpeaker
-      ? `AirPlay · ${airplay.activeSpeaker.name} 연결 중`
+      ? `AirPlay, ${airplay.activeSpeaker.name} 연결 중`
       : "AirPlay 출력";
 
   return (

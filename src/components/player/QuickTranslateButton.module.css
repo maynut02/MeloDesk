@@ -85,31 +85,31 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .button:hover {
+  .button:enabled:hover {
     background-color: oklch(from var(--surface) calc(l + 0.05) c h / alpha);
   }
 
-  .button:hover .idleLayer > svg {
+  .button:enabled:hover .idleLayer > svg {
     opacity: 1;
   }
 
-  .button[data-busy]:hover {
+  .button[data-busy]:enabled:hover {
     background-color: oklch(from var(--surface) calc(l + 0.12) c h / alpha);
   }
 
-  .button[data-busy]:hover .spinnerLayer {
+  .button[data-busy]:enabled:hover .spinnerLayer {
     opacity: 0;
     transform: scale(0.25);
     filter: blur(4px);
   }
 
-  .button[data-busy]:hover .cancelLayer {
+  .button[data-busy]:enabled:hover .cancelLayer {
     opacity: 1;
     transform: scale(1);
     filter: blur(0px);
   }
 
-  .button[data-busy]:hover .spinner {
+  .button[data-busy]:enabled:hover .spinner {
     animation-play-state: paused;
   }
 }
@@ -122,32 +122,36 @@
   opacity: 1;
 }
 
-.button[data-busy]:focus-visible {
+.button[data-busy]:enabled:focus-visible {
   background-color: oklch(from var(--surface) calc(l + 0.12) c h / alpha);
 }
 
-.button[data-busy]:focus-visible .spinnerLayer {
+.button[data-busy]:enabled:focus-visible .spinnerLayer {
   opacity: 0;
   transform: scale(0.25);
   filter: blur(4px);
 }
 
-.button[data-busy]:focus-visible .cancelLayer {
+.button[data-busy]:enabled:focus-visible .cancelLayer {
   opacity: 1;
   transform: scale(1);
   filter: blur(0px);
 }
 
-.button[data-busy]:focus-visible .spinner {
+.button[data-busy]:enabled:focus-visible .spinner {
   animation-play-state: paused;
 }
 
-.button:active {
+.button:enabled:active {
   transform: scale(0.965);
 }
 
 .button[data-busy] {
   background-color: oklch(from var(--surface) calc(l + 0.08) c h / alpha);
+}
+
+.button:disabled {
+  cursor: default;
 }
 
 .spinner {
@@ -180,16 +184,16 @@
   .layer,
   .button:not([data-busy]) .idleLayer,
   .button[data-busy] .spinnerLayer,
-  .button[data-busy]:hover .spinnerLayer,
-  .button[data-busy]:hover .cancelLayer,
-  .button[data-busy]:focus-visible .spinnerLayer,
-  .button[data-busy]:focus-visible .cancelLayer {
+  .button[data-busy]:enabled:hover .spinnerLayer,
+  .button[data-busy]:enabled:hover .cancelLayer,
+  .button[data-busy]:enabled:focus-visible .spinnerLayer,
+  .button[data-busy]:enabled:focus-visible .cancelLayer {
     transform: none;
     filter: none;
     transition: opacity 120ms ease;
   }
 
-  .button:active {
+  .button:enabled:active {
     transform: none;
   }
 
@@ -221,6 +225,11 @@
     border-color: Highlight;
     outline: 2px solid Highlight;
     outline-offset: 2px;
+  }
+
+  .button:disabled {
+    border-color: GrayText;
+    color: GrayText;
   }
 
   .spinner {

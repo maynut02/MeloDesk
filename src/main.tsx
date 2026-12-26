@@ -1,4 +1,5 @@
 import { StrictMode } from "react";
+import { RenderBoundary } from "@/components/RenderBoundary";
 import { createRoot } from "react-dom/client";
 import "pretendard/dist/web/variable/pretendardvariable.css";
 import "./globals.css";
@@ -12,6 +13,8 @@ document.addEventListener("visibilitychange", syncDocumentHidden);
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <RenderBoundary>
+      <App />
+    </RenderBoundary>
   </StrictMode>,
 );

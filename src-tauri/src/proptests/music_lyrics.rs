@@ -13,7 +13,9 @@ use crate::innertube::{self, InnerTube};
 use crate::ipc::prop_bridge as ipc_pb;
 use crate::library::prop_bridge as lib_pb;
 use crate::lrclib::prop_bridge as lrclib_pb;
-use crate::lyrics::{self, prop_bridge as lyrics_pb, ShiftError, MAX_LYRIC_MS, MAX_SHIFT_MS};
+use crate::lyrics::{
+    self, prop_bridge as lyrics_pb, ShiftError, MAX_LYRIC_MS, MAX_SAFE_LYRIC_MS, MAX_SHIFT_MS,
+};
 use crate::lyrics_providers::{self, prop_bridge as lp_pb};
 use crate::lyrics_store::{self, ShiftLyricsResult};
 use crate::models::{
@@ -623,6 +625,7 @@ fn prop_be09_id_normalization_idempotence_and_canonical_cache_keys() {
                         artist_runs: Vec::new(),
                         thumbnail: None,
                         tracks: Vec::new(),
+                        playlist_progress: None,
                         editable: true,
                         saved: None,
                         privacy: None,
@@ -845,8 +848,9 @@ fn prop_a5_typed_serde_parsers_match_value_oracle() {
             let (fast_pl, fast_cont, _) = music_pb::parse_collection_browse_playlist_parts(&pl_bytes)
                 .map_err(|e| format!("playlist browse failed: {e}"))?;
             let mut oracle_pl = Vec::new();
-            let mut oracle_pl_seen = HashSet::new();
-            music::collect_tracks(&mut oracle_pl, &mut oracle_pl_seen, &row_nodes, "");
+            for row in &row_nodes {
+                music::collect_tracks(&mut oracle_pl, &mut HashSet::new(), std::slice::from_ref(row), "");
+            }
             prop_eq!(fast_pl, oracle_pl);
             prop_eq!(fast_cont.as_deref(), Some(cont_tok.as_str()));
 
@@ -861,11 +865,9 @@ fn prop_a5_typed_serde_parsers_match_value_oracle() {
             });
             let cont_bytes = serde_json::to_vec(&cont_doc).unwrap();
             let mut cont_tracks = Vec::new();
-            let mut cont_seen = HashSet::new();
             let (had_items, next_c) = music_pb::parse_playlist_continuation_bytes(
                 &cont_bytes,
                 &mut cont_tracks,
-                &mut cont_seen,
             )
             .map_err(|e| format!("continuation failed: {e}"))?;
             prop_check!(had_items);
@@ -1279,16 +1281,22 @@ fn prop_be05_b44_lyrics_shift_atomicity_invertibility_and_clamp() {
                     prop_check!(!orig.is_empty());
                     for (o, w) in orig.iter().zip(work.iter()) {
                         prop_eq!(w.start_ms, o.start_ms.checked_add(*delta).unwrap());
-                        prop_check!(w.start_ms >= 0);
+                        prop_check!((0..=MAX_SAFE_LYRIC_MS).contains(&w.start_ms));
                         if let Some(oe) = o.end_ms {
                             prop_eq!(w.end_ms, Some(oe.checked_add(*delta).unwrap()));
+                            prop_check!((0..=MAX_SAFE_LYRIC_MS).contains(&w.end_ms.unwrap()));
                         }
                     }
-                    // Exact invertibility when `-delta` is representable
+                    // Shifting legacy timestamps into the safe range can be valid;
+                    // restoring their unsafe original values must still fail.
                     if let Some(neg) = delta.checked_neg() {
                         let back = lyrics::try_shift_lyrics_in_place(&mut work, neg);
-                        prop_eq!(back, Ok(()));
-                        prop_eq!(work, orig, "shift(-d) o shift(+d) != id");
+                        if orig.iter().all(|l| l.end_ms.unwrap_or(l.start_ms) <= MAX_SAFE_LYRIC_MS) {
+                            prop_eq!(back, Ok(()));
+                            prop_eq!(work, orig, "shift(-d) o shift(+d) != id");
+                        } else {
+                            prop_eq!(back, Err(ShiftError::Overflow));
+                        }
                     }
                 }
                 Err(err) => {
@@ -1296,11 +1304,14 @@ fn prop_be05_b44_lyrics_shift_atomicity_invertibility_and_clamp() {
                     prop_eq!(work, orig, "failed shift mutated lines partially");
                     if orig.is_empty() {
                         prop_eq!(err, ShiftError::Empty);
-                    } else if *delta > 0 {
-                        // Positive delta failure MUST be Overflow, never Early (BE-05)!
+                    } else if err == ShiftError::Early {
+                        prop_check!(orig.iter().any(|l| i128::from(l.start_ms) + i128::from(*delta) < 0));
+                    } else {
                         prop_eq!(err, ShiftError::Overflow);
-                    } else if *delta < 0 {
-                        prop_eq!(err, ShiftError::Early);
+                        prop_check!(orig.iter().any(|l| {
+                            i128::from(l.end_ms.unwrap_or(l.start_ms)) + i128::from(*delta)
+                                > i128::from(MAX_SAFE_LYRIC_MS)
+                        }));
                     }
                 }
             }
@@ -1423,7 +1434,8 @@ fn prop_a6_be04_b43_b44_sqlite_lyrics_history_summary_and_video_id_check() {
 
             // Save v1 then save v2 -> v1 is archived into lyrics_history with A6 summary columns.
             let lrclib_id = (*src == LyricsSource::Lrclib).then_some(12345);
-            lyrics_store::save_lyrics(&db, vid, *src, lrclib_id, true, lines.clone())
+            let version = lyrics_store::current_version(&db, vid);
+            lyrics_store::save_lyrics(&db, vid, *src, lrclib_id, true, lines.clone(), version)
                 .map_err(|e| e.to_string())?;
             let trs: Vec<String> = lines
                 .iter()
@@ -1460,10 +1472,12 @@ fn prop_a6_be04_b43_b44_sqlite_lyrics_history_summary_and_video_id_check() {
                 translation: None,
                 stanza: None,
             }];
-            lyrics_store::save_lyrics(&db, vid, LyricsSource::Manual, None, true, huge_lines)
+            let version = lyrics_store::current_version(&db, vid);
+            lyrics_store::save_lyrics(&db, vid, LyricsSource::Manual, None, true, huge_lines, version)
                 .map_err(|e| e.to_string())?;
+            let version = lyrics_store::current_version(&db, vid);
             let shift_res =
-                lyrics_store::shift_saved_lyrics(&db, vid, 500).map_err(|e| e.to_string())?;
+                lyrics_store::shift_saved_lyrics(&db, vid, 500, version).map_err(|e| e.to_string())?;
             prop_check!(
                 matches!(shift_res, ShiftLyricsResult::Overflow),
                 "expected Overflow, got {shift_res:?}"
@@ -1858,6 +1872,7 @@ fn prop_b47_music_and_library_parser_invariants() {
                 .iter()
                 .map(|id| Track {
                     video_id: id.clone(),
+                    set_video_id: None,
                     title: id.clone(),
                     artist: "A".into(),
                     duration_sec: Some(120),
@@ -2024,6 +2039,7 @@ fn prop_b43_legacy_sqlite_migration_preserves_rows_and_idempotence() {
             for (vid, text) in rows {
                 let stored = lyrics_store::read_lyrics(&db, vid)
                     .map_err(|e| e.to_string())?
+                    .lyrics
                     .ok_or("lost migrated lyrics row")?;
                 prop_eq!(stored.lines.len(), 1);
                 prop_eq!(stored.lines[0].text, *text);
@@ -2051,7 +2067,8 @@ fn prop_b43_legacy_sqlite_migration_preserves_rows_and_idempotence() {
                 LyricsSource::Qqmusic,
             ] {
                 let lrc_id = (src == LyricsSource::Lrclib).then_some(42);
-                lyrics_store::save_lyrics(&db, &rows[0].0, src, lrc_id, true, sample_line.clone())
+                let version = lyrics_store::current_version(&db, &rows[0].0);
+                lyrics_store::save_lyrics(&db, &rows[0].0, src, lrc_id, true, sample_line.clone(), version)
                     .map_err(|e| format!("failed saving source {src:?}: {e}"))?;
             }
             drop(db);
@@ -2059,7 +2076,7 @@ fn prop_b43_legacy_sqlite_migration_preserves_rows_and_idempotence() {
             // Reopen is idempotent.
             let db2 = Database::open(&unique_path).map_err(|e| e.to_string())?;
             let check_row = lyrics_store::read_lyrics(&db2, &rows[0].0).map_err(|e| e.to_string())?;
-            prop_check!(check_row.is_some());
+            prop_check!(check_row.lyrics.is_some());
             drop(db2);
             let _ = std::fs::remove_file(&unique_path);
             let _ = std::fs::remove_file(unique_path.with_extension("db-wal"));

@@ -459,7 +459,17 @@ export function PlaybackIcon(props: IconProps) {
   );
 }
 
-/** 다운로드 (outline). 앱 업데이트 설치 버튼에 쓴다. */
+export function UploadIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M8 2.75 V10.5" />
+      <path d="M5 5.5 L8 2.5 L11 5.5" />
+      <path d="M2.75 11.25 V12 A1.5 1.5 0 0 0 4.25 13.5 H11.75 A1.5 1.5 0 0 0 13.25 12 V11.25" />
+    </Icon>
+  );
+}
+
+/** 다운로드 (outline) */
 export function DownloadIcon(props: IconProps) {
   return (
     <Icon {...props}>

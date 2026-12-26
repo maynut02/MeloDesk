@@ -1,5 +1,6 @@
 import { lazy, Suspense, type ReactNode } from "react";
 import { AiSettingsDialog } from "@/components/AiSettingsDialog";
+import { LyricsRestoreDialog } from "@/components/LyricsRestoreDialog";
 import { Backdrop } from "@/components/player/Backdrop";
 import { NowPlayingProvider, PageLayer } from "@/components/player/NowPlaying";
 import { QueueDock } from "@/components/player/QueuePanel";
@@ -61,6 +62,7 @@ export function App() {
       {/* 재생 패널과 위쪽 막대는 페이지를 옮겨도 남아 있어야 하므로 페이지 밖인 여기에 둔다. */}
       <NowPlayingProvider>
         <AppTopBar />
+        <LyricsRestoreDialog />
         {/* 창 옆에 고정하는 패널(메뉴, 현재 재생목록)은 페이지와 함께 펼친 재생 패널에 덮인다. */}
         <PageLayer>
           <PageOutlet render={renderPage} />

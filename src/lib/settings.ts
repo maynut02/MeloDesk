@@ -6,6 +6,13 @@ export type SidePanel = "nav" | "queue";
 /** 오디오 스트림 품질(YouTube Music의 "오디오 품질": 높게·보통·낮게) */
 export type AudioQuality = "high" | "normal" | "low";
 
+export const LYRIC_SIZES = [
+  { value: 24, label: "작게" },
+  { value: 28, label: "기본" },
+  { value: 34, label: "크게" },
+] as const;
+export type LyricSize = (typeof LYRIC_SIZES)[number]["value"];
+
 /** 곡이 끝날 때 다음 곡으로 자연스럽게 페이드 전환하는 시간(초). 0이면 끄기. */
 export type CrossfadeSeconds = 0 | 2 | 4 | 6 | 8 | 10 | 12;
 
@@ -50,6 +57,7 @@ export type Settings = {
   upNext: boolean;
   /** 재생 엔진이 고를 오디오 스트림 품질. 기본값은 "high"(높게). */
   audioQuality: AudioQuality;
+  lyricSize: LyricSize;
   /** 곡이 자연스럽게 끝날 때 다음 곡과 겹쳐 전환할 시간(초). 기본값은 4초, 0이면 끄기. */
   crossfadeSeconds: CrossfadeSeconds;
   /** 곡마다 다른 음량(loudnessDb)을 일정하게 맞출지 */
@@ -65,6 +73,7 @@ export type Settings = {
 const DEFAULT_SETTINGS: Settings = {
   upNext: true,
   audioQuality: "high",
+  lyricSize: 28,
   crossfadeSeconds: 4,
   normalize: false,
   eqBands: DEFAULT_EQ_BANDS,
@@ -103,6 +112,10 @@ function ensureFlushListeners(): void {
   window.addEventListener("beforeunload", flushSettingsSave);
   window.addEventListener("pagehide", flushSettingsSave);
   document.addEventListener("visibilitychange", onVisibility);
+}
+
+function isLyricSize(value: unknown): value is LyricSize {
+  return LYRIC_SIZES.some((size) => size.value === value);
 }
 
 function isAudioQuality(value: unknown): value is AudioQuality {
@@ -160,6 +173,7 @@ function parse(raw: string | null): Settings {
   return {
     upNext: typeof stored.upNext === "boolean" ? stored.upNext : DEFAULT_SETTINGS.upNext,
     audioQuality: isAudioQuality(stored.audioQuality) ? stored.audioQuality : DEFAULT_SETTINGS.audioQuality,
+    lyricSize: isLyricSize(stored.lyricSize) ? stored.lyricSize : DEFAULT_SETTINGS.lyricSize,
     crossfadeSeconds: isCrossfadeSeconds(stored.crossfadeSeconds) ? stored.crossfadeSeconds : DEFAULT_SETTINGS.crossfadeSeconds,
     normalize: typeof stored.normalize === "boolean" ? stored.normalize : DEFAULT_SETTINGS.normalize,
     eqBands: parseEqBands(stored.eqBands),
@@ -201,6 +215,7 @@ function updateSettings(patch: Partial<Settings>, debouncePersist = false): void
   let changed = false;
   if (normalizedPatch.upNext !== undefined && normalizedPatch.upNext !== previous.upNext) changed = true;
   if (normalizedPatch.audioQuality !== undefined && normalizedPatch.audioQuality !== previous.audioQuality) changed = true;
+  if (normalizedPatch.lyricSize !== undefined && normalizedPatch.lyricSize !== previous.lyricSize) changed = true;
   if (normalizedPatch.crossfadeSeconds !== undefined && normalizedPatch.crossfadeSeconds !== previous.crossfadeSeconds) changed = true;
   if (normalizedPatch.normalize !== undefined && normalizedPatch.normalize !== previous.normalize) changed = true;
   if (normalizedPatch.eqBands !== undefined && !sameEqBands(normalizedPatch.eqBands, previous.eqBands)) changed = true;
@@ -227,6 +242,18 @@ function updateSettings(patch: Partial<Settings>, debouncePersist = false): void
 /** YouTube Music의 동적 목록(현재 재생목록 뒤에 이어 주는 곡)을 켜거나 끈다. */
 export function toggleUpNext(): void {
   updateSettings({ upNext: !getSnapshot().upNext });
+}
+
+export function getLyricSize(): LyricSize {
+  return getSnapshot().lyricSize;
+}
+
+export function setLyricSize(lyricSize: LyricSize): void {
+  if (isLyricSize(lyricSize)) updateSettings({ lyricSize });
+}
+
+export function useLyricSize(): LyricSize {
+  return useSyncExternalStore(subscribe, getLyricSize);
 }
 
 /** 저장된 오디오 품질을 읽는다(앱 시작 시 재생 엔진과 맞출 때 쓴다). */

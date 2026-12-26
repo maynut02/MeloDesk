@@ -16,6 +16,7 @@ import { IconSwapGroup } from "@/components/IconSwap";
 import { MarqueeText } from "@/components/MarqueeText";
 import { formatTime } from "@/lib/lyrics";
 import { useCoarsePointer } from "@/lib/motion";
+import { playbackMessages, type PlaybackError } from "@/lib/player";
 import type { LyricLine } from "@/lib/song";
 import { useCurrentLyric } from "./useCurrentLyric";
 import { useProgressBarAnimation, type Clock } from "./usePlaybackClock";
@@ -412,23 +413,29 @@ export function useMiniPillControls({
 export const MiniNowLine = memo(function MiniNowLine({
   title,
   artist,
+  error,
   lines,
   clock,
 }: {
   title: string;
   artist: string;
+  error: PlaybackError | null;
   lines: readonly LyricLine[];
   clock: Clock;
 }) {
   const lyric = useCurrentLyric(lines, clock);
 
-  if (lyric === null) {
+  if (error || lyric === null) {
     return (
       <span className={styles.text}>
         <span key="title" className={styles.primary}>
           <MarqueeText text={title} singleLine />
         </span>
-        <span className={styles.secondary}>{artist}</span>
+        {error && error !== "account" ? (
+          <span role="alert" className={styles.secondary}>{playbackMessages[error]}</span>
+        ) : (
+          <span className={styles.secondary}>{artist}</span>
+        )}
       </span>
     );
   }
@@ -439,7 +446,7 @@ export const MiniNowLine = memo(function MiniNowLine({
         {lyric.text}
       </span>
       <span className={styles.secondary}>
-        <MarqueeText text={`${title} · ${artist}`} singleLine />
+        <MarqueeText text={`${title} - ${artist}`} singleLine />
       </span>
     </span>
   );

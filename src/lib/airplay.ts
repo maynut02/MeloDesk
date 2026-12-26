@@ -119,7 +119,7 @@ export function describeAirPlaySpeaker(speaker: AirPlaySpeaker, state: AirPlaySt
     if (state.status === "connected") {
       const timing = state.timing ?? "AirPlay";
       const lead = state.effectiveLeadMs ?? state.latencyMs;
-      return `연결됨 · ${timing} ${lead}ms`;
+      return `연결됨, ${timing} ${lead}ms`;
     }
     if (state.status === "connecting") return "연결 중…";
     if (state.status === "reconnecting") return "다시 연결 중…";

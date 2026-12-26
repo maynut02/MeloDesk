@@ -63,7 +63,7 @@ export const ArtistMenu = memo(function ArtistMenu({ ref }: { ref: Ref<ArtistMen
           playTracks(
             artist.songs,
             0,
-            topSongsPlaylistId ? () => api.playlist(topSongsPlaylistId).then((c) => c.tracks) : undefined,
+            topSongsPlaylistId ? { kind: "playlist", id: topSongsPlaylistId } : undefined,
           );
         } else {
           showToast("재생할 인기곡이 없습니다");

@@ -1,5 +1,5 @@
 const VIDEO_ID = /^[\w-]{11}$/;
-const MUSIC_ID = /^[\w-]{2,100}$/;
+export const MUSIC_ID = /^[\w-]{2,100}$/;
 
 /** YouTube 영상 ID 형식(영문·숫자·-·_ 11자)인지 확인한다. */
 export function isVideoId(value: string): boolean {

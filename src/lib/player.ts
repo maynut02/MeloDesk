@@ -9,6 +9,21 @@
  */
 export type PlayerStatus = "idle" | "loading" | "playing" | "buffering" | "paused" | "ended" | "error";
 
+export type PlaybackError = "account" | "offline" | "unavailable" | "interrupted" | "load" | "loginFailed";
+
+export const playbackMessages: Record<PlaybackError, string> = {
+  account: "재생하려면 로그인이 필요합니다",
+  loginFailed: "로그인 창 열기 실패",
+  offline: "인터넷 연결 확인",
+  unavailable: "재생 불가",
+  interrupted: "재생 중단",
+  load: "곡 불러오기 실패",
+};
+
+export function recoveryLabel(error: PlaybackError): string {
+  return error === "account" ? "계정 연결" : "다시 시도";
+}
+
 export type PlayerState = {
   /** 엔진에 넣은 곡. 넣지 않았으면 null이다. */
   videoId: string | null;
@@ -22,8 +37,7 @@ export type PlayerState = {
   /** 음량(0~100) */
   volume: number;
   muted: boolean;
-  /** 재생할 수 없는 까닭. 화면에 그대로 보인다. */
-  error: string | null;
+  error: PlaybackError | null;
   /** YouTube Music이 광고를 틀고 있다(Premium이 아닌 계정). 끝나면 곡이 이어진다. */
   ad: boolean;
 };

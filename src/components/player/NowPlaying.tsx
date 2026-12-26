@@ -1,18 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "@/lib/api";
+import { useQueueLoads } from "./useQueueLoads";
+import { loadCollection } from "@/lib/library";
 import { ensureSortedLines } from "@/lib/lyrics";
-import { markLyricsPresence } from "@/lib/lyricsPresence";
+import { readPlaybackSong } from "@/lib/lyricsPresence";
 import {
   askFor,
   EMPTY_QUEUE,
+  queueEntries,
+  switchesOccurrence,
   readStoredQueue,
   selectNextCrossfadeVideoId,
-  storeQueue,
+  shuffled,
+  type QueueContinuation,
   uniqueTracks,
   UP_NEXT_TRACKS,
   upcomingOf,
   withAppended,
   withNext,
+  withOnlyCurrent,
   withSelected,
   withTrackInfo,
   withMoreSuggested,
@@ -25,6 +31,7 @@ import { playHref, playVideoId } from "@/lib/routes";
 import { getAirPlayLatencyMs, getAudioQuality, getCrossfadeSeconds, getEqBands, getNormalize, useUpNext } from "@/lib/settings";
 import { playPageTitle, type LyricLine, type Song, type Track } from "@/lib/song";
 import { useCoverTitle } from "@/lib/title";
+import { showToast } from "@/lib/toast";
 import { setAddress, usePathname, useRouter } from "@/router";
 import { NowPlayingSheet } from "./NowPlayingSheet";
 import { clearCrossfadedTrack, markCrossfadedTrack } from "./usePlayer";
@@ -64,7 +71,7 @@ function trackOf(videoId: string, preview?: SongPreview): Track {
 
 /** 곡 데이터를 받기 전에 줄에 있는 정보만으로 띄우는 곡. 가사 등은 받는 대로 붙는다. 줄이 자동 생성 음원 여부를 모르면 null로 둔다. */
 function previewSong(videoId: string, preview: SongPreview): Song {
-  return { videoId, title: preview.title, artist: preview.artist, artists: [], artTrack: preview.artTrack ?? null, lines: [], lyricsSynced: true };
+  return { videoId, title: preview.title, artist: preview.artist, artists: [], artTrack: preview.artTrack ?? null, lines: [], lyricsVersion: null, lyricsSynced: true };
 }
 
 /** 받은 곡 가운데 목록에 없는 것을 앞에서부터 UP_NEXT_TRACKS곡까지 */
@@ -91,6 +98,7 @@ function freshTracks(queue: Queue, tracks: readonly Track[]): Track[] {
  */
 type InitialBoot = {
   playId: string | null;
+  pending?: QueueContinuation[];
   queue: Queue;
   song: Song | null;
   autoplay: boolean;
@@ -115,6 +123,7 @@ function computeInitialBoot(): InitialBoot {
     return {
       playId,
       queue: nextQueue,
+      pending: stored?.pending,
       song: initialSong,
       autoplay: true,
       wantedId: playId,
@@ -129,6 +138,7 @@ function computeInitialBoot(): InitialBoot {
     return {
       playId: null,
       queue: stored,
+      pending: stored.pending,
       song: initialSong,
       autoplay: false,
       wantedId: track.videoId,
@@ -171,6 +181,8 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   const upNextRef = useRef(upNext);
   /** 새 목록을 시작한 횟수. 믹스 곡을 받는 사이에 새 목록(다른 믹스, 플레이리스트 재생)을 시작했으면 그 답은 버린다. */
   const generationRef = useRef(0);
+  /** 대기 중인 목록 재생만 취소한다. 직접 다른 곡을 골라도 현재 목록의 이어받기는 계속한다. */
+  const collectionRequestRef = useRef(0);
   /** 믹스 곡을 받고 있다. 그동안은 자동 재생 곡을 묻지 않는다. 목록과 함께 저장하지 않아, 그사이 앱을 꺼도 다음에 묻는다. */
   const [mixing, setMixing] = useState(false);
   /** 자동 재생 곡을 받지 못한 물은 곡과 그때 띄운 곡. 같은 곡을 띄운 동안은 다시 묻지 않고, 곡이 바뀌면 묻는다. */
@@ -182,7 +194,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   /** 마지막으로 보낸 곡 데이터 요청 번호. 같은 곡을 여러 번 요청하면 마지막 응답만 쓴다. */
   const requestRef = useRef(0);
   /** 미리보기 없는 새 목록 요청이 실패했을 때 직전 재생목록·반복 상태를 복원하기 위한 스냅샷 */
-  const rollbackQueueRef = useRef<{ queue: Queue; repeat: RepeatMode } | null>(null);
+  const rollbackQueueRef = useRef<{ queue: Queue; repeat: RepeatMode; pending?: QueueContinuation[] } | null>(null);
   /** 접기로 뒤로 가는 중이다. 주소가 바뀌기 전에 한 번 더 접으면 두 번 뒤로 가 아래 페이지까지 지나친다. */
   const collapsingRef = useRef(false);
 
@@ -190,13 +202,24 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
     if (next === queueRef.current) return;
     queueRef.current = next;
     setQueue(next);
-    // 빈 목록은 적지 않는다. 고른 곡을 받지 못해 비운 것이라, 저장해 둔 목록은 다음에 되살릴 수 있게 남긴다.
-    if (next.index !== -1) storeQueue(next);
   }, []);
 
   useEffect(() => {
     upNextRef.current = upNext;
   }, [upNext]);
+
+  const { queueLoad: pendingLoad, loadQueue, retryQueue, watchPlaylist, pendingLoads, cancelLoads, hasLoads } =
+    useQueueLoads(queue, queueRef, commitQueue, boot.pending);
+  const queueLoad = pendingLoad ?? (mixing ? "loading" : null);
+  const cancelRequests = useCallback((pending?: readonly QueueContinuation[]) => {
+    generationRef.current += 1;
+    collectionRequestRef.current += 1;
+    cancelLoads(pending);
+    setMixing(false);
+  }, [cancelLoads]);
+  useEffect(() => api.onAccountSessionChange(() => {
+    cancelRequests(queueRef.current.index === -1 ? undefined : pendingLoads());
+  }), [cancelRequests, pendingLoads]);
 
   // 앱 시작 시 저장된 오디오 품질·크로스페이드·볼륨 평준화·이퀄라이저·AirPlay 지연 설정을 재생 엔진에 한 번 맞춰 둔다.
   useEffect(() => {
@@ -234,19 +257,20 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
     [commitQueue],
   );
 
+  const reloadOnRollback = useRef<string | null>(null);
   const fetchSong = useCallback(
-    (videoId: string) => {
+    function fetchSong(videoId: string) {
       requestRef.current += 1;
       const request = requestRef.current;
       void (async () => {
         try {
-          const loaded = await api.song(videoId);
+          const loaded = await readPlaybackSong(videoId, () => request === requestRef.current && wantedRef.current === videoId);
+          if (loaded === undefined || request !== requestRef.current || wantedRef.current !== videoId) return;
           if (!loaded) throw new Error("YouTube에 없는 영상입니다.");
           const sortedLines = ensureSortedLines(loaded.lines);
           const next = sortedLines === loaded.lines ? loaded : { ...loaded, lines: sortedLines as LyricLine[] };
-          // 검색 결과 목록이 받아 둔 가사 유무가 낡지 않도록 알린다(가사를 저장하거나 지운 뒤 다시 받은 곡도 여기로 온다).
-          markLyricsPresence(videoId, next.lines.length > 0);
-          if (request === requestRef.current && wantedRef.current === videoId) display(next);
+          reloadOnRollback.current = null;
+          display(next);
         } catch (error) {
           console.warn("곡을 불러오지 못했습니다.", error);
           if (request !== requestRef.current || wantedRef.current !== videoId) return;
@@ -254,9 +278,14 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
           setSong((current) => (current?.videoId === videoId && current.artTrack === null ? { ...current, artTrack: false } : current));
           // 고른 곡을 받지 못했으면 지금 띄운 곡을 계속 재생하려는 곡으로 되돌린다. 재생목록의 지금 곡도 함께 되돌린다.
           const shown = shownRef.current;
+          if (shown !== videoId) showToast("곡을 불러올 수 없습니다.");
           wantedRef.current = shown;
+          if (shown && reloadOnRollback.current === shown) {
+            reloadOnRollback.current = null;
+            fetchSong(shown);
+          }
           const { tracks, index: failed } = queueRef.current;
-          const index = tracks.findIndex((track) => track.videoId === shown);
+          const index = tracks[failed]?.videoId === shown ? failed : tracks.findIndex((track) => track.videoId === shown);
           const snapshot = rollbackQueueRef.current;
           rollbackQueueRef.current = null;
           if (index !== -1) {
@@ -264,18 +293,17 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
             return;
           }
           if (shown !== null && snapshot) {
-            const restoredIndex = snapshot.queue.tracks.findIndex((track) => track.videoId === shown);
+            const restoredIndex = snapshot.queue.tracks[snapshot.queue.index]?.videoId === shown
+              ? snapshot.queue.index : snapshot.queue.tracks.findIndex((track) => track.videoId === shown);
             if (restoredIndex !== -1) {
-              generationRef.current += 1;
-              setMixing(false);
+              cancelRequests(snapshot.pending);
               repeatRef.current = snapshot.repeat;
               setRepeat(snapshot.repeat);
               commitQueue(restoredIndex === snapshot.queue.index ? snapshot.queue : { ...snapshot.queue, index: restoredIndex });
               return;
             }
           }
-          generationRef.current += 1;
-          setMixing(false);
+          cancelRequests();
           if (shown !== null) {
             shownRef.current = null;
             wantedRef.current = null;
@@ -285,7 +313,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
         }
       })();
     },
-    [display, commitQueue],
+    [display, commitQueue, cancelRequests],
   );
 
   /**
@@ -368,10 +396,15 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
     (next: Queue) => {
       const track = next.tracks[next.index];
       if (!track) return;
+      const previous = queueRef.current;
+      if (shownRef.current === track.videoId && switchesOccurrence(previous, next)) {
+        want(track.videoId);
+        void api.seek(0).catch(() => {});
+      }
       commitQueue(next);
       start(track.videoId, track.title === track.videoId ? undefined : track);
     },
-    [commitQueue, start],
+    [commitQueue, start, want],
   );
 
   /**
@@ -381,17 +414,16 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   const startNewQueue = useCallback(
     (tracks: readonly Track[], index: number) => {
       if (shownRef.current !== null && queueRef.current.index !== -1) {
-        rollbackQueueRef.current = { queue: queueRef.current, repeat: repeatRef.current };
+        rollbackQueueRef.current = { queue: queueRef.current, repeat: repeatRef.current, pending: pendingLoads() };
       } else {
         rollbackQueueRef.current = null;
       }
-      generationRef.current += 1;
-      setMixing(false);
+      cancelRequests();
       repeatRef.current = "off";
       setRepeat("off");
-      startQueue({ tracks, index, suggested: null });
+      startQueue({ tracks: queueEntries(tracks), index, suggested: null });
     },
-    [startQueue],
+    [cancelRequests, pendingLoads, startQueue],
   );
 
   /**
@@ -409,7 +441,6 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
 
   // 첫 렌더에서 동기 복원한 곡의 전체 메타데이터·가사를 마운트 직후 가져온다.
   useEffect(() => {
-    if (boot.playId !== null && boot.queue.index !== -1) storeQueue(boot.queue);
     if (boot.needsFetchId !== null && wantedRef.current === boot.needsFetchId) {
       fetchSong(boot.needsFetchId);
     }
@@ -419,46 +450,33 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
 
   const playInQueue = useCallback(
     (videoId: string, preview?: SongPreview) => {
+      collectionRequestRef.current += 1;
       commitQueue(withSelected(queueRef.current, trackOf(videoId, preview)));
       start(videoId, preview);
     },
     [commitQueue, start],
   );
 
-  const playTracks = useCallback(
-    (tracks: readonly Track[], startIndex: number, loadMore?: () => Promise<readonly Track[]>) => {
-      const first = tracks[startIndex];
-      if (!first) return;
-      const unique = uniqueTracks(tracks);
-      const uniqueIndex = unique.findIndex((track) => track.videoId === first.videoId);
-      if (uniqueIndex === -1) return;
-      startNewQueue(unique, uniqueIndex);
-      if (!loadMore) return;
-      const generation = generationRef.current;
-      setMixing(true);
-      const settle = (loaded: readonly Track[]) => {
-        if (generation !== generationRef.current) return;
-        setMixing(false);
-        if (loaded.length === 0) return;
-        const current = queueRef.current;
-        const currentTrack = current.tracks[current.index];
-        const merged = uniqueTracks(loaded);
-        const untouched =
-          current.tracks.length === unique.length &&
-          current.tracks.every((track, index) => track.videoId === unique[index]?.videoId);
-        if (untouched && currentTrack) {
-          const nextIndex = merged.findIndex((track) => track.videoId === currentTrack.videoId);
-          if (nextIndex !== -1) {
-            commitQueue({ ...current, tracks: merged, index: nextIndex, suggested: null });
-            return;
-          }
-        }
-        commitQueue(withAppended(current, merged));
-      };
-      loadMore().then(settle, () => settle(NO_TRACKS));
+  const playTracks = useCallback<NowPlayingApi["playTracks"]>(
+    (tracks, startIndex, source) => {
+      if (!tracks[startIndex]) return;
+      startNewQueue(tracks, startIndex);
+      if (source) loadQueue(source, startIndex);
     },
-    [startNewQueue, commitQueue],
+    [startNewQueue, loadQueue],
   );
+
+  const playCollection = useCallback<NowPlayingApi["playCollection"]>(async (kind, id, shuffle) => {
+    const generation = generationRef.current;
+    const request = ++collectionRequestRef.current;
+    const collection = await loadCollection(kind, id, shuffle);
+    if (!collection || generation !== generationRef.current || request !== collectionRequestRef.current) return;
+    if (!collection.tracks.length) {
+      showToast(collection.playlistProgress ? "곡을 불러오지 못했습니다. 다시 시도해 주세요." : "재생할 수 있는 곡이 없습니다.");
+      return;
+    }
+    playTracks(shuffle ? shuffled(collection.tracks) : collection.tracks, 0, collection.playlistProgress ? { kind, id, shuffle } : undefined);
+  }, [playTracks]);
 
   /**
    * 그 곡 하나로 새 목록을 시작하고, YouTube Music이 그 곡에 이어 주는 곡들(믹스)을 받는 대로 목록에 붙인다.
@@ -489,25 +507,37 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
     [startNewQueue, commitQueue],
   );
 
-  const queueLast = useCallback(
-    (tracks: readonly Track[]) => {
-      if (queueRef.current.index === -1) startNewQueue(uniqueTracks(tracks), 0);
-      else commitQueue(withAppended(queueRef.current, tracks));
+  const queueLast = useCallback<NowPlayingApi["queueLast"]>(
+    (tracks, source) => {
+      const next = withAppended(queueRef.current, tracks, true);
+      if (queueRef.current.index === -1 && next.index !== -1) startQueue(next);
+      else commitQueue(next);
+      if (source) loadQueue(source, undefined, !tracks.length);
     },
-    [startNewQueue, commitQueue],
+    [startQueue, commitQueue, loadQueue],
   );
 
+  // 빈 큐에 여러 앨범을 잇달아 추가해도 먼저 도착한 곡만 재생하고 다른 추가 요청은 유지한다.
+  useEffect(() => {
+    if (queue.index !== -1 && wantedRef.current === null && queue === queueRef.current) startQueue(queue);
+  }, [queue, startQueue]);
+
   const jumpTo = useCallback(
-    (videoId: string) => {
+    (videoId: string, index?: number) => {
       const queue = queueRef.current;
-      const at = queue.tracks.findIndex((track) => track.videoId === videoId);
+      if (index != null && queue.tracks[index]?.videoId !== videoId) return;
+      const at = index ?? queue.tracks.findIndex((track) => track.videoId === videoId);
       if (at === queue.index && at !== -1) {
+        collectionRequestRef.current += 1;
         setPlayRequest((count) => count + 1);
         return;
       }
       // 자동 재생 곡이면 그 곡까지를 목록으로 옮겨 온다.
       const next = at === -1 ? withUpcoming(queue, videoId) : { ...queue, index: at };
-      if (next !== queue) startQueue(next);
+      if (next !== queue) {
+        collectionRequestRef.current += 1;
+        startQueue(next);
+      }
     },
     [startQueue],
   );
@@ -516,11 +546,13 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   useEffect(() => api.onPlayerJumpTo(jumpTo), [jumpTo]);
 
   const skip = useCallback(
-    (step: 1 | -1) => {
+    (step: 1 | -1, automatic = false) => {
+      if (!automatic) collectionRequestRef.current += 1;
       const queue = queueRef.current;
       const { tracks, index } = queue;
       let next = index + step;
       if (next >= tracks.length) {
+        if (hasLoads()) return;
         // 맨 끝에서 다음: 자동 재생 곡이 있으면 그 첫 곡을 목록으로 옮겨 온다(반복을 끄고 자동 재생을 켰을 때만 쓴다).
         const [following] = repeatRef.current === "off" && upNextRef.current ? upcomingOf(queue) : NO_TRACKS;
         if (following) {
@@ -532,7 +564,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
       }
       if (next >= 0 && next !== index) startQueue({ ...queue, index: next });
     },
-    [startQueue],
+    [startQueue, hasLoads],
   );
 
   const editQueue = useCallback(
@@ -540,21 +572,30 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
     [commitQueue],
   );
 
+  const clearQueue = useCallback(() => {
+    cancelRequests();
+    commitQueue(withOnlyCurrent(queueRef.current));
+  }, [cancelRequests, commitQueue]);
+
   const cycleRepeat = useCallback(() => {
     repeatRef.current = NEXT_REPEAT[repeatRef.current];
     setRepeat(repeatRef.current);
   }, []);
 
   const reload = useCallback(
-    (videoId: string) => {
-      if (shownRef.current === videoId && wantedRef.current === videoId) fetchSong(videoId);
+    (target: string | readonly string[]) => {
+      const includes = (id: string) => typeof target === "string" ? target === id : target.includes(id);
+      const id = wantedRef.current;
+      const shown = shownRef.current;
+      if (shown && id !== shown && includes(shown)) reloadOnRollback.current = shown;
+      if (id && includes(id)) fetchSong(id);
     },
     [fetchSong],
   );
 
   const actions = useMemo<NowPlayingApi>(
-    () => ({ play, playInQueue, playTracks, startMix, queueNext, queueLast, jumpTo, skip, editQueue, cycleRepeat, reload }),
-    [play, playInQueue, playTracks, startMix, queueNext, queueLast, jumpTo, skip, editQueue, cycleRepeat, reload],
+    () => ({ play, playInQueue, playTracks, playCollection, startMix, queueNext, queueLast, retryQueue, watchPlaylist, jumpTo, skip, editQueue, clearQueue, cycleRepeat, reload }),
+    [play, playInQueue, playTracks, playCollection, startMix, queueNext, queueLast, retryQueue, watchPlaylist, jumpTo, skip, editQueue, clearQueue, cycleRepeat, reload],
   );
   const videoId = song?.videoId ?? null;
   // 자동 재생: 목록의 마지막 곡에 YouTube Music이 이어 주는 곡을 미리 받아 목록 뒤에 따로 둔다(lib/queue의 suggested). 현재 재생목록
@@ -562,14 +603,14 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   // 옮겨 가 줄어든 만큼은 남은 곡의 끝 곡에 이어 주는 곡으로 채워, 늘 UP_NEXT_TRACKS곡을 앞에 둔다(YouTube Music과 같다).
   // 마지막 곡이 바뀌면(곡을 붙이거나 빼거나 섞음) 그 곡에 이어 새로 받는다. 설정에서 끄거나 반복을 켜면 받지도 쓰지도 않는다.
   // 계정을 연결하지 않았으면 YouTube Music이 이어 줄 곡을 주지 않아 비어 있다.
-  const suggesting = upNext && repeat === "off";
+  const suggesting = upNext && repeat === "off" && !queueLoad;
   const { tracks: queueTracks, suggested: queueSuggested } = queue;
   const upcoming = useMemo(
     () => (suggesting ? upcomingOf({ tracks: queueTracks, index: 0, suggested: queueSuggested }) : NO_TRACKS),
     [suggesting, queueTracks, queueSuggested],
   );
-  const queueState = useMemo<QueueState>(() => ({ ...queue, repeat, upcoming }), [queue, repeat, upcoming]);
-  const ask = suggesting && !mixing ? askFor(queue, upcoming) : null;
+  const queueState = useMemo<QueueState>(() => ({ ...queue, repeat, upcoming, queueLoad }), [queue, repeat, upcoming, queueLoad]);
+  const ask = suggesting ? askFor(queue, upcoming) : null;
   const failed = ask !== null && suggestFailed?.from === ask.from && suggestFailed.shown === videoId;
   const askFrom = ask && !failed ? ask.from : null;
   const askExtend = ask?.extend === true;
@@ -608,6 +649,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
       if (videoId === null) return;
       // 뒤로·앞으로 가기로 다른 곡의 재생 화면 항목에 오면 그 곡을 튼다.
       if (wantedRef.current !== videoId) {
+        collectionRequestRef.current += 1;
         want(videoId);
         enter(videoId);
         fetchSong(videoId);
@@ -634,7 +676,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
       <QueueContext.Provider value={queueState}>
         <CoveredContext.Provider value={onPlayPath && song !== null}>{children}</CoveredContext.Provider>
         <LocationTracker onChange={onLocation} />
-        <NextTrackPreloader queue={queue} repeat={repeat} upNext={upNext} upcoming={upcoming} videoId={videoId} />
+        <NextTrackPreloader queue={queue} repeat={queueLoad && repeat === "all" ? "off" : repeat} upNext={suggesting} upcoming={upcoming} videoId={videoId} />
         {song ? (
           <PanelForPath
             song={song}

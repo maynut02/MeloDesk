@@ -7,9 +7,12 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const PREVIEW_LINES: usize = 4;
 pub const MAX_SHIFT_MS: i64 = 600_000;
+pub(crate) const MAX_MANUAL_CHARACTERS: usize = 200_000;
 const MAX_EXPANDED_LENGTH: usize = 1_000_000;
 const MAX_LYRIC_LINES: usize = 5_000;
 pub(crate) const MAX_LYRIC_MS: i64 = 24 * 60 * 60 * 1_000;
+// Unlike the manual LRC limit, this also applies to provider and backup timestamps.
+pub(crate) const MAX_SAFE_LYRIC_MS: i64 = (1_i64 << 53) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftError {
@@ -20,6 +23,10 @@ pub enum ShiftError {
 
 /// Zero-allocation scanner equivalent to `^\s*\[(\d+):(\d+(?:[.:]\d+)?)\]`.
 fn parse_time_tag(input: &str) -> Option<(i64, &str)> {
+    scan_time_tag(input).map(|(ms, rest)| (ms.min(MAX_LYRIC_MS), rest))
+}
+
+fn scan_time_tag(input: &str) -> Option<(i64, &str)> {
     let trimmed = input.trim_start();
     let rest = trimmed.strip_prefix('[')?;
     let bytes = rest.as_bytes();
@@ -81,13 +88,10 @@ fn parse_time_tag(input: &str) -> Option<(i64, &str)> {
         .saturating_mul(60_000)
         .saturating_add(secs.saturating_mul(1_000))
         .saturating_add(frac_ms);
-    let ms = i64::try_from(total_ms)
-        .unwrap_or(MAX_LYRIC_MS)
-        .min(MAX_LYRIC_MS);
-    Some((ms, &rest[i + 1..]))
+    Some((i64::try_from(total_ms).unwrap_or(i64::MAX), &rest[i + 1..]))
 }
 
-/// Zero-allocation matcher equivalent to `(?i)^\[[a-z]+:.*\]$` on single lines.
+/// Unknown tags such as [Chorus: All] are part of the lyrics.
 fn is_lrc_header(line: &str) -> bool {
     let Some(inner) = line
         .strip_prefix('[')
@@ -98,10 +102,20 @@ fn is_lrc_header(line: &str) -> bool {
     let Some((tag, _)) = inner.split_once(':') else {
         return false;
     };
-    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphabetic())
+    ["ti", "ar", "al", "au", "by", "offset", "re", "ve", "length", "la"]
+        .iter()
+        .any(|known| tag.eq_ignore_ascii_case(known))
 }
 
+const TOO_LONG: &str = "가사가 너무 깁니다. 일반 가사는 5,000줄, LRC는 번역과 간주를 포함해 시각 표기 5,000개까지 가능합니다.";
+const TXT_HEADER: &str = "[MeloDesk TXT v1]";
+
+#[cfg(test)]
 fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
+    try_parse_lrc(lrc, false).unwrap_or_default()
+}
+
+fn try_parse_lrc(lrc: &str, strict: bool) -> Result<Vec<LyricLine>, &'static str> {
     let mut entries: Vec<(i64, String)> = Vec::new();
     let mut times: Vec<i64> = Vec::with_capacity(4);
     let mut expanded: usize = 0;
@@ -109,23 +123,27 @@ fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     for raw in lrc.split('\n').map(|s| s.trim_end_matches('\r')) {
         times.clear();
         let mut rest = raw;
-        while let Some((ms, next)) = parse_time_tag(rest) {
+        while let Some((ms, next)) = scan_time_tag(rest) {
             if entries.len().saturating_add(times.len()) >= MAX_LYRIC_LINES {
-                return Vec::new();
+                return Err(TOO_LONG);
             }
-            times.push(ms);
+            if strict && ms > MAX_LYRIC_MS {
+                return Err("가사 시각은 24시간을 넘을 수 없습니다.");
+            }
+            times.push(ms.min(MAX_LYRIC_MS));
             rest = next;
         }
         if times.is_empty() {
             continue;
         }
         let trimmed = rest.trim();
+        let trimmed = trimmed.strip_prefix('\u{200b}')
+            .filter(|rest| rest.starts_with('\u{200b}') || parse_time_tag(rest).is_some())
+            .unwrap_or(trimmed);
         let entry_cost = trimmed.chars().count().max(1);
         expanded = expanded.saturating_add(times.len().saturating_mul(entry_cost));
-        if expanded > MAX_EXPANDED_LENGTH
-            || entries.len().saturating_add(times.len()) > MAX_LYRIC_LINES
-        {
-            return Vec::new();
+        if expanded > MAX_EXPANDED_LENGTH {
+            return Err(TOO_LONG);
         }
         if times.len() == 1 {
             entries.push((times[0], trimmed.to_string()));
@@ -152,10 +170,13 @@ fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             }
         } else if lines.last().is_some_and(|prev| prev.start_ms == ms) {
             if let Some(prev) = lines.last_mut() {
-                prev.translation = Some(match prev.translation.take() {
-                    Some(existing) => format!("{existing} / {text}"),
-                    None => text,
-                });
+                match prev.translation.as_mut() {
+                    Some(existing) => {
+                        existing.push_str(" / ");
+                        existing.push_str(&text);
+                    }
+                    None => prev.translation = Some(text),
+                }
             }
         } else {
             lines.push(LyricLine {
@@ -167,26 +188,46 @@ fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             });
         }
     }
-    lines
+    Ok(lines)
 }
 
 pub fn unsynced_lines(text: &str) -> Vec<LyricLine> {
+    parse_plain(text, false, false).unwrap_or_default()
+}
+
+fn parse_plain(text: &str, marked: bool, strict: bool) -> Result<Vec<LyricLine>, &'static str> {
     let mut lines: Vec<LyricLine> = Vec::new();
     let mut gap = false;
     let mut expanded: usize = 0;
 
-    for raw in text.split('\n').map(|s| s.trim_end_matches('\r')) {
+    for raw in text.lines().skip(usize::from(marked)) {
         let mut rest = raw;
-        while let Some((_, next)) = parse_time_tag(rest) {
-            rest = next;
+        if !marked {
+            while let Some((_, next)) = parse_time_tag(rest) {
+                rest = next;
+            }
         }
         let trimmed = rest.trim();
         if trimmed.is_empty() {
             gap = true;
-        } else if !is_lrc_header(trimmed) {
+        } else if marked || !is_lrc_header(trimmed) {
+            let trimmed = if marked {
+                if let Some(translation) = trimmed.strip_prefix("↳ ") {
+                    let line = lines.last_mut().filter(|line| !gap && line.translation.is_none())
+                        .ok_or("번역은 원문 바로 아래에 한 줄만 입력해 주세요.")?;
+                    line.translation = Some(translation.trim().to_owned());
+                    continue;
+                }
+                trimmed.strip_prefix('\\').unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
             let line_chars = trimmed.chars().count().max(1);
             let next_expanded = expanded.saturating_add(line_chars);
             if lines.len() >= MAX_LYRIC_LINES || next_expanded > MAX_EXPANDED_LENGTH {
+                if strict {
+                    return Err(TOO_LONG);
+                }
                 break;
             }
             expanded = next_expanded;
@@ -204,11 +245,30 @@ pub fn unsynced_lines(text: &str) -> Vec<LyricLine> {
             gap = false;
         }
     }
-    lines
+    Ok(lines)
+}
+
+pub fn parse_manual_lyrics(text: &str) -> Result<Lyrics, &'static str> {
+    if text.len() > MAX_MANUAL_CHARACTERS && text.chars().nth(MAX_MANUAL_CHARACTERS).is_some() {
+        return Err("가사는 20만 자까지 입력할 수 있습니다.");
+    }
+    if text.contains('\0') {
+        return Err("올바른 가사 파일이 아닙니다.");
+    }
+    let marked = text.lines().next() == Some(TXT_HEADER);
+    let timed = if marked { Vec::new() } else { try_parse_lrc(text, true)? };
+    let synced = !timed.is_empty();
+    let lines = if synced { timed } else { parse_plain(text, marked, true)? };
+    if lines.is_empty() {
+        return Err("가사를 찾을 수 없습니다.");
+    }
+    Ok(Lyrics { synced, lines })
 }
 
 pub fn read_lyrics_text(lrc: &str, plain: &str) -> Lyrics {
-    let timed = parse_lrc(lrc);
+    let Ok(timed) = try_parse_lrc(lrc, false) else {
+        return Lyrics { synced: false, lines: Vec::new() };
+    };
     if !timed.is_empty() {
         Lyrics {
             synced: true,
@@ -466,11 +526,14 @@ fn match_key(text: &str) -> String {
     }
 }
 
-pub fn carry_translations(from: &[LyricLine], to: Vec<LyricLine>) -> (Vec<LyricLine>, usize) {
+pub fn carry_translations(
+    from: &[LyricLine],
+    mut to: Vec<LyricLine>,
+) -> Result<(Vec<LyricLine>, usize), &'static str> {
     let from_has = from.iter().any(|l| l.translation.as_deref().is_some_and(|t| !t.is_empty()));
     let to_has = to.iter().any(|l| l.translation.as_deref().is_some_and(|t| !t.is_empty()));
     if !from_has || to_has {
-        return (to, 0);
+        return Ok((to, 0));
     }
 
     let mut known: HashMap<String, (usize, Vec<Option<&str>>)> =
@@ -484,29 +547,26 @@ pub fn carry_translations(from: &[LyricLine], to: Vec<LyricLine>) -> (Vec<LyricL
             .push(line.translation.as_deref());
     }
 
-    let mut carried = 0usize;
-    let lines = to
-        .into_iter()
-        .map(|mut line| {
-            let key = match_key(&line.text);
-            if let Some((seen_count, found)) = known.get_mut(&key) {
-                let at = *seen_count;
-                *seen_count += 1;
-                let translation = if at < found.len() {
-                    found[at]
-                } else {
-                    found.iter().rev().find_map(|t| *t)
-                };
-                if let Some(t) = translation.filter(|s| !s.is_empty()) {
-                    carried += 1;
-                    line.translation = Some(t.to_string());
-                }
-            }
-            line
-        })
-        .collect();
-
-    (lines, carried)
+    // A single long translation can match thousands of repeated choruses.
+    // Charge each copy before allocating it, not after serialization.
+    let mut remaining = MAX_EXPANDED_LENGTH;
+    let mut carried = 0;
+    for line in &mut to {
+        let Some((seen, found)) = known.get_mut(&match_key(&line.text)) else {
+            continue;
+        };
+        let translation = found.get(*seen).copied().unwrap_or_else(|| {
+            found.iter().rev().find_map(|t| t.filter(|s| !s.is_empty()))
+        });
+        *seen += 1;
+        if let Some(t) = translation.filter(|s| !s.is_empty()) {
+            remaining = remaining.checked_sub(t.chars().count())
+                .ok_or("기존 번역을 옮기면 번역이 100만 자를 넘습니다. 가사를 확인해 주세요.")?;
+            carried += 1;
+            line.translation = Some(t.to_owned());
+        }
+    }
+    Ok((to, carried))
 }
 
 pub fn try_shift_lyrics_in_place(lines: &mut [LyricLine], delta_ms: i64) -> Result<(), ShiftError> {
@@ -518,16 +578,16 @@ pub fn try_shift_lyrics_in_place(lines: &mut [LyricLine], delta_ms: i64) -> Resu
     } else {
         ShiftError::Overflow
     };
-    // Validate every line before mutating so overflow or negative timestamps never leave partial shifts.
+    // Validate the entire shift before mutating. Both timestamps must still
+    // round-trip through the WebView and the backup reader without precision loss.
     for line in lines.iter() {
-        let next_start = line.start_ms.checked_add(delta_ms).ok_or(overflow_err)?;
-        if next_start < 0 {
-            return Err(ShiftError::Early);
-        }
-        if let Some(end) = line.end_ms {
-            let next_end = end.checked_add(delta_ms).ok_or(overflow_err)?;
-            if next_end < 0 {
+        for ms in std::iter::once(line.start_ms).chain(line.end_ms) {
+            let next = ms.checked_add(delta_ms).ok_or(overflow_err)?;
+            if next < 0 {
                 return Err(ShiftError::Early);
+            }
+            if next > MAX_SAFE_LYRIC_MS {
+                return Err(ShiftError::Overflow);
             }
         }
     }
@@ -591,9 +651,10 @@ mod tests {
 
     #[test]
     fn parses_unsynced_with_stanzas() {
-        let input = "\n[ti:Title]\nLine 1\nLine 2\n\nLine 3\n";
+        let input = "\n[ti:Title]\n[Chorus: All]\nLine 2\n\nLine 3\n";
         let lines = unsynced_lines(input);
         assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "[Chorus: All]");
         assert_eq!(lines[0].stanza, None);
         assert_eq!(lines[1].stanza, None);
         assert_eq!(lines[2].stanza, Some(true));
@@ -610,7 +671,7 @@ mod tests {
             LyricLine { start_ms: 2500, end_ms: None, text: "hello world".into(), translation: None, stanza: None },
             LyricLine { start_ms: 3500, end_ms: None, text: "HELLO WORLD".into(), translation: None, stanza: None },
         ];
-        let (out, carried) = carry_translations(&from, to);
+        let (out, carried) = carry_translations(&from, to).unwrap();
         assert_eq!(carried, 2);
         assert_eq!(out[0].translation.as_deref(), Some("안녕"));
         assert_eq!(out[1].translation, None);
@@ -625,6 +686,25 @@ mod tests {
         assert!(shift_lyrics_in_place(&mut lines, -500));
         assert_eq!(lines[0].start_ms, 0);
         assert_eq!(lines[0].end_ms, Some(1000));
+    }
+
+    #[test]
+    fn shifts_allow_the_exact_js_limit_but_never_cross_it() {
+        let mut lines = unsynced_lines("first\nlast");
+        lines[1].start_ms = MAX_SAFE_LYRIC_MS - 200;
+        lines[1].end_ms = Some(MAX_SAFE_LYRIC_MS - 100);
+        let original = lines.clone();
+        try_shift_lyrics_in_place(&mut lines, 100).unwrap();
+        assert_eq!(lines[1].end_ms, Some(9_007_199_254_740_991));
+        assert_eq!(try_shift_lyrics_in_place(&mut lines, 1), Err(ShiftError::Overflow));
+        try_shift_lyrics_in_place(&mut lines, -100).unwrap();
+        assert_eq!(lines, original);
+
+        lines[1].end_ms = None;
+        try_shift_lyrics_in_place(&mut lines, 200).unwrap();
+        let at_limit = lines.clone();
+        assert_eq!(try_shift_lyrics_in_place(&mut lines, 1), Err(ShiftError::Overflow));
+        assert_eq!(lines, at_limit);
     }
 
     #[test]
@@ -663,6 +743,70 @@ mod tests {
 
         assert!(!shift_lyrics_in_place(&mut end_overflow, i64::MIN));
         assert_eq!(end_overflow[0].start_ms, 1_000);
+    }
+
+    #[test]
+    fn timestamp_overflow_does_not_become_plain_text() {
+        let input = (0..2501)
+            .map(|i| format!("[00:{i}]A\n[00:{i}]가\n"))
+            .collect::<String>();
+        let parsed = read_lyrics_text(&input, &input);
+        assert!(parsed.lines.is_empty(), "too many timestamps must not silently discard sync");
+        assert!(parse_manual_lyrics(&input).is_err());
+        assert!(parse_manual_lyrics("[1440:00.001]outside").is_err());
+        assert_eq!(parse_manual_lyrics("[1440:00]limit").unwrap().lines[0].start_ms, MAX_LYRIC_MS);
+        assert!(parse_manual_lyrics(&"A\n".repeat(5001)).is_err());
+        assert_eq!(parse_manual_lyrics(&"A\n".repeat(5000)).unwrap().lines.len(), 5000);
+    }
+
+    #[test]
+    fn manual_lyrics_accept_exact_tag_and_character_limits() {
+        let mut input = (0..2500)
+            .map(|i| format!("[00:{i}]A\n[00:{i}]가\n"))
+            .collect::<String>();
+        let parsed = parse_manual_lyrics(&input).unwrap();
+        assert_eq!(parsed.lines.len(), 2500);
+        assert_eq!(parsed.lines[2499].translation.as_deref(), Some("가"));
+        input.push_str("[42:00.001]\n");
+        assert_eq!(parse_manual_lyrics(&input).unwrap_err(), TOO_LONG);
+
+        let mut text = "𐐀".repeat(MAX_MANUAL_CHARACTERS);
+        assert!(parse_manual_lyrics(&text).is_ok());
+        text.push('가');
+        assert!(parse_manual_lyrics(&text).is_err());
+    }
+
+    #[test]
+    fn high_precision_tags_do_not_merge_or_steal_the_previous_end() {
+        let lyrics = parse_manual_lyrics(
+            "[00:59.999]A\n[00:59.999]번역\n[01:00.00]\n[00:59.9995]B\n\
+             [01:00.001]\u{200b}\u{200b}[00:02]literal\n[1439:59.9995]",
+        )
+        .unwrap();
+        assert_eq!(lyrics.lines.len(), 3);
+        assert_eq!(lyrics.lines[0].start_ms, 59_999);
+        assert_eq!(lyrics.lines[0].end_ms, Some(60_000));
+        assert_eq!(lyrics.lines[0].translation.as_deref(), Some("번역"));
+        assert_eq!(lyrics.lines[1].start_ms, 60_000);
+        assert_eq!(lyrics.lines[1].end_ms, None);
+        assert_eq!(lyrics.lines[2].start_ms, 60_001);
+        assert_eq!(lyrics.lines[2].text, "\u{200b}[00:02]literal");
+        assert_eq!(lyrics.lines[2].end_ms, Some(MAX_LYRIC_MS));
+        assert!(parse_manual_lyrics("[1440:00.0005]bad").is_err());
+    }
+
+    #[test]
+    fn translated_txt_preserves_sections_and_literal_tags() {
+        let lyrics = parse_manual_lyrics("[MeloDesk TXT v1]\nFirst\n↳ 첫 줄\n\n\\↳ Second\n[00:01]Literal\n↳ 셋째\n").unwrap();
+        assert!(!lyrics.synced);
+        assert_eq!(lyrics.lines.len(), 3);
+        assert_eq!(lyrics.lines[0].translation.as_deref(), Some("첫 줄"));
+        assert_eq!(lyrics.lines[1].text, "↳ Second");
+        assert_eq!(lyrics.lines[1].stanza, Some(true));
+        assert_eq!(lyrics.lines[2].text, "[00:01]Literal");
+        assert_eq!(lyrics.lines[2].translation.as_deref(), Some("셋째"));
+        assert!(parse_manual_lyrics("[MeloDesk TXT v1]\n↳ orphan").is_err());
+        assert_eq!(parse_manual_lyrics("↳ ordinary").unwrap().lines[0].text, "↳ ordinary");
     }
 
     #[test]
@@ -834,9 +978,10 @@ mod tests {
             assert_eq!(parse_time_tag(case), expected, "mismatch for {case:?}");
         }
 
-        let header_re = Regex::new(r"(?i)^\[[a-z]+:.*\]$").unwrap();
+        let header_re = Regex::new(r"(?i)^\[(ti|ar|al|au|by|offset|re|ve|length|la):.*\]$").unwrap();
         for case in [
             "[ar:Artist]",
+            "[Chorus: All]",
             "[TI:Title]",
             "[al:]",
             "[:empty]",

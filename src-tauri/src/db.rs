@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 use std::sync::Mutex;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const VIDEO_ID_CHECK: &str = "check (length(video_id) = 11 and video_id not glob '*[^A-Za-z0-9_-]*')";
 
@@ -180,7 +180,29 @@ impl Database {
         backfill_history_summaries(conn)?;
 
         conn.execute_batch(INDEXES_SQL)?;
-        conn.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};"))?;
+
+        // Backups preserve updated_at, and several writes can share one millisecond.
+        // Keep an independent revision even after deletion so an old "absent"
+        // snapshot cannot recreate lyrics after an intervening save and delete.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "create table if not exists lyrics_versions (
+                version integer primary key autoincrement,
+                video_id text not null unique
+             ) strict;
+             insert or ignore into lyrics_versions(video_id) select video_id from lyrics;",
+        )?;
+        for (operation, row) in [("insert", "new"), ("update", "new"), ("delete", "old")] {
+            tx.execute_batch(&format!(
+                "create trigger if not exists lyrics_version_{operation} after {operation} on lyrics
+                 begin
+                   insert into lyrics_versions(video_id) values ({row}.video_id)
+                   on conflict(video_id) do update set version = excluded.version;
+                 end;"
+            ))?;
+        }
+        tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};"))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -336,6 +358,26 @@ mod tests {
             .query_row("select seq from sqlite_sequence where name = 'lyrics_history'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(seq, 1);
+    }
+
+    #[test]
+    fn v4_migration_versions_existing_lyrics_and_preserves_tombstones_on_reinit() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&lyrics_table_sql("lyrics")).unwrap();
+        conn.execute_batch(
+            r#"pragma user_version = 4;
+               insert into lyrics values ('abcdefghijk', 'manual', null,
+                 '[{"startMs":0,"text":"before"}]', 0, 'old', 'old');"#,
+        ).unwrap();
+        Database::init(&mut conn).unwrap();
+        let version = crate::lyrics_store::lyrics_version(&conn, "abcdefghijk").unwrap();
+        assert_ne!(version, 0);
+        conn.execute("delete from lyrics where video_id = 'abcdefghijk'", []).unwrap();
+        let deleted = crate::lyrics_store::lyrics_version(&conn, "abcdefghijk").unwrap();
+        assert_ne!(version, deleted);
+        Database::init(&mut conn).unwrap();
+        assert_eq!(crate::lyrics_store::lyrics_version(&conn, "abcdefghijk").unwrap(), deleted);
+        assert_ne!(deleted, 0);
     }
 
     #[test]

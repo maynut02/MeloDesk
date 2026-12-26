@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { api } from "@/lib/api";
+import { RenderBoundary } from "@/components/RenderBoundary";
 
 /**
  * 화면 주소와 페이지 전환. 문서를 새로 불러오지 않고 기록(History API)만 고쳐 주소를 바꾼다.
@@ -297,7 +298,9 @@ export function PageOutlet({ render }: { render: (url: URL) => ReactNode }) {
   }
   return pages.map((page) => (
     <Activity key={page.pageKey} mode={page === current ? "visible" : "hidden"}>
-      <PageView page={page.page} render={render} />
+      <RenderBoundary scope="page" key={page.page}>
+        <PageView page={page.page} render={render} />
+      </RenderBoundary>
     </Activity>
   ));
 }

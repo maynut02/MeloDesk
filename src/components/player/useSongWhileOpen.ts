@@ -25,13 +25,13 @@ export function useDialogMounted(open: boolean): boolean {
 /**
  * 창이 다루는 곡. 여는 순간의 곡을 붙들고, 열려 있는 동안 다음 곡으로 넘어가도(현재 재생목록) 바꾸지 않는다.
  * 가사·번역을 고치는 사이 곡이 넘어가면 고치던 것이 다음 곡에 저장되거나, 줄 수가 다른 곡에 맞추다 화면이 깨지기 때문이다.
- * 같은 곡의 새 데이터(가사를 다시 받음)는 따라간다. 닫힌 뒤에도 다시 열 때까지 그 곡을 둔다(창의 내용은 닫힌 뒤에도 남아 있다).
+ * 같은 곡을 다시 읽어도 편집 중인 가사와 버전을 함께 유지한다. 새 버전은 창을 다시 열 때만 받는다.
  */
 export function useSongWhileOpen(song: Song, open: boolean): Song {
   const [held, setHeld] = useState(song);
   const [wasOpen, setWasOpen] = useState(open);
   if (open !== wasOpen) setWasOpen(open);
-  const next = (open && !wasOpen) || held.videoId === song.videoId ? song : held;
+  const next = open && !wasOpen ? song : held;
   if (next !== held) setHeld(next);
   return next;
 }

@@ -18,6 +18,7 @@ import { PlayingBars } from "@/components/player/PlayingBars";
 import { usePlayingState, useQueue } from "@/components/player/nowPlayingContext";
 import type { MenuOrigin } from "@/components/topbar/floatingPlace";
 import { prefersReducedMotion } from "@/lib/motion";
+import { queueEntryId } from "@/lib/queue";
 import { trackMeta, type RankTrend, type Track } from "@/lib/song";
 import {
   computeVirtualWindowFromMetrics,
@@ -112,15 +113,18 @@ const TrackListInner = memo(function TrackListInner({
   const listRef = useRef<HTMLOListElement>(null);
   const shouldVirtualize = tracks.length > VIRTUAL_THRESHOLD;
 
-  // 같은 곡(videoId)이 한 플레이리스트에 여러 번 담겨도 React 키 충돌이 나지 않도록 등장 횟수를 붙인다.
-  const rowKeys = useMemo(() => {
+  // 같은 영상의 각 줄을 구분한다. 항목 ID가 없는 목록만 등장 순서를 쓴다.
+  const { rowKeys, repeated } = useMemo(() => {
     const counts = new Map<string, number>();
-    return tracks.map((track) => {
+    const repeated = new Set<string>();
+    const rowKeys = tracks.map((track) => {
       const occ = counts.get(track.videoId) ?? 0;
+      if (occ > 0) repeated.add(track.videoId);
       counts.set(track.videoId, occ + 1);
-      return `${track.videoId}:${occ}`;
+      return compact ? `queue:${queueEntryId(track)}` : track.setVideoId ?? `${track.videoId}:${occ}`;
     });
-  }, [tracks]);
+    return { rowKeys, repeated };
+  }, [tracks, compact]);
 
   const [stride, setStride] = useState(() => estimateRowStride(compact));
   const [win, setWin] = useState<VirtualWindow>(() => initialWindowFor(tracks.length, activeQueueIndex));
@@ -366,12 +370,14 @@ const TrackListInner = memo(function TrackListInner({
   const renderRow = (index: number) => {
     const track = tracks[index];
     const rowKey = rowKeys[index];
+    const TrackRow = !compact && repeated.has(track.videoId) ? RepeatedRow : Row;
     return (
-      <Row
+      <TrackRow
         key={rowKey}
         rowKey={rowKey}
         track={track}
         index={index}
+        inactive={activeQueueIndex >= 0 && activeQueueIndex !== index}
         totalCount={shouldVirtualize ? count : undefined}
         rank={numbered ? (track.rank ?? index + 1) : undefined}
         rankTrend={numbered ? track.rankTrend : undefined}
@@ -426,6 +432,7 @@ type RowProps = {
   rowKey: string;
   track: Track;
   index: number;
+  inactive: boolean;
   totalCount: number | undefined;
   /** 차트 순위 번호(1부터 시작). 지정할 때만 썸네일 왼쪽에 표시한다. */
   rank: number | undefined;
@@ -443,6 +450,15 @@ type RowProps = {
   /** 지금 이 목록의 줄을 끌고 있는지 */
   isDragging: () => boolean;
 };
+
+// 같은 곡이 여러 줄인 경우에만 재생목록의 위치를 확인한다.
+const RepeatedRow = memo(function RepeatedRow(props: RowProps) {
+  const queue = useQueue();
+  const active = queue.tracks[queue.index];
+  const inactive = active?.videoId === props.track.videoId && (active.setVideoId && props.track.setVideoId
+    ? active.setVideoId !== props.track.setVideoId : queue.index !== props.index);
+  return <Row {...props} inactive={inactive} />;
+});
 
 /** 차트 순위 변동 표시: 상승(▲), 하락(▼), 유지(•). 셋 다 8×6 격자로 맞춰 줄마다 순위 숫자 기준선이 같다. */
 function RankTrendMark({ trend }: { trend: RankTrend }) {
@@ -464,6 +480,7 @@ const Row = memo(function Row({
   rowKey,
   track,
   index,
+  inactive,
   totalCount,
   rank,
   rankTrend,
@@ -475,7 +492,8 @@ const Row = memo(function Row({
   onMenu,
   isDragging,
 }: RowProps) {
-  const playing = usePlayingState(track.videoId);
+  const state = usePlayingState(track.videoId);
+  const playing = inactive ? null : state;
   const flow = useRowFlow();
   return (
     <li
@@ -539,8 +557,8 @@ const Row = memo(function Row({
   );
 });
 
-/** 끄는 중인 줄: from번째 줄(videoId)이 to번째 자리에 놓일 예정. 지나친 줄들은 span만큼 비켜난다. 끄는 줄 자체의 translate3d는 DOM에 직접 적용해 120Hz 재렌더를 피한다. */
-type Drag = { videoId: string; from: number; to: number; span: number };
+/** 끄는 중인 줄: from번째 줄(rowKey)이 to번째 자리에 놓일 예정. 지나친 줄들은 span만큼 비켜난다. 끄는 줄 자체의 translate3d는 DOM에 직접 적용해 120Hz 재렌더를 피한다. */
+type Drag = { rowKey: string; from: number; to: number; span: number };
 
 type FlipSnapshot = {
   relTops: Map<string, number>;
@@ -551,7 +569,6 @@ type FlipSnapshot = {
 type Pending = {
   pointerId: number;
   index: number;
-  videoId: string;
   rowKey: string;
   row: HTMLLIElement;
   startX: number;
@@ -567,7 +584,6 @@ type DragGeometry =
 type DragSession = {
   pointerId: number;
   /** 끄는 곡. 끄는 사이 목록이 바뀌어 그 자리에 다른 곡이 왔는지 본다. */
-  videoId: string;
   rowKey: string;
   row: HTMLLIElement;
   from: number;
@@ -658,7 +674,7 @@ function useReorder(
 ) {
   const [dragState, setDrag] = useState<Drag | null>(null);
   // 끄는 사이 목록이 바뀌어(다른 탭에서 고침) 그 자리에 다른 곡이 왔으면 끌기를 없던 일로 한다.
-  const drag = dragState !== null && tracks[dragState.from]?.videoId === dragState.videoId ? dragState : null;
+  const drag = dragState !== null && rowKeys[dragState.from] === dragState.rowKey ? dragState : null;
   const pendingRef = useRef<Pending | null>(null);
   const sessionRef = useRef<DragSession | null>(null);
   const pendingFlipRef = useRef<FlipSnapshot | null>(null);
@@ -672,12 +688,13 @@ function useReorder(
     onMoveRef.current = onMove;
     virtualizedRef.current = virtualized;
     const session = sessionRef.current;
-    if (session && tracks[session.from]?.videoId !== session.videoId) {
+    if (session && rowKeys[session.from] !== session.rowKey) {
       cancelAnimationFrame(session.frame);
       session.row.style.transform = "";
       sessionRef.current = null;
+      setDrag(null);
     }
-  });
+  }, [tracks, rowKeys, onMove, virtualized]);
   /** 끌기를 끝낸 뒤 이 시각까지 따라오는 클릭(줄 재생)을 한 번 무시한다. 터치는 놓은 뒤 클릭이 조금 늦게 올 수 있다. */
   const suppressClickUntilRef = useRef(0);
   // 끄는 도중 목록이 사라지거나 숨겨지면 놓는 신호를 받지 못한다. 가장자리 스크롤을 멈추고 끌기를 거둔다.
@@ -780,7 +797,7 @@ function useReorder(
       const to = targetOf(session, offset);
       if (session.lastTo !== to) {
         session.lastTo = to;
-        setDrag({ videoId: session.videoId, from: session.from, to, span: session.span });
+        setDrag({ rowKey: session.rowKey, from: session.from, to, span: session.span });
       }
     };
 
@@ -824,7 +841,7 @@ function useReorder(
       const { row, index } = pending;
       if (!list) return;
       // 길게 누르기를 기다리는 사이 목록이 바뀌어 그 줄이 사라졌으면 그만둔다.
-      if (row.parentElement !== list || tracksRef.current[index]?.videoId !== pending.videoId) return;
+      if (row.parentElement !== list || rowKeysRef.current[index] !== pending.rowKey) return;
       const margins = getComputedStyle(row);
       const span = row.offsetHeight + parseFloat(margins.marginTop) + parseFloat(margins.marginBottom);
       if (!(span > 0)) return;
@@ -847,7 +864,6 @@ function useReorder(
       }
       const session: DragSession = {
         pointerId: pending.pointerId,
-        videoId: pending.videoId,
         rowKey: pending.rowKey,
         row,
         from: index,
@@ -885,7 +901,7 @@ function useReorder(
       session.row.style.transform = "";
       setDrag(null);
       suppressClickUntilRef.current = performance.now() + CLICK_AFTER_DRAG_MS;
-      if (commit && to !== session.from && tracksRef.current[session.from]?.videoId === session.videoId) {
+      if (commit && to !== session.from && rowKeysRef.current[session.from] === session.rowKey) {
         onMoveRef.current?.(session.from, to);
       }
     };
@@ -909,7 +925,7 @@ function useReorder(
         if (!track) return;
         const unfinished = sessionRef.current;
         if (unfinished) {
-          if (currentTracks[unfinished.from]?.videoId === unfinished.videoId) return;
+          if (rowKeysRef.current[unfinished.from] === unfinished.rowKey) return;
           // 끌던 줄이 목록에서 사라져(다른 탭에서 뺌) 놓는 신호를 받지 못한 끌기다. 치우고 새로 시작한다.
           cancelAnimationFrame(unfinished.frame);
           unfinished.row.style.transform = "";
@@ -918,7 +934,6 @@ function useReorder(
         const pending: Pending = {
           pointerId: event.pointerId,
           index,
-          videoId: track.videoId,
           rowKey: node.dataset.rowKey ?? rowKeysRef.current[index] ?? `${track.videoId}:0`,
           row: node,
           startX: event.clientX,

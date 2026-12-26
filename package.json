@@ -1,6 +1,6 @@
 {
   "name": "melodesk",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "private": true,
   "description": "MeloDesk — YouTube Music을 가사·번역·AirPlay 2와 함께 감상하는 경량 Windows 데스크톱 플레이어 (Tauri v2 + Native Rust Audio)",
   "author": "MayNut",
@@ -16,10 +16,12 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "design": "tsc -p docs/design-system && node docs/design-system/build.mjs",
     "build": "npm run typecheck && vite build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint",
     "test": "node scripts/run-ts-tests.mjs",
+    "test:e2e": "node scripts/run-playback-e2e.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",

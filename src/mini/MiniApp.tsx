@@ -15,12 +15,10 @@ import {
   DiscIcon,
   ExitMiniPlayerIcon,
   NextIcon,
-  PauseIcon,
-  PlayIcon,
   PreviousIcon,
   QueueIcon,
 } from "@/components/icons";
-import { IconSwap } from "@/components/IconSwap";
+import { PlaybackButton } from "@/components/player/PlaybackButton";
 import {
   MiniNowLine,
   MiniPillProgress,
@@ -84,8 +82,8 @@ export function canCommitMiniBackdrop(phase: MiniRevealPhase, exiting: boolean):
  */
 export function MiniApp() {
   const { track, title, artist, lines, alone, hasNext, player, previous, next, exitMini, refresh } =
-    useMiniPlayerState();
-  const { playing, advancing, clockVersion, volume, muted, readMs, togglePlay, seek, toggleMute } = player;
+    useMiniPlayerState("player");
+  const { advancing, clockVersion, volume, muted, readMs, togglePlay, seek, toggleMute } = player;
   const clock = usePlaybackClock(readMs, advancing && track !== null, clockVersion);
   const colors = useAlbumColors(track?.videoId ?? "");
 
@@ -471,7 +469,7 @@ export function MiniApp() {
       }
       const { hasTrack: activeTrack, alone: isAlone, hasNext: canNext } = navStateRef.current;
       if (!activeTrack) return;
-      if (event.target instanceof HTMLInputElement) return;
+      if (event.target instanceof HTMLInputElement || (event.code === "Space" && event.target instanceof HTMLButtonElement)) return;
       if (!event.ctrlKey && !event.altKey && !event.metaKey) {
         if (event.code === "Space") {
           event.preventDefault();
@@ -657,7 +655,7 @@ export function MiniApp() {
           )}
 
           {track ? (
-            <MiniNowLine title={title} artist={artist} lines={lines} clock={clock} />
+            <MiniNowLine title={title} artist={artist} lines={lines} clock={clock} error={player.error} />
           ) : (
             <span className={pillStyles.text}>
               <span className={pillStyles.primary}>재생 중인 곡이 없습니다</span>
@@ -689,14 +687,7 @@ export function MiniApp() {
                 >
                   <PreviousIcon />
                 </button>
-                <button
-                  type="button"
-                  className={`${button.icon} ${pillStyles.button} ${pillStyles.play}`}
-                  aria-label={playing ? "일시정지" : "재생"}
-                  onClick={togglePlay}
-                >
-                  <IconSwap active={playing} on={<PauseIcon />} off={<PlayIcon />} />
-                </button>
+                <PlaybackButton player={player} className={`${pillStyles.button} ${pillStyles.play}`} nativeTooltip />
                 <button
                   type="button"
                   className={`${button.icon} ${pillStyles.button} ${pillStyles.next}`}

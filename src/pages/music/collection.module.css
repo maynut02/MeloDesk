@@ -60,6 +60,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+.moreFooter {
+  color: var(--fg-muted);
+  font-size: 0.875rem;
+  display: flex;
+  justify-content: center;
+  padding: 1rem 0;
+}
+
 /* 버튼 묶음(ButtonGroup.module.css). 줄바꿈하지 않는다. */
 .actions {
   display: flex;

@@ -50,7 +50,7 @@ const SPEECH_DESCRIPTIONS: Record<SpeechLevel, string> = {
 function formatQualitySubtitle(options: AiTranslationOptions): string {
   const styleLabel = options.style === "natural" ? "의역" : "충실";
   const speechLabel = options.speechLevel === "auto" ? "자동" : options.speechLevel === "casual" ? "반말" : "해요체";
-  return options.polish ? `${styleLabel} · ${speechLabel} · 2단계` : `${styleLabel} · ${speechLabel}`;
+  return options.polish ? `${styleLabel}, ${speechLabel}, 2단계` : `${styleLabel}, ${speechLabel}`;
 }
 
 type ProviderDraft = {
@@ -336,7 +336,7 @@ function AiSettingsEditor({ onSaved }: { onSaved: () => void }) {
           ...prev,
           [activeProvider]: {
             ok: true,
-            message: result.modelCount > 0 ? `연결됨 · 모델 ${result.modelCount}개` : "연결됨",
+            message: result.modelCount > 0 ? `연결됨, 모델 ${result.modelCount}개` : "연결됨",
           },
         }));
       }

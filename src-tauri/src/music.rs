@@ -3,13 +3,13 @@ use crate::error::{AppError, AppResult, BAD_REQUEST};
 use crate::innertube::{
     browse_page_type, continuation_token_from_items, find_all, find_first, find_first_matching,
     is_innertube_noise_key, parse_duration_seconds, renderer_continuation, runs_text,
-    runs_text_cow, subtitle_text, ClientKind, InnerTube,
+    runs_text_cow, subtitle_text, ClientKind, InnerTube, SessionContext,
 };
 use crate::models::{
     is_browse_params, is_continuation_token, is_feedback_token, is_music_id, is_video_id,
     ArtistRun, CollectionKind, HistorySection, HistoryTrack, HomeChip, LibraryPlaylist, MenuToggle,
     MusicArtist, MusicBrowse, MusicCard, MusicCollection, MusicHome, MusicLibrary, MusicLink,
-    MusicLinkKind, MusicSearch, MusicShelf, MusicTopResult, PlaylistPrivacy, RankTrend,
+    MusicLinkKind, MusicSearch, MusicShelf, MusicTopResult, PlaylistPrivacy, PlaylistProgress, RankTrend,
     SearchSuggestionQuery, SearchSuggestions, ShelfMore, Track, TrackMenuInfo, LIKED_PLAYLIST_ID,
 };
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -25,8 +25,13 @@ use std::time::{Duration, Instant};
 
 const CARD_THUMBNAIL_PX: u64 = 226;
 const COVER_THUMBNAIL_PX: u64 = 540;
-const MAX_PLAYLIST_TRACKS: usize = 2000;
-const MAX_PLAYLIST_PAGES: usize = 30;
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PlaylistLoad {
+    First,
+    Next(usize),
+    All,
+}
+
 const LIST_PAGES: usize = 8;
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_CACHED: usize = 200;
@@ -82,6 +87,7 @@ impl MusicService {
     }
 
     pub(crate) fn clear_cache(&self) {
+        self.library_refresh_turn.fetch_add(1, Ordering::SeqCst);
         self.cache.clear();
         self.yt.clear_next_cache();
     }
@@ -184,8 +190,9 @@ impl MusicService {
         });
     }
 
-    pub(crate) fn refresh_library(&self) {
+    pub(crate) fn refresh_library(&self, session: &Arc<SessionContext>) {
         self.mark_edited();
+        let session = Arc::clone(session);
         let turn = self.library_refresh_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let yt = self.yt.clone();
         let cache = self.cache.clone();
@@ -196,37 +203,32 @@ impl MusicService {
             if turn_counter.load(Ordering::SeqCst) != turn {
                 return;
             }
-            let sid = yt.session_id().await;
-            if !cache.contains_for_session(sid, "library") {
+            let sid = session.session_id;
+            if !cache.contains_for_session(sid, "library") || yt.guard(&session).is_err() {
                 return;
             }
-            match load_library_raw(&yt).await {
-                Ok(lib) => {
-                    if turn_counter.load(Ordering::SeqCst) == turn {
-                        cache.insert_for_session(sid, "library".to_string(), Arc::new(lib));
-                    }
-                }
-                Err(_) => {
-                    if turn_counter.load(Ordering::SeqCst) == turn {
-                        cache.remove_for_session(sid, "library");
-                    }
-                }
+            let result = load_library_raw(&yt, &session).await;
+            let Ok(_current) = yt.guard(&session) else { return };
+            if turn_counter.load(Ordering::SeqCst) != turn {
+                return;
+            }
+            match result {
+                Ok(lib) => cache.insert_for_session(sid, "library".to_string(), Arc::new(lib)),
+                Err(_) => cache.remove_for_session(sid, "library"),
             }
         });
     }
 
     pub(crate) async fn fetch_home(&self, params: &str) -> AppResult<Arc<MusicHome>> {
-        self.yt.require_account()?;
+        let session = self.yt.authenticated().await?;
         let key = if params.is_empty() {
             "home".to_string()
         } else {
             format!("home:{params}")
         };
-        let sid = self.yt.session_id().await;
         self.cache
-            .get_or_load_typed(sid, &key, || async {
+            .get_or_load_typed(session.session_id, &key, || async {
                 self.wait_settled().await;
-                self.yt.require_account()?;
 
                 let mut body = json!({ "browseId": "FEmusic_home" });
                 if !params.is_empty() {
@@ -234,7 +236,7 @@ impl MusicService {
                 }
                 let page = self
                     .yt
-                    .execute(ClientKind::YtMusic, "/browse", body)
+                    .execute_for(&session, ClientKind::YtMusic, "/browse", body)
                     .await?;
 
                 let chips = parse_home_chips(&page, params);
@@ -260,17 +262,16 @@ impl MusicService {
         if !is_continuation_token(token) {
             return Err(AppError::user(BAD_REQUEST));
         }
-        self.yt.require_account()?;
+        let session = self.yt.authenticated().await?;
         let key = format!("home_more:{token}");
-        let sid = self.yt.session_id().await;
         self.cache
-            .get_or_load_typed(sid, &key, || async {
+            .get_or_load_typed(session.session_id, &key, || async {
                 self.wait_settled().await;
-                self.yt.require_account()?;
 
                 let page = self
                     .yt
-                    .execute(
+                    .execute_for(
+                        &session,
                         ClientKind::YtMusic,
                         "/browse",
                         json!({ "continuation": token }),
@@ -312,7 +313,7 @@ impl MusicService {
             return Ok(Arc::new(MusicSearch::default()));
         }
         let key = format!("search:{query}");
-        let sid = self.yt.session_id().await;
+        let sid = self.yt.session_id().await?;
         self.cache
             .get_or_load_typed(sid, &key, || async {
                 self.wait_settled().await;
@@ -329,27 +330,15 @@ impl MusicService {
                     search_music_kind(&self.yt, query, MusicLinkKind::Playlist, "EgWKAQIoAQ%3D%3D"),
                 );
 
-                let result = match (r_top, r_videos, r_artists, r_albums, r_playlists) {
-                    (Err(_), Err(_), Err(err), Err(_), Err(_)) => return Err(err),
-                    (r_top, r_videos, r_artists, r_albums, r_playlists) => MusicSearch {
-                        top_result: r_top.unwrap_or(None),
-                        videos: r_videos.unwrap_or_default(),
-                        artists: r_artists.unwrap_or_default(),
-                        albums: r_albums.unwrap_or_default(),
-                        playlists: r_playlists.unwrap_or_default(),
-                    },
-                };
-
-                Ok((Arc::new(result), true))
+                combine_search_results(r_top, r_videos, r_artists, r_albums, r_playlists)
             })
             .await
     }
 
-    async fn fetch_stored_album(&self, id: &str) -> AppResult<Arc<StoredCollection>> {
+    async fn fetch_stored_album(&self, session: &SessionContext, id: &str) -> AppResult<Arc<StoredCollection>> {
         let key = format!("album:{id}");
-        let sid = self.yt.session_id().await;
-        self.cache
-            .get_or_load_typed(sid, &key, || async {
+        let stored = self.cache
+            .get_or_load_typed(session.session_id, &key, || async {
                 self.wait_settled().await;
 
                 if !is_album_browse_id(id) {
@@ -358,7 +347,7 @@ impl MusicService {
 
                 let bytes = self
                     .yt
-                    .execute_bytes(ClientKind::YtMusic, "/browse", json!({ "browseId": id }))
+                    .execute_bytes_for(session, ClientKind::YtMusic, "/browse", json!({ "browseId": id }))
                     .await?;
                 let parsed = parse_collection_browse_bytes(&bytes, false)?;
                 let header_node = parsed.header_node();
@@ -378,6 +367,7 @@ impl MusicService {
                         artist_runs: header.artist_runs,
                         thumbnail: header.thumbnail,
                         tracks,
+                        playlist_progress: None,
                         editable: false,
                         saved,
                         privacy: None,
@@ -389,21 +379,23 @@ impl MusicService {
 
                 Ok((stored, true))
             })
-            .await
+            .await?;
+        self.yt.guard(session)?;
+        Ok(stored)
     }
 
-    async fn fetch_stored_playlist(&self, id: &str) -> AppResult<Arc<StoredCollection>> {
+    async fn fetch_stored_playlist(&self, session: &SessionContext, id: &str) -> AppResult<Arc<StoredCollection>> {
         let canonical = normalize_playlist_id(id);
         let key = format!("playlist:{canonical}");
-        let sid = self.yt.session_id().await;
-        self.cache
-            .get_or_load_typed(sid, &key, || async {
+        let stored = self.cache
+            .get_or_load_typed(session.session_id, &key, || async {
                 self.wait_settled().await;
 
                 let browse_id = format!("VL{canonical}");
                 let bytes = self
                     .yt
-                    .execute_bytes(
+                    .execute_bytes_for(
+                        session,
                         ClientKind::YtMusic,
                         "/browse",
                         json!({ "browseId": browse_id }),
@@ -430,83 +422,125 @@ impl MusicService {
                     None
                 };
 
-                let (mut tracks, mut seen, mut continuation) = parsed.into_playlist_parts();
-
-                let mut seen_tokens: HashSet<String> = HashSet::new();
-                let mut pages_fetched: usize = 0;
-                while let Some(token) = continuation {
-                    if tracks.len() >= MAX_PLAYLIST_TRACKS || pages_fetched >= MAX_PLAYLIST_PAGES {
-                        break;
-                    }
-                    if !seen_tokens.insert(token.clone()) {
-                        break;
-                    }
-                    pages_fetched += 1;
-                    let page_bytes = self
-                        .yt
-                        .execute_bytes(
-                            ClientKind::YtMusic,
-                            "/browse",
-                            json!({ "continuation": token }),
-                        )
-                        .await?;
-                    let before = tracks.len();
-                    let (had_items, next_token) =
-                        parse_playlist_continuation_bytes(&page_bytes, &mut tracks, &mut seen)?;
-                    if !had_items || tracks.len() == before {
-                        break;
-                    }
-                    continuation = next_token;
-                }
-
-                tracks.truncate(MAX_PLAYLIST_TRACKS);
-                // 보관함에 저장된 차트 플레이리스트는 YouTube Music 서버가 계정 정렬(예: 아티스트순)로 내려줄 수 있으므로,
-                // customIndexColumn 순위가 있는 공식 차트는 항상 실제 순위(1, 2, 3 …) 오름차순으로 맞춘다.
-                if !editable {
-                    sort_chart_tracks(&mut tracks);
-                }
-
-                let stored = Arc::new(StoredCollection {
-                    collection: Arc::new(MusicCollection {
-                        kind: CollectionKind::Playlist,
-                        id: canonical.to_string(),
-                        title: header.title,
-                        subtitle: header.subtitle,
-                        description: header.description,
-                        artist: header.artist,
-                        artist_runs: header.artist_runs,
-                        thumbnail: header.thumbnail,
-                        tracks,
-                        editable,
-                        saved,
-                        privacy,
-                        radio_id,
-                        radio_params,
-                    }),
-                    save_id,
+                let (tracks, continuation) = parsed.into_playlist_parts();
+                let progress = continuation.map(|token| PlaylistProgress {
+                    token,
+                    retry: false,
+                    visited: HashSet::new(),
+                    paging: Default::default(),
+                    empty_pages: 0,
                 });
+
+                let mut collection = MusicCollection {
+                    kind: CollectionKind::Playlist,
+                    id: canonical.to_string(),
+                    title: header.title,
+                    subtitle: header.subtitle,
+                    description: header.description,
+                    artist: header.artist,
+                    artist_runs: header.artist_runs,
+                    thumbnail: header.thumbnail,
+                    tracks,
+                    playlist_progress: progress,
+                    editable,
+                    saved,
+                    privacy,
+                    radio_id,
+                    radio_params,
+                };
+                sort_chart_tracks(&mut collection);
+                let stored = Arc::new(StoredCollection { collection: Arc::new(collection), save_id });
 
                 Ok((stored, true))
             })
-            .await
+            .await?;
+        self.yt.guard(session)?;
+        Ok(stored)
     }
 
     pub(crate) async fn fetch_album(&self, id: &str) -> AppResult<Arc<MusicCollection>> {
-        Ok(Arc::clone(&self.fetch_stored_album(id).await?.collection))
+        let session = self.yt.get_context().await?;
+        Ok(Arc::clone(&self.fetch_stored_album(&session, id).await?.collection))
+    }
+
+    pub(crate) async fn playlist_page(&self, id: &str, mode: PlaylistLoad) -> AppResult<Arc<MusicCollection>> {
+        let session = self.yt.get_context().await?;
+        self.playlist_page_for(&session, id, mode).await
+    }
+
+    async fn playlist_page_for(
+        &self,
+        session: &SessionContext,
+        id: &str,
+        mode: PlaylistLoad,
+    ) -> AppResult<Arc<MusicCollection>> {
+        let initial = self.fetch_stored_playlist(session, id).await?;
+        if mode == PlaylistLoad::First {
+            return Ok(Arc::clone(&initial.collection));
+        }
+        let Some(cursor) = &initial.collection.playlist_progress else {
+            return Ok(Arc::clone(&initial.collection));
+        };
+        // Scroll and playback can request the same continuation concurrently.
+        let _guard = cursor.paging.lock().await;
+        let base = self.fetch_stored_playlist(session, id).await?;
+        if base.collection.playlist_progress.is_none()
+            || matches!(mode, PlaylistLoad::Next(visible) if base.collection.tracks.len() > visible)
+        {
+            return Ok(Arc::clone(&base.collection));
+        }
+        let mut updated = (*base.collection).clone();
+        while let Some(cursor) = &updated.playlist_progress {
+            let bytes = self.yt
+                .execute_bytes_for(session, ClientKind::YtMusic, "/browse", json!({ "continuation": cursor.token }))
+                .await;
+            self.yt.guard(session)?;
+            if !append_playlist_page(&mut updated.playlist_progress, &mut updated.tracks, bytes)
+                // If the cache expired while reading, catch up before replacing visible rows.
+                || matches!(mode, PlaylistLoad::Next(visible) if updated.tracks.len() > visible)
+            {
+                break;
+            }
+        }
+        sort_chart_tracks(&mut updated);
+        let _current = self.yt.guard(session)?;
+        let updated = Arc::new(updated);
+        let key = format!("playlist:{}", base.collection.id);
+        // Never replace a concurrent edit, a refreshed playlist or a different account's data.
+        self.cache.patch_typed::<StoredCollection>(&key, |current| {
+            if Arc::ptr_eq(&current.collection, &base.collection) {
+                current.collection = Arc::clone(&updated);
+            }
+        });
+        Ok(updated)
     }
 
     pub(crate) async fn fetch_playlist(&self, id: &str) -> AppResult<Arc<MusicCollection>> {
-        Ok(Arc::clone(&self.fetch_stored_playlist(id).await?.collection))
+        let session = self.yt.get_context().await?;
+        self.fetch_playlist_for(&session, id).await
+    }
+
+    pub(crate) async fn fetch_playlist_for(
+        &self,
+        session: &SessionContext,
+        id: &str,
+    ) -> AppResult<Arc<MusicCollection>> {
+        let collection = self.playlist_page_for(session, id, PlaylistLoad::All).await?;
+        if collection.playlist_progress.is_some() {
+            return Err(AppError::user("일부 곡을 불러오지 못했습니다. 플레이리스트에서 다시 시도하세요."));
+        }
+        Ok(collection)
     }
 
     pub(crate) async fn fetch_save_target(
         &self,
+        session: &SessionContext,
         kind: CollectionKind,
         id: &str,
     ) -> AppResult<Arc<StoredCollection>> {
         match kind {
-            CollectionKind::Album => self.fetch_stored_album(id).await,
-            CollectionKind::Playlist => self.fetch_stored_playlist(id).await,
+            CollectionKind::Album => self.fetch_stored_album(session, id).await,
+            CollectionKind::Playlist => self.fetch_stored_playlist(session, id).await,
         }
     }
 
@@ -515,14 +549,14 @@ impl MusicService {
             return Err(AppError::user("아티스트를 불러올 수 없습니다."));
         };
         let key = format!("artist:{id}");
-        let sid = self.yt.session_id().await;
+        let session = self.yt.get_context().await?;
         self.cache
-            .get_or_load_typed(sid, &key, || async {
+            .get_or_load_typed(session.session_id, &key, || async {
                 self.wait_settled().await;
 
                 let data = self
                     .yt
-                    .execute(ClientKind::YtMusic, "/browse", json!({ "browseId": id }))
+                    .execute_for(&session, ClientKind::YtMusic, "/browse", json!({ "browseId": id }))
                     .await?;
 
                 let raw_header = data
@@ -623,16 +657,16 @@ impl MusicService {
 
     pub(crate) async fn fetch_browse(&self, id: &str, params: &str) -> AppResult<Arc<MusicBrowse>> {
         let key = format!("browse:{id}:{params}");
-        let sid = self.yt.session_id().await;
+        let session = self.yt.get_context().await?;
         self.cache
-            .get_or_load_typed(sid, &key, || async {
+            .get_or_load_typed(session.session_id, &key, || async {
                 self.wait_settled().await;
 
                 let mut body = json!({ "browseId": id });
                 if !params.is_empty() {
                     body["params"] = Value::String(params.to_string());
                 }
-                let data = self.yt.execute(ClientKind::YtMusic, "/browse", body).await?;
+                let data = self.yt.execute_for(&session, ClientKind::YtMusic, "/browse", body).await?;
 
                 let header_title = runs_text(
                     data.get("header")
@@ -652,7 +686,7 @@ impl MusicService {
                     if let Some(grid) = section.get("gridRenderer") {
                         let mut cards = Vec::new();
                         let mut seen = HashSet::new();
-                        for_each_listed_page(&self.yt, grid, true, |items| {
+                        for_each_listed_page(&self.yt, &session, grid, true, |items| {
                             collect_cards(&mut cards, &mut seen, items);
                         })
                         .await?;
@@ -689,21 +723,24 @@ impl MusicService {
     }
 
     pub(crate) async fn fetch_library(&self) -> AppResult<Arc<MusicLibrary>> {
-        let sid = self.yt.session_id().await;
-        self.cache
-            .get_or_load_typed(sid, "library", || async {
+        let session = self.yt.authenticated().await?;
+        let library = self.cache
+            .get_or_load_typed(session.session_id, "library", || async {
                 self.wait_settled().await;
-                let lib = load_library_raw(&self.yt).await?;
+                let lib = load_library_raw(&self.yt, &session).await?;
                 Ok((Arc::new(lib), true))
             })
-            .await
+            .await?;
+        self.yt.guard(&session)?;
+        Ok(library)
     }
 
     pub(crate) async fn fetch_up_next(&self, video_id: &str) -> AppResult<Vec<Track>> {
         if !self.yt.is_logged_in() {
             return Ok(Vec::new());
         }
-        let next = self.yt.execute_next_video(video_id).await?;
+        let session = self.yt.authenticated().await?;
+        let next = self.yt.execute_next_video_for(&session, video_id).await?;
 
         let Some(panel) = find_first(&next, "playlistPanelRenderer") else {
             return Ok(Vec::new());
@@ -730,7 +767,7 @@ impl MusicService {
                 }
                 let bytes = self
                     .yt
-                    .execute_bytes(ClientKind::YtMusic, "/next", payload)
+                    .execute_bytes_for(&session, ClientKind::YtMusic, "/next", payload)
                     .await?;
                 if let Some(tracks) = parse_panel_tracks_bytes(&bytes, Some(video_id))? {
                     return Ok(tracks);
@@ -743,10 +780,10 @@ impl MusicService {
 
     pub(crate) async fn fetch_related(&self, video_id: &str) -> AppResult<Arc<Vec<MusicShelf>>> {
         let key = format!("related:{video_id}");
-        let sid = self.yt.session_id().await;
+        let session = self.yt.get_context().await?;
         self.cache
-            .get_or_load_typed(sid, &key, || async {
-                let next = self.yt.execute_next_video(video_id).await?;
+            .get_or_load_typed(session.session_id, &key, || async {
+                let next = self.yt.execute_next_video_for(&session, video_id).await?;
 
                 fn related_tab_browse_id(tab: &Value) -> Option<&str> {
                     let ep = tab.get("endpoint")?.get("browseEndpoint")?;
@@ -781,7 +818,8 @@ impl MusicService {
                 };
                 let data = self
                     .yt
-                    .execute(
+                    .execute_for(
+                        &session,
                         ClientKind::YtMusic,
                         "/browse",
                         json!({ "browseId": browse_id }),
@@ -808,21 +846,23 @@ impl MusicService {
     }
 
     pub(crate) async fn fetch_track_menu(&self, video_id: &str) -> AppResult<TrackMenuInfo> {
+        let session = self.yt.get_context().await?;
         let logged_in = self.yt.is_logged_in();
         if logged_in {
             self.wait_settled().await;
         }
         // B6: reuse session-scoped `execute_next_video` cache (invalidated by `mark_edited`/`set_liked`).
-        let data = self.yt.execute_next_video(video_id).await?;
+        let data = self.yt.execute_next_video_for(&session, video_id).await?;
         Ok(parse_track_menu(&data, video_id, logged_in))
     }
 
     pub(crate) async fn fetch_history(&self) -> AppResult<Vec<HistorySection>> {
-        self.yt.require_account()?;
+        let session = self.yt.authenticated().await?;
         self.wait_settled().await;
         let data = self
             .yt
-            .execute(
+            .execute_for(
+                &session,
                 ClientKind::YtMusic,
                 "/browse",
                 json!({ "browseId": "FEmusic_history" }),
@@ -913,7 +953,14 @@ raw_struct! {
     RawOverlayContent { music_play_button_renderer: Option<RawPlayBtn<'a>> }
     RawOverlayRenderer { content: Option<RawOverlayContent<'a>> }
     RawOverlay { music_item_thumbnail_overlay_renderer: Option<RawOverlayRenderer<'a>> }
-    RawPlaylistItemData { video_id: Option<Cow<'a, str>> }
+    RawPlaylistItemData { video_id: Option<Cow<'a, str>>, playlist_set_video_id: Option<Cow<'a, str>> }
+    RawEditAction { set_video_id: Option<Cow<'a, str>>, removed_video_id: Option<Cow<'a, str>> }
+    RawPlaylistEdit { actions: Vec<RawEditAction<'a>> }
+    RawServiceEndpoint { playlist_edit_endpoint: Option<RawPlaylistEdit<'a>> }
+    RawMenuService { service_endpoint: Option<RawServiceEndpoint<'a>> }
+    RawMenuItem { menu_service_item_renderer: Option<RawMenuService<'a>> }
+    RawMenuRenderer { items: Vec<RawMenuItem<'a>> }
+    RawRowMenu { menu_renderer: Option<RawMenuRenderer<'a>> }
     RawIcon { icon_type: Option<Cow<'a, str>> }
     RawCustomIndexInner { text: Option<RawText<'a>>, icon: Option<RawIcon<'a>> }
     RawCustomIndexCol { music_custom_index_column_renderer: Option<RawCustomIndexInner<'a>> }
@@ -922,6 +969,7 @@ raw_struct! {
         fixed_columns: Vec<RawFixedCol<'a>>,
         overlay: Option<RawOverlay<'a>>,
         playlist_item_data: Option<RawPlaylistItemData<'a>>,
+        menu: Option<RawRowMenu<'a>>,
         custom_index_column: Option<RawCustomIndexCol<'a>>,
     }
     RawContCmd { token: Option<Cow<'a, str>> }
@@ -1001,6 +1049,20 @@ impl RawText<'_> {
 
     fn to_owned_string(&self) -> String {
         self.as_cow().into_owned()
+    }
+}
+
+impl RawRowMenu<'_> {
+    fn entry_id(&self, video_id: &str) -> Option<&str> {
+        self.menu_renderer.as_ref()?.items.iter().find_map(|item| {
+            let endpoint = item.menu_service_item_renderer.as_ref()?.service_endpoint.as_ref()?;
+            endpoint.playlist_edit_endpoint.as_ref()?.actions.iter().find_map(|action| {
+                if action.removed_video_id.as_deref()? != video_id {
+                    return None;
+                }
+                action.set_video_id.as_deref().filter(|id| is_continuation_token(id))
+            })
+        })
     }
 }
 
@@ -1099,11 +1161,7 @@ impl RawTrackRow<'_> {
             .and_then(|c| c.music_custom_index_column_renderer.as_ref())
         {
             Some(col) => {
-                let rank = col
-                    .text
-                    .as_ref()
-                    .and_then(|t| t.as_cow().trim().parse::<u32>().ok())
-                    .filter(|&n| n > 0);
+                let rank = col.text.as_ref().and_then(|t| positive_rank(&t.as_cow()));
                 let trend = col
                     .icon
                     .as_ref()
@@ -1116,6 +1174,11 @@ impl RawTrackRow<'_> {
 
         Some(Track {
             video_id: video_id.to_string(),
+            set_video_id: self.playlist_item_data.as_ref()
+                .and_then(|item| item.playlist_set_video_id.as_deref())
+                .filter(|id| is_continuation_token(id))
+                .or_else(|| self.menu.as_ref()?.entry_id(video_id))
+                .map(str::to_owned),
             title,
             artist,
             duration_sec,
@@ -1166,20 +1229,14 @@ fn first_raw_continuation(conts: &[RawContWrapper<'_>]) -> Option<String> {
 fn collect_raw_shelf_items(
     items: Vec<RawShelfItem<'_>>,
     tracks: &mut Vec<Track>,
-    seen: &mut HashSet<[u8; 11]>,
     fallback_artist: &str,
 ) -> Option<String> {
     tracks.reserve(items.len());
-    seen.reserve(items.len());
     let mut item_cont: Option<String> = None;
     for item in items {
         if let Some(row) = item.music_responsive_list_item_renderer {
             if let Some(track) = row.into_track(fallback_artist) {
-                if let Some(key) = video_id_key(&track.video_id) {
-                    if seen.insert(key) {
-                        tracks.push(track);
-                    }
-                }
+                tracks.push(track);
             }
         }
         if let Some(tok) = item
@@ -1194,11 +1251,44 @@ fn collect_raw_shelf_items(
     item_cont
 }
 
+/// Keep the cursor on failures. A page with only duplicate rows can still lead to new songs.
+fn append_playlist_page(
+    progress: &mut Option<PlaylistProgress>,
+    tracks: &mut Vec<Track>,
+    bytes: AppResult<Vec<u8>>,
+) -> bool {
+    let Some(cursor) = progress.as_mut() else { return false };
+    let before = tracks.len();
+    let parsed = bytes.and_then(|data| Ok(parse_playlist_continuation_bytes(&data, tracks)?));
+    match parsed {
+        Ok((_, Some(next))) if next != cursor.token && !cursor.visited.contains(&next) => {
+            // Guard against a stream of empty pages with ever-changing tokens.
+            cursor.empty_pages = if tracks.len() == before { cursor.empty_pages + 1 } else { 0 };
+            if cursor.empty_pages >= 3 {
+                cursor.empty_pages = 0;
+                cursor.retry = true;
+                return false;
+            }
+            cursor.visited.insert(std::mem::replace(&mut cursor.token, next));
+            cursor.retry = false;
+            true
+        }
+        Ok((_, None)) => {
+            *progress = None;
+            false
+        }
+        _ => {
+            tracks.truncate(before);
+            cursor.retry = true;
+            false
+        }
+    }
+}
+
 /// Single-pass zero-DOM deserializer for playlist pagination (`/browse` continuation).
 fn parse_playlist_continuation_bytes(
     bytes: &[u8],
     tracks: &mut Vec<Track>,
-    seen: &mut HashSet<[u8; 11]>,
 ) -> serde_json::Result<(bool, Option<String>)> {
     let page: RawContinuationPage<'_> = serde_json::from_slice(bytes)?;
     if let Some(cc) = page.continuation_contents {
@@ -1212,7 +1302,7 @@ fn parse_playlist_continuation_bytes(
                 let list = if use_items { shelf.items } else { shelf.contents };
                 let had_items = !list.is_empty();
                 let header_cont = first_raw_continuation(&shelf.continuations);
-                let item_cont = collect_raw_shelf_items(list, tracks, seen, "");
+                let item_cont = collect_raw_shelf_items(list, tracks, "");
                 return Ok((had_items, header_cont.or(item_cont)));
             }
         }
@@ -1220,11 +1310,11 @@ fn parse_playlist_continuation_bytes(
     for action in page.on_response_received_actions {
         if let Some(append) = action.append_continuation_items_action {
             let had_items = !append.continuation_items.is_empty();
-            let next = collect_raw_shelf_items(append.continuation_items, tracks, seen, "");
+            let next = collect_raw_shelf_items(append.continuation_items, tracks, "");
             return Ok((had_items, next));
         }
     }
-    Ok((false, None))
+    Err(serde::de::Error::custom("missing playlist continuation shelf"))
 }
 
 #[derive(Default)]
@@ -1236,11 +1326,9 @@ struct ParsedCollectionPage {
     detail_header: Option<Value>,
     has_playlist_shelf: bool,
     playlist_tracks: Vec<Track>,
-    playlist_seen: HashSet<[u8; 11]>,
     playlist_cont: Option<String>,
     music_rows: Vec<Track>,
     music_tracks: Vec<Track>,
-    music_seen: HashSet<[u8; 11]>,
     music_cont: Option<String>,
     section_list_cont: Option<String>,
     top_section_cont: Option<String>,
@@ -1276,16 +1364,14 @@ impl ParsedCollectionPage {
         tracks
     }
 
-    fn into_playlist_parts(self) -> (Vec<Track>, HashSet<[u8; 11]>, Option<String>) {
-        let (tracks, seen, shelf_cont) = if self.has_playlist_shelf {
-            (self.playlist_tracks, self.playlist_seen, self.playlist_cont)
-        } else {
-            (self.music_tracks, self.music_seen, self.music_cont)
-        };
+    fn into_playlist_parts(self) -> (Vec<Track>, Option<String>) {
+        if self.has_playlist_shelf {
+            // A parent section can keep paging recommendations after the playlist ends.
+            return (self.playlist_tracks, self.playlist_cont);
+        }
         (
-            tracks,
-            seen,
-            shelf_cont.or(self.top_section_cont).or(self.section_list_cont),
+            self.music_tracks,
+            self.music_cont.or(self.top_section_cont).or(self.section_list_cont),
         )
     }
 }
@@ -1363,7 +1449,6 @@ impl<'de> Visitor<'de> for CollectionBrowseSeed<'_> {
                     let item_cont = collect_raw_shelf_items(
                         shelf.contents,
                         &mut self.out.playlist_tracks,
-                        &mut self.out.playlist_seen,
                         "",
                     );
                     if self.out.playlist_cont.is_none() {
@@ -1377,7 +1462,6 @@ impl<'de> Visitor<'de> for CollectionBrowseSeed<'_> {
                         let item_cont = collect_raw_shelf_items(
                             shelf.contents,
                             &mut self.out.music_tracks,
-                            &mut self.out.music_seen,
                             "",
                         );
                         if self.out.music_cont.is_none() {
@@ -1498,6 +1582,7 @@ fn raw_panel_to_tracks(panel: RawPanel<'_>, exclude_video_id: Option<&str>) -> V
             .and_then(RawWatchEndpoint::art_track);
         tracks.push(Track {
             video_id: vid.to_string(),
+            set_video_id: None,
             title,
             artist,
             duration_sec,
@@ -1606,6 +1691,7 @@ fn find_preferred_or_fallback<'a>(
 
 async fn for_each_library_tab_page<F>(
     yt: &InnerTube,
+    session: &SessionContext,
     browse_id: &str,
     mut on_items: F,
 ) -> AppResult<()>
@@ -1613,7 +1699,8 @@ where
     F: FnMut(&[Value]),
 {
     let data = yt
-        .execute(
+        .execute_for(
+            session,
             ClientKind::YtMusic,
             "/browse",
             json!({ "browseId": browse_id }),
@@ -1623,20 +1710,19 @@ where
     if let Some(grid) =
         find_preferred_or_fallback(&data, "gridRenderer", "musicShelfRenderer", &mut fallback_shelf)
     {
-        return for_each_listed_page(yt, grid, true, &mut on_items).await;
+        return for_each_listed_page(yt, session, grid, true, &mut on_items).await;
     }
     if let Some(shelf) = fallback_shelf {
-        return for_each_listed_page(yt, shelf, false, &mut on_items).await;
+        return for_each_listed_page(yt, session, shelf, false, &mut on_items).await;
     }
     Ok(())
 }
 
-async fn load_library_raw(yt: &InnerTube) -> AppResult<MusicLibrary> {
-    yt.require_account()?;
+async fn load_library_raw(yt: &InnerTube, session: &SessionContext) -> AppResult<MusicLibrary> {
     let load_playlists = async {
         let mut playlists = Vec::new();
         let mut seen = HashSet::new();
-        for_each_library_tab_page(yt, "FEmusic_liked_playlists", |items| {
+        for_each_library_tab_page(yt, session, "FEmusic_liked_playlists", |items| {
             for node in items {
                 let Some(card) = card_of(node) else {
                     continue;
@@ -1667,7 +1753,7 @@ async fn load_library_raw(yt: &InnerTube) -> AppResult<MusicLibrary> {
     let load_albums = async {
         let mut albums = Vec::new();
         let mut seen = HashSet::new();
-        for_each_library_tab_page(yt, "FEmusic_liked_albums", |items| {
+        for_each_library_tab_page(yt, session, "FEmusic_liked_albums", |items| {
             collect_links(&mut albums, &mut seen, items, MusicLinkKind::Album);
         })
         .await?;
@@ -1676,7 +1762,7 @@ async fn load_library_raw(yt: &InnerTube) -> AppResult<MusicLibrary> {
     let load_artists = async {
         let mut artists = Vec::new();
         let mut seen = HashSet::new();
-        for_each_library_tab_page(yt, "FEmusic_library_corpus_artists", |items| {
+        for_each_library_tab_page(yt, session, "FEmusic_library_corpus_artists", |items| {
             collect_links(&mut artists, &mut seen, items, MusicLinkKind::Artist);
         })
         .await?;
@@ -1732,6 +1818,7 @@ fn parse_panel_tracks(panel: &Value, exclude_video_id: Option<&str>) -> Vec<Trac
             );
             tracks.push(Track {
                 video_id: vid.to_string(),
+                set_video_id: None,
                 title,
                 artist,
                 duration_sec,
@@ -1844,6 +1931,40 @@ fn parse_search_suggestions(data: &Value) -> SearchSuggestions {
     SearchSuggestions { queries, items }
 }
 
+fn combine_search_results(
+    top: AppResult<Option<MusicTopResult>>,
+    videos: AppResult<Vec<Track>>,
+    artists: AppResult<Vec<MusicLink>>,
+    albums: AppResult<Vec<MusicLink>>,
+    playlists: AppResult<Vec<MusicLink>>,
+) -> AppResult<(Arc<MusicSearch>, bool)> {
+    let failed_sections: Vec<String> = [
+        ("topResult", top.is_err()),
+        ("videos", videos.is_err()),
+        ("artists", artists.is_err()),
+        ("albums", albums.is_err()),
+        ("playlists", playlists.is_err()),
+    ]
+    .into_iter()
+    .filter(|(_, failed)| *failed)
+    .map(|(section, _)| section.to_owned())
+    .collect();
+    if failed_sections.len() == 5 {
+        return Err(AppError::user("검색에 실패했습니다."));
+    }
+    // Do not cache partial results. Retry must request missing sections again.
+    let complete = failed_sections.is_empty();
+    let result = MusicSearch {
+        failed_sections,
+        top_result: top.unwrap_or_default(),
+        videos: videos.unwrap_or_default(),
+        artists: artists.unwrap_or_default(),
+        albums: albums.unwrap_or_default(),
+        playlists: playlists.unwrap_or_default(),
+    };
+    Ok((Arc::new(result), complete))
+}
+
 async fn search_top_result(yt: &InnerTube, query: &str) -> AppResult<Option<MusicTopResult>> {
     let data = yt
         .execute(ClientKind::YtMusic, "/search", json!({ "query": query }))
@@ -1893,6 +2014,7 @@ fn parse_top_result(shelf: &Value) -> Option<MusicTopResult> {
         MusicCard::Song {
             track: Track {
                 video_id: vid.to_string(),
+                set_video_id: None,
                 title,
                 artist,
                 duration_sec,
@@ -2011,6 +2133,7 @@ async fn search_music_kind(
 
 async fn for_each_listed_page<F>(
     yt: &InnerTube,
+    session: &SessionContext,
     container: &Value,
     is_grid: bool,
     mut on_items: F,
@@ -2033,7 +2156,8 @@ where
             break;
         };
         let page = yt
-            .execute(
+            .execute_for(
+                session,
                 ClientKind::YtMusic,
                 "/browse",
                 json!({ "continuation": token }),
@@ -2399,6 +2523,14 @@ fn track_of_row(item: &Value, fallback_artist: &str) -> Option<Track> {
 
     Some(Track {
         video_id: video_id.to_string(),
+        set_video_id: item.pointer("/playlistItemData/playlistSetVideoId")
+            .and_then(Value::as_str)
+            .filter(|id| is_continuation_token(id))
+            .map(str::to_owned)
+            .or_else(|| {
+                let menu = RawRowMenu::deserialize(item.get("menu")?).ok()?;
+                menu.entry_id(video_id).map(str::to_owned)
+            }),
         title,
         artist,
         duration_sec,
@@ -2409,10 +2541,43 @@ fn track_of_row(item: &Value, fallback_artist: &str) -> Option<Track> {
     })
 }
 
-fn sort_chart_tracks(tracks: &mut [Track]) {
-    if tracks.iter().any(|t| t.rank.is_some()) {
-        tracks.sort_by_key(|t| t.rank.unwrap_or(u32::MAX));
+// Saved charts can arrive in the account's library order. A VL browse alias,
+// an OLAK album ID, a "Top" title or a custom index alone isn't a chart signal.
+fn sort_chart_tracks(collection: &mut MusicCollection) {
+    if collection.kind != CollectionKind::Playlist
+        || collection.editable
+        || collection.playlist_progress.is_some()
+        || collection.tracks.len() < 2
+    {
+        return;
     }
+    if !normalize_playlist_id(&collection.id).starts_with("PL4fGSI1pDJn") {
+        let official_category = collection.artist.trim().eq_ignore_ascii_case("YouTube Music")
+            && collection.artist_runs.iter().all(|run| run.id.is_none())
+            && collection.subtitle.split(['·', '•']).any(|field| {
+                let field = field.trim();
+                field == "차트" || field.eq_ignore_ascii_case("chart") || field.eq_ignore_ascii_case("charts")
+            });
+        if !official_category {
+            return;
+        }
+    }
+    let tracks = &mut collection.tracks;
+    if tracks.is_sorted_by_key(|track| track.rank) {
+        return;
+    }
+    let mut seen = HashSet::with_capacity(tracks.len());
+    if tracks.iter().all(|track| track.rank.is_some_and(|rank| rank > 0 && seen.insert(rank))) {
+        tracks.sort_by_key(|track| track.rank);
+    }
+}
+
+fn positive_rank(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if !text.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    text.parse().ok().filter(|n| *n > 0)
 }
 
 fn parse_rank_trend(icon: &str) -> Option<RankTrend> {
@@ -2431,11 +2596,7 @@ fn parse_rank_column(item: &Value) -> (Option<u32>, Option<RankTrend>) {
     else {
         return (None, None);
     };
-    let rank = runs_text_cow(col.get("text"))
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|&n| n > 0);
+    let rank = positive_rank(&runs_text_cow(col.get("text")));
     let trend = col
         .get("icon")
         .and_then(|i| i.get("iconType"))
@@ -2604,6 +2765,7 @@ fn card_of(node: &Value) -> Option<MusicCard> {
             return Some(MusicCard::Song {
                 track: Track {
                     video_id: vid.to_string(),
+                    set_video_id: None,
                     title,
                     artist,
                     duration_sec: None,
@@ -3395,15 +3557,14 @@ pub(crate) mod prop_bridge {
     ) -> serde_json::Result<(Vec<Track>, Option<String>, bool)> {
         let parsed = super::parse_collection_browse_bytes(bytes, true)?;
         let editable = parsed.editable;
-        let (tracks, _seen, cont) = parsed.into_playlist_parts();
+        let (tracks, cont) = parsed.into_playlist_parts();
         Ok((tracks, cont, editable))
     }
     pub(crate) fn parse_playlist_continuation_bytes(
         bytes: &[u8],
         tracks: &mut Vec<Track>,
-        seen: &mut HashSet<[u8; 11]>,
     ) -> serde_json::Result<(bool, Option<String>)> {
-        super::parse_playlist_continuation_bytes(bytes, tracks, seen)
+        super::parse_playlist_continuation_bytes(bytes, tracks)
     }
     pub(crate) fn service_cache_insert(
         svc: &MusicService,
@@ -3415,6 +3576,14 @@ pub(crate) mod prop_bridge {
     pub(crate) fn service_cache_contains(svc: &MusicService, key: &str) -> bool {
         svc.cache.contains_key(key)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn live_read_only_service() -> MusicService {
+    let data_dir = std::path::PathBuf::from(std::env::var_os("APPDATA").expect("APPDATA")).join("MeloDesk");
+    let account = crate::account::AccountManager::read_only(data_dir).expect("connected MeloDesk account");
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    MusicService::new(Arc::new(InnerTube::new(http, account)))
 }
 
 #[cfg(test)]
@@ -3465,6 +3634,24 @@ mod tests {
 
         // When all matching entries lack required tokens, returns None.
         assert!(toggle_of(&menu[..2], &[("BOOKMARK_BORDER", false), ("BOOKMARK", true)]).is_none());
+    }
+
+    #[test]
+    fn search_distinguishes_empty_partial_and_failed_results() {
+        let (empty, cache) = combine_search_results(
+            Ok(None), Ok(vec![]), Ok(vec![]), Ok(vec![]), Ok(vec![]),
+        ).unwrap();
+        assert!(cache);
+        assert!(empty.failed_sections.is_empty());
+        let failure = || AppError::user("offline");
+        let (partial, cache) = combine_search_results(
+            Ok(None), Ok(vec![]), Err(failure()), Ok(vec![]), Err(failure()),
+        ).unwrap();
+        assert!(!cache);
+        assert_eq!(serde_json::to_value(&partial).unwrap()["failedSections"], json!(["artists", "playlists"]));
+        assert!(combine_search_results(
+            Err(failure()), Err(failure()), Err(failure()), Err(failure()), Err(failure()),
+        ).is_err());
     }
 
     #[test]
@@ -3632,6 +3819,25 @@ mod tests {
     }
 
     #[test]
+    fn playlist_rows_keep_duplicate_entry_ids_from_data_and_remove_menu() {
+        let mut row = json!({
+            "playlistItemData": { "videoId": "D1PvIWdJ8xo", "playlistSetVideoId": "first" },
+            "flexColumns": [{ "musicResponsiveListItemFlexColumnRenderer": { "text": { "simpleText": "Song" } } }]
+        });
+        let first = row.clone();
+        row["playlistItemData"] = json!({"videoId": "D1PvIWdJ8xo"});
+        row["menu"] = json!({"menuRenderer": {"items": [{"menuServiceItemRenderer": {"serviceEndpoint": {
+            "playlistEditEndpoint": {"actions": [{"removedVideoId": "D1PvIWdJ8xo", "setVideoId": "second"}]}
+        }}}]}});
+        for (item, id) in [(first, "first"), (row, "second")] {
+            let value = track_of_row(&item, "").unwrap();
+            let raw = RawTrackRow::deserialize(&item).unwrap().into_track("").unwrap();
+            assert_eq!(raw.set_video_id.as_deref(), Some(id));
+            assert_eq!(value, raw);
+        }
+    }
+
+    #[test]
     fn track_of_row_parses_chart_rank_and_trend() {
         let make = |rank: &str, icon: &str| {
             json!({
@@ -3660,10 +3866,157 @@ mod tests {
         assert_eq!(same.rank, Some(1));
         assert_eq!(same.rank_trend, Some(RankTrend::Same));
 
-        let mut list = vec![down, same, up];
-        sort_chart_tracks(&mut list);
-        let ranks: Vec<Option<u32>> = list.iter().map(|t| t.rank).collect();
-        assert_eq!(ranks, vec![Some(1), Some(2), Some(5)]);
+        for invalid in ["", "0", "-1", "+2", "1.5", "4294967296"] {
+            let row = make(invalid, "ARROW_DROP_UP");
+            assert_eq!(track_of_row(&row, "").unwrap().rank, None);
+            assert_eq!(RawTrackRow::deserialize(&row).unwrap().into_track("").unwrap().rank, None);
+        }
+    }
+
+    fn ranked_collection(id: &str, ranks: [Option<u32>; 3]) -> MusicCollection {
+        let tracks = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"].into_iter().zip(ranks)
+            .map(|(video, rank)| Track {
+                video_id: video.to_string(),
+                title: video.to_string(),
+                set_video_id: Some(format!("entry-{video}")),
+                artist: String::new(),
+                duration_sec: None,
+                art_track: None,
+                plays: None,
+                rank,
+                rank_trend: Some(RankTrend::Up),
+            }).collect();
+        MusicCollection {
+            kind: CollectionKind::Playlist,
+            id: id.to_string(),
+            title: "Top 100".into(),
+            subtitle: "Playlist".into(),
+            description: String::new(),
+            artist: String::new(),
+            artist_runs: Vec::new(),
+            thumbnail: None,
+            tracks,
+            playlist_progress: None,
+            editable: false,
+            saved: Some(true),
+            privacy: None,
+            radio_id: None,
+            radio_params: None,
+        }
+    }
+
+    #[test]
+    fn official_charts_sort_whole_tracks_only_after_the_last_page() {
+        let ranks = [Some(5), Some(1), Some(2)];
+        for id in ["PL4fGSI1pDJn_example", "VLPL4fGSI1pDJn_example", "VLVLPL4fGSI1pDJn_example"] {
+            let mut chart = ranked_collection(id, ranks);
+            let original = chart.tracks.clone();
+            chart.playlist_progress = Some(PlaylistProgress {
+                token: "p2".into(), retry: true, visited: HashSet::new(),
+                paging: Default::default(), empty_pages: 0,
+            });
+            sort_chart_tracks(&mut chart);
+            assert_eq!(chart.tracks, original);
+            chart.playlist_progress = None;
+            sort_chart_tracks(&mut chart);
+            assert_eq!(chart.tracks, [original[1].clone(), original[2].clone(), original[0].clone()]);
+        }
+        for category in ["차트 · 100곡", "Music • Charts", "Chart"] {
+            let mut chart = ranked_collection("PLother", ranks);
+            chart.artist = "YouTube Music".into();
+            chart.subtitle = category.into();
+            sort_chart_tracks(&mut chart);
+            assert_eq!(chart.tracks[0].rank, Some(1));
+            assert_eq!(chart.tracks[2].rank, Some(5));
+        }
+    }
+
+    #[test]
+    fn unranked_missing_duplicate_and_invalid_ranks_preserve_server_order() {
+        for ranks in [
+            [None, None, None],
+            [Some(3), None, Some(1)],
+            [Some(3), Some(1), Some(3)],
+            [Some(3), Some(0), Some(1)],
+        ] {
+            let mut chart = ranked_collection("PL4fGSI1pDJn_example", ranks);
+            let original = chart.tracks.clone();
+            sort_chart_tracks(&mut chart);
+            assert_eq!(chart.tracks, original);
+        }
+    }
+
+    #[test]
+    fn never_reorder_user_playlists_albums_or_ordinary_ranked_lists() {
+        let ranks = [Some(2), Some(1), Some(3)];
+        let unchanged = |mut collection: MusicCollection| {
+            let original = collection.tracks.clone();
+            sort_chart_tracks(&mut collection);
+            assert_eq!(collection.tracks, original);
+        };
+        for id in ["PLuser", "VLPLuser", "OLAK5uy_album", "VLOLAK5uy_album", "LM"] {
+            let mut ordinary = ranked_collection(id, ranks);
+            ordinary.artist = "YouTube Music".into();
+            unchanged(ordinary);
+        }
+        let mut editable = ranked_collection("VLPL4fGSI1pDJn_example", ranks);
+        editable.editable = true;
+        unchanged(editable);
+        let mut album = ranked_collection("PL4fGSI1pDJn_example", ranks);
+        album.kind = CollectionKind::Album;
+        unchanged(album);
+        let mut user = ranked_collection("VLPLuser", ranks);
+        user.subtitle = "차트 · 100곡".into();
+        user.artist = "YouTube Music".into();
+        user.artist_runs.push(ArtistRun { text: user.artist.clone(), id: Some("UCuser".into()) });
+        unchanged(user);
+    }
+
+    #[tokio::test]
+    #[ignore = "live YouTube Music playlist metadata; requires account and MELODESK_LIVE_PLAYLIST_ID"]
+    async fn live_large_playlist_pages_keep_order() {
+        let id = std::env::var("MELODESK_LIVE_PLAYLIST_ID").expect("public playlist ID");
+        assert!(is_music_id(&id));
+        let service = live_read_only_service();
+        let first = service.playlist_page(&id, PlaylistLoad::First).await.unwrap();
+        let next = service.playlist_page(&id, PlaylistLoad::Next(first.tracks.len())).await.unwrap();
+        assert!(next.tracks.len() > first.tracks.len() && next.tracks.starts_with(&first.tracks));
+        let loaded = service.playlist_page(&id, PlaylistLoad::All).await.unwrap();
+        assert!(loaded.tracks.starts_with(&next.tracks));
+        eprintln!("Public playlist page sizes: {} → {} → {}", first.tracks.len(), next.tracks.len(), loaded.tracks.len());
+        if let Some(progress) = &loaded.playlist_progress {
+            assert!(progress.retry);
+            eprintln!("Retrying continuation after {} pages", progress.visited.len() + 1);
+        }
+        // Replay a user's retry after a partial response, or read the completed cache.
+        let all = service.fetch_playlist(&id).await.unwrap();
+        assert!(all.tracks.starts_with(&loaded.tracks));
+        assert!(all.playlist_progress.is_none());
+        eprintln!("Completed public playlist: {} tracks", all.tracks.len());
+        assert!(all.tracks.len() >= 2_000);
+    }
+
+    #[tokio::test]
+    #[ignore = "live YouTube Music chart metadata; requires account"]
+    async fn live_official_chart_ranks() {
+        let service = live_read_only_service();
+        let charts = service.fetch_browse("FEmusic_charts", "").await.unwrap();
+        let id = charts.shelves.iter().flat_map(|shelf| {
+            let more = match &shelf.more {
+                Some(ShelfMore::Playlist { id }) => Some(id),
+                _ => None,
+            };
+            more.into_iter().chain(shelf.cards.iter().filter_map(|card| match card {
+                MusicCard::Playlist { id, .. } => Some(id),
+                _ => None,
+            }))
+        }).find(|id| normalize_playlist_id(id).starts_with("PL4fGSI1pDJn"))
+            .expect("official playlist on the charts page");
+        let chart = service.fetch_playlist(id).await.unwrap();
+        let ranks: Vec<_> = chart.tracks.iter().filter_map(|t| t.rank).collect();
+        eprintln!("Chart: {} tracks, {} ranks", chart.tracks.len(), ranks.len());
+        assert!(ranks.len() > 1 && ranks.len() == chart.tracks.len());
+        assert!(ranks.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
@@ -3851,7 +4204,7 @@ mod tests {
         let parsed = parse_collection_browse_bytes(&p1_bytes, true).unwrap();
         assert!(parsed.editable);
         assert_eq!(parsed.privacy, Some(PlaylistPrivacy::Unlisted));
-        let (mut tracks, mut seen, cont) = parsed.into_playlist_parts();
+        let (mut tracks, cont) = parsed.into_playlist_parts();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].video_id, "D1PvIWdJ8xo");
         assert_eq!(tracks[0].title, "Blueming");
@@ -3883,12 +4236,15 @@ mod tests {
             }]
         });
         let p2_bytes = serde_json::to_vec(&page2).unwrap();
-        let (had, next) = parse_playlist_continuation_bytes(&p2_bytes, &mut tracks, &mut seen).unwrap();
+        let (had, next) = parse_playlist_continuation_bytes(&p2_bytes, &mut tracks).unwrap();
         assert!(had);
         assert_eq!(next, None);
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[1].video_id, "dQw4w9WgXcQ");
         assert_eq!(tracks[1].duration_sec, Some(245));
+        parse_playlist_continuation_bytes(&p2_bytes, &mut tracks).unwrap();
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[1].video_id, tracks[2].video_id);
 
         // 3. `/next` panel tracks parity.
         let next_payload = json!({
@@ -3918,6 +4274,57 @@ mod tests {
             None,
         );
         assert_eq!(typed_panel, val_panel);
+    }
+
+    #[test]
+    fn complete_playlist_does_not_follow_suggestions_in_the_parent_section() {
+        let mut page = json!({"contents":{"sectionListRenderer":{
+            "contents":[{"musicPlaylistShelfRenderer":{"contents":[
+                {"musicResponsiveListItemRenderer":{
+                    "playlistItemData":{"videoId":"MDE00000001"},
+                    "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{
+                        "text":{"runs":[{"text":"Playlist song"}]}
+                    }}]
+                }}
+            ]}}],
+            "continuations":[{"nextContinuationData":{"continuation":"suggestions"}}]
+        }}});
+        let parse = |data: &Value| {
+            parse_collection_browse_bytes(&serde_json::to_vec(data).unwrap(), true)
+                .unwrap().into_playlist_parts()
+        };
+        let (tracks, next) = parse(&page);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(next, None);
+        page["contents"]["sectionListRenderer"]["contents"][0]["musicPlaylistShelfRenderer"]["continuations"] =
+            json!([{"nextContinuationData":{"continuation":"songs"}}]);
+        assert_eq!(parse(&page).1.as_deref(), Some("songs"));
+    }
+
+    #[test]
+    fn playlist_resume_preserves_cursor_until_a_valid_page_and_stops_cycles() {
+        let mut progress = Some(PlaylistProgress {
+            token: "a".into(), retry: false, visited: HashSet::new(),
+            paging: Default::default(), empty_pages: 0,
+        });
+        let mut tracks = vec![];
+        let page = |next: &str| Ok(serde_json::to_vec(&json!({
+            "continuationContents": {"musicPlaylistShelfContinuation": {
+                "contents": [],
+                "continuations": [{"nextContinuationData": {"continuation": next}}]
+            }}
+        })).unwrap());
+        assert!(append_playlist_page(&mut progress, &mut tracks, page("b")));
+        for failure in [Err(AppError::user("offline")), Ok(b"{}".to_vec()), page("a"), page("b")] {
+            assert!(!append_playlist_page(&mut progress, &mut tracks, failure));
+            assert_eq!(progress.as_ref().unwrap().token, "b");
+            assert_eq!(serde_json::to_value(&progress).unwrap(), json!({"retry":true}));
+        }
+        assert!(append_playlist_page(&mut progress, &mut tracks, page("c")));
+        assert!(!progress.as_ref().unwrap().retry);
+        let end = br#"{"continuationContents":{"musicPlaylistShelfContinuation":{"contents":[]}}}"#;
+        assert!(!append_playlist_page(&mut progress, &mut tracks, Ok(end.to_vec())));
+        assert!(progress.is_none());
     }
 
     #[test]
@@ -3953,6 +4360,7 @@ mod tests {
                     artist_runs: Vec::new(),
                     thumbnail: None,
                     tracks: Vec::new(),
+                    playlist_progress: None,
                     editable: true,
                     saved: None,
                     privacy: None,
