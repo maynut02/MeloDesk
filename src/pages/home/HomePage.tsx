@@ -65,9 +65,12 @@ export function HomePage() {
       <PageScroll>
         <main className={page.main}>
           {account?.connected === false ? (
-            <ConnectNotice>
-              Google 계정을 연결하면 추천 음악과 보관함이 표시되고 음악을 재생할 수 있습니다.
-            </ConnectNotice>
+            <>
+              <div className={page.top}>
+                <h1 className={page.heading}>YouTube Music</h1>
+              </div>
+              <ConnectNotice>음악을 재생하려면 Google 계정을 연결하세요.</ConnectNotice>
+            </>
           ) : (
             <Feed connected={account?.connected === true} />
           )}

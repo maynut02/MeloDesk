@@ -18,9 +18,9 @@ const ROLE_LABELS: Record<string, string> = {
   lyricist: "작사",
   author: "작사",
   composer: "작곡",
-  "composer lyricist": "작사·작곡",
-  writer: "작사·작곡",
-  songwriter: "작사·작곡",
+  "composer lyricist": "작사 및 작곡",
+  writer: "작사 및 작곡",
+  songwriter: "작사 및 작곡",
   arranger: "편곡",
   producer: "프로듀서",
   "co-producer": "공동 프로듀서",
@@ -76,7 +76,7 @@ function roleLabel(role: string): string {
       const key = part.toLowerCase();
       return ROLE_LABELS[key] ?? ROLE_LABELS[key.replace(/s$/, "")] ?? part;
     })
-    .join(" · ");
+    .join("\u2002");
 }
 
 /** "2026-11-06" → "2026년 11월 6일" */
@@ -151,9 +151,9 @@ function SongInfoDialogBody({ song, open, onClose }: Props) {
 function describeLyrics(song: Song): ReactNode {
   if (!song.lyricsSource) {
     if (!song.musicLyrics) return "등록된 가사 없음";
-    return song.musicLyrics.synced ? "YouTube Music 싱크 가사(저장 안 됨)" : "YouTube Music 가사(저장 안 됨) · 싱크 없음";
+    return song.musicLyrics.synced ? "YouTube Music 싱크 가사(저장 안 됨)" : "YouTube Music 가사(저장 안 됨)\u2002싱크 없음";
   }
-  const unsynced = song.lyricsSynced ? "" : " · 싱크 없음";
+  const unsynced = song.lyricsSynced ? "" : "\u2002싱크 없음";
   if (song.lyricsSource === "manual") return `직접 입력${unsynced}`;
   if (song.lyricsSource === "ytmusic") return `YouTube Music에서 가져옴${unsynced}`;
   if (song.lyricsSource === "netease") return `NetEase에서 가져옴${unsynced}`;

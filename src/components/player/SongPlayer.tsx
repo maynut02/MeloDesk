@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type RefObject,
 } from "react";
 import button from "@/components/Button.module.css";
@@ -25,6 +26,8 @@ import { locate, nextLyricCueMs } from "@/lib/lyrics";
 import { markLyricsSaved } from "@/lib/lyricsPresence";
 import { prefersReducedMotion } from "@/lib/motion";
 import type { BackdropColors } from "@/lib/palette";
+import { playbackMessages, recoveryLabel } from "@/lib/player";
+import { useLyricSize } from "@/lib/settings";
 import { useNarrowPlayer } from "@/lib/sidePanels";
 import type { LyricLine, Song } from "@/lib/song";
 import { showToast } from "@/lib/toast";
@@ -192,7 +195,7 @@ const MusicLyricsNote = memo(function MusicLyricsNote({
     <div className={styles.lyricsNote}>
       <p className={styles.lyricsCredit}>
         {synced ? "YouTube Music 싱크 가사" : "YouTube Music 가사"}
-        {credit ? ` · ${credit}` : ""}
+        {credit ? ` (${credit})` : ""}
       </p>
       <div className={group.group}>
         <button
@@ -348,7 +351,7 @@ const NarrowLyricTeaser = memo(function NarrowLyricTeaser({
           ? displayTranslation
             ? `가사 펼치기: ${displayText} (${displayTranslation})`
             : `가사 펼치기: ${displayText}`
-          : "등록된 가사가 없습니다 · 가사 추가"
+          : "등록된 가사가 없습니다. 가사 추가"
       }
       data-empty={!hasLyrics || undefined}
       data-live={isLive || undefined}
@@ -390,6 +393,7 @@ export const SongPlayer = memo(function SongPlayer({
 }: Props) {
   const tabsId = useId();
   const narrow = useNarrowPlayer();
+  const lyricSize = useLyricSize();
   const [lyricsOpen, setLyricsOpen] = useState(false);
   const [lyricsClosingBox, setLyricsClosingBox] = useState<ClosingBox | null>(null);
   const [lyricsFadeIn, setLyricsFadeIn] = useState(false);
@@ -763,9 +767,9 @@ export const SongPlayer = memo(function SongPlayer({
 
   const statusNotice = useMemo(
     () =>
-      player.error ? (
+      player.error === "account" ? null : player.error ? (
         <p role="alert" className={styles.error}>
-          {player.error}
+          {playbackMessages[player.error]}
         </p>
       ) : player.ad ? (
         <p role="status" className={styles.notice}>
@@ -827,6 +831,7 @@ export const SongPlayer = memo(function SongPlayer({
     />
   ) : null;
 
+  const lyricStyle = activeLines.length > 0 ? { "--text-lyric": `${lyricSize / 16}rem` } as CSSProperties : undefined;
   const lyricsContent =
     song.lines.length > 0 ? (
       song.lyricsSynced ? (
@@ -882,7 +887,7 @@ export const SongPlayer = memo(function SongPlayer({
     );
 
   return (
-    <div className={styles.root}>
+    <div className={styles.root} style={lyricStyle}>
       <Backdrop colors={colors} animated={active && player.advancing} />
       {/* 위쪽 막대(검색·설정)는 레이아웃에 따로 있어 패널 위에 그대로 남는다. 접기 버튼은 아래 가운데, 접으면 미니 플레이어가 놓일 자리다. */}
       <button type="button" className={styles.collapse} aria-label="재생 화면 접기" data-tooltip="" onClick={onCollapse}>
@@ -896,7 +901,7 @@ export const SongPlayer = memo(function SongPlayer({
                 <PlayerCover
                   videoId={song.videoId}
                   artTrack={song.artTrack}
-                  ariaLabel={compact ? "플레이어로 돌아가기" : "재생 또는 일시정지"}
+                  ariaLabel={compact ? "플레이어로 돌아가기" : player.error ? recoveryLabel(player.error) : "재생 또는 일시정지"}
                   tooltip={compact ? "플레이어로 돌아가기" : undefined}
                   onToggle={compact ? closeCompact : player.togglePlay}
                 />

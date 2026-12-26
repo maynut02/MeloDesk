@@ -73,7 +73,7 @@ export function ArtistPage({ id }: { id: string }) {
 
 function Found({ artist }: { artist: MusicArtist }) {
   const { name, songs, songsMore, shelves, description, shuffleId, shuffleParams, radioId, radioParams } = artist;
-  const stats = [artist.subscribers, artist.monthlyListeners].filter(Boolean).join(" · ");
+  const stats = [artist.subscribers, artist.monthlyListeners].filter(Boolean).join("\u2002");
   const { playTracks, startMix } = useNowPlaying();
   const [subState, setSubState] = useState<{ base: MusicArtist; subscribed: boolean } | null>(null);
   const [subBusy, setSubBusy] = useState(false);

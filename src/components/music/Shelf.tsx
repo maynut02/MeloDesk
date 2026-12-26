@@ -7,9 +7,8 @@ import scrollFade from "@/components/ScrollFade.module.css";
 import { Section, SectionMore } from "@/components/Section";
 import skeleton from "@/components/Skeleton.module.css";
 import { TrackMenu, type TrackMenuHandle } from "@/components/tracks/TrackMenu";
-import { loadCollection } from "@/lib/library";
 import { prefersReducedMotion } from "@/lib/motion";
-import type { MusicCard, ShelfMore } from "@/lib/music";
+import { displaySubtitle, type MusicCard, type ShelfMore } from "@/lib/music";
 import { browseHref, moreHref, musicHref } from "@/lib/routes";
 import type { Track } from "@/lib/song";
 import { useHorizontalDrag } from "@/lib/useDragScroll";
@@ -61,7 +60,7 @@ type BrowseCard = Extract<MusicCard, { kind: "browse" }>;
  * 그림 없이 이름만 있는 카드(둘러보기의 "차트", 분위기·장르)는 카드를 모아 보이는 화면으로 간다.
  */
 export const Shelf = memo(function Shelf({ title, cards, more = null, grid = false }: Props) {
-  const { play, playTracks } = useNowPlaying();
+  const { play, playCollection } = useNowPlaying();
   const rowRef = useRef<HTMLUListElement>(null);
   const dragScroll = useHorizontalDrag(rowRef, { glideMs: GLIDE_MS, onSettle: settle });
   const menuRef = useRef<TrackMenuHandle>(null);
@@ -138,16 +137,13 @@ export const Shelf = memo(function Shelf({ title, cards, more = null, grid = fal
       if (quickBusyRef.current === cardKey) return;
       quickBusyRef.current = cardKey;
       setQuickBusyKey(cardKey);
-      void loadCollection(kind, id)
-        .then((collection) => {
-          if (collection && collection.tracks.length > 0) playTracks(collection.tracks, 0);
-        })
+      void playCollection(kind, id)
         .finally(() => {
           if (quickBusyRef.current === cardKey) quickBusyRef.current = null;
           setQuickBusyKey((cur) => (cur === cardKey ? null : cur));
         });
     },
-    [playTracks],
+    [playCollection],
   );
 
   const turn = (direction: 1 | -1) => {
@@ -255,7 +251,7 @@ const CollectionCard = memo(function CollectionCard({
       <Link href={musicHref(card)} className={styles.card}>
         <Cover src={card.thumbnail} round={kind === "artist"} className={styles.art} />
         <span className={styles.title}>{card.title}</span>
-        {card.subtitle ? <span className={styles.subtitle}>{card.subtitle}</span> : null}
+        {card.subtitle ? <span className={styles.subtitle}>{displaySubtitle(card.subtitle)}</span> : null}
       </Link>
       {kind !== "artist" ? (
         <span className={styles.artActionBox}>

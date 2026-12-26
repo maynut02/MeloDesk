@@ -125,7 +125,7 @@ export type MiniPlayerController = {
   player: Player;
   previous: () => void;
   next: () => void;
-  jumpTo: (videoId: string) => void;
+  jumpTo: (videoId: string, index?: number) => void;
   exitMini: () => void;
   refresh: () => void;
 };
@@ -355,6 +355,15 @@ export function useMiniPlayerState(): MiniPlayerController {
   const readSound = useCallback(() => viewSoundRef.current, [viewSoundRef]);
 
   const togglePlay = useCallback(() => {
+    if (stateRef.current.error === "account") {
+      const id = stateRef.current.videoId;
+      void api.connectForPlayback().catch(() => {
+        setView((current) => current.videoId === id && current.error === "account"
+          ? { ...current, error: "loginFailed" }
+          : current);
+      });
+      return;
+    }
     const playingNow = isPlaying(stateRef.current.status);
     send(playingNow ? api.pause() : api.play());
   }, []);
@@ -408,12 +417,12 @@ export function useMiniPlayerState(): MiniPlayerController {
   }, []);
 
   const jumpTo = useCallback(
-    (videoId: string) => {
-      if (videoId === stateRef.current.videoId) {
+    (videoId: string, index?: number) => {
+      if (videoId === stateRef.current.videoId && index === queueRef.current?.index) {
         togglePlay();
         return;
       }
-      send(api.jumpToTrack(videoId));
+      send(api.jumpToTrack(videoId, index));
     },
     [togglePlay],
   );

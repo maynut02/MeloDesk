@@ -25,21 +25,25 @@ export type NowPlayingApi = {
    * loadMore를 주면 즉시 재생을 시작한 뒤, 전체 곡 목록을 받아 현재 재생 곡을 끊지 않고 재생목록을 확장한다.
    */
   playTracks: (tracks: readonly Track[], startIndex: number, loadMore?: () => Promise<readonly Track[]>) => void;
+  /** 목록을 기다리는 사이에 다른 목록을 고르거나 비우면 이전 요청을 무시한다. */
+  playCollection: (kind: "album" | "playlist", id: string, shuffle?: boolean) => Promise<void>;
   /** 이 곡 하나로 새 목록을 시작하고 YouTube Music이 이 곡에 이어 주는 곡들(믹스)을 붙인다. 반복은 끈다. */
   startMix: (track: Track) => void;
   /** 지금 곡 바로 다음에 재생하도록 끼워 넣는다. 재생 중인 곡이 없으면 바로 재생한다. */
   queueNext: (track: Track) => void;
   /** 현재 재생목록 맨 뒤에 붙인다(이미 있는 곡은 빼고). 자동 재생 곡보다는 앞이다. 재생 중인 곡이 없으면 첫 곡부터 재생한다. */
-  queueLast: (tracks: readonly Track[]) => void;
+  queueLast: (tracks: readonly Track[], loadMore?: () => Promise<readonly Track[]>) => void;
   /** 현재 재생목록에 있는 그 곡으로 건너간다. 자동 재생 곡이면 그 곡까지를 목록으로 옮겨 온다. */
-  jumpTo: (videoId: string) => void;
+  jumpTo: (videoId: string, index?: number) => void;
   /**
    * 다음 곡(1)·이전 곡(-1)으로 간다. 맨 끝에서 다음은 자동 재생 곡이 있으면 그 첫 곡을 목록으로 옮겨 오고,
    * 없으면 전체 반복일 때만 처음으로 돌아간다. 맨 앞에서 이전은 없다. 갈 곡이 없으면 아무것도 하지 않는다.
    */
-  skip: (step: 1 | -1) => void;
+  skip: (step: 1 | -1, automatic?: boolean) => void;
   /** 현재 재생목록의 순서·구성을 고친다(lib/queue의 with… 함수). 지금 곡은 바꾸지 않는 편집에만 쓴다. */
   editQueue: (edit: (queue: Queue) => Queue) => void;
+  /** 지금 곡만 남기고, 기다리던 목록도 더 받지 않는다. */
+  clearQueue: () => void;
   /** 반복을 안 함 → 전체 → 한 곡 → 안 함 순서로 바꾼다. */
   cycleRepeat: () => void;
   /** 가사·번역을 저장한 뒤 지금 곡의 데이터를 다시 받는다. 그사이 곡이 바뀌었으면 아무것도 하지 않는다. */

@@ -17,12 +17,13 @@ import { TrackList } from "@/components/tracks/TrackList";
 import { TrackMenu, type TrackMenuHandle } from "@/components/tracks/TrackMenu";
 import { createPlaylist } from "@/lib/library";
 import { prefersReducedMotion } from "@/lib/motion";
-import type { EditablePlaylist } from "@/lib/music";
-import { withMoved, withOnlyCurrent, withShuffledRest } from "@/lib/queue";
+import { MAX_NEW_PLAYLIST_TRACKS, PLAYLIST_LIMIT_MESSAGE, type EditablePlaylist } from "@/lib/music";
+import { withMoved, withShuffledRest } from "@/lib/queue";
 import { musicHref } from "@/lib/routes";
 import { useSidePanel } from "@/lib/settings";
 import { useDockMark, useDockable } from "@/lib/sidePanels";
 import { tracksSummary, type Track } from "@/lib/song";
+import { showToast } from "@/lib/toast";
 import { useNowPlaying, useQueue } from "./nowPlayingContext";
 import styles from "./QueuePanel.module.css";
 
@@ -282,7 +283,8 @@ type BodyProps = {
 
 const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, embedded = false, showTitle = true }: BodyProps) {
   const { tracks, index, upcoming } = useQueue();
-  const { jumpTo, editQueue } = useNowPlaying();
+  const { jumpTo, editQueue, clearQueue } = useNowPlaying();
+  const tooMany = tracks.length > MAX_NEW_PLAYLIST_TRACKS;
   /** 맨 아랫줄의 상태: 버튼 묶음이거나, 저장할 이름을 받는 양식 */
   const [naming, setNaming] = useState(false);
   /** 플레이리스트로 저장한 목록과 그 플레이리스트. 목록이 바뀌면 지난 일이다. */
@@ -300,7 +302,7 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
   const handlePlayTrack = useCallback(
     (at: number) => {
       const track = tracks[at];
-      if (track) jumpTo(track.videoId);
+      if (track) jumpTo(track.videoId, at);
     },
     [tracks, jumpTo],
   );
@@ -332,7 +334,8 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
   useEffect(() => {
     if (!active) return;
     const scroller = scrollRef.current;
-    const current = scroller?.querySelector('li[aria-current="true"]');
+    // 재생 상태가 도착하기 전에도 선택한 줄은 이미 정해져 있다. 같은 영상도 위치로 구분한다.
+    const current = scroller?.querySelector("ol")?.querySelector(`li[data-index="${index}"]`);
     if (!scroller || !current) return;
     const follow = placedRef.current;
     placedRef.current = true;
@@ -355,9 +358,9 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
         top = Math.max(0, curRect.top - firstTop - curRect.height);
       }
     }
-    const smooth = follow && !prefersReducedMotion();
+    const smooth = follow && Math.abs(scroller.scrollTop - top) < scroller.clientHeight && !prefersReducedMotion();
     scroller.scrollTo({ top, behavior: smooth ? "smooth" : "instant" });
-  }, [active, currentId, recenterKey]);
+  }, [active, currentId, index, recenterKey]);
 
   const actionButtons = (
     <div className={embedded ? styles.embeddedActions : `${group.group} ${styles.actions}`}>
@@ -379,10 +382,11 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
         ref={saved ? undefined : focusBack}
         type="button"
         className={embedded ? `${button.icon} ${button.muted} ${styles.embeddedAction}` : button.pill}
-        aria-label={saved ? "플레이리스트로 저장됨" : "플레이리스트로 저장"}
+        aria-label={saved ? "플레이리스트로 저장됨" : tooMany ? `플레이리스트로 저장: 최대 ${MAX_NEW_PLAYLIST_TRACKS}곡` : "플레이리스트로 저장"}
         data-tooltip=""
-        aria-disabled={saved !== null || undefined}
+        aria-disabled={saved !== null || tooMany || undefined}
         onClick={() => {
+          if (tooMany) return showToast(PLAYLIST_LIMIT_MESSAGE);
           if (saved === null) setNaming(true);
         }}
       >
@@ -399,7 +403,7 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
         data-tooltip=""
         aria-disabled={tracks.length < 2 || undefined}
         onClick={() => {
-          if (tracks.length >= 2) editQueue(withOnlyCurrent);
+          if (tracks.length >= 2) clearQueue();
         }}
       >
         <TrashIcon />
@@ -411,6 +415,7 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
     <NewPlaylistForm
       autoFocus
       submitLabel="저장"
+      disabled={tooMany}
       onCancel={() => {
         refocus.current = true;
         setNaming(false);
@@ -432,6 +437,7 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
         <div className={styles.heading}>
           {showTitle ? <h2 className={styles.title}>현재 재생목록</h2> : null}
           <p className={styles.summary}>{summary}</p>
+          {tooMany && <p className={styles.summary} role="status">저장은 최대 {MAX_NEW_PLAYLIST_TRACKS}곡까지 가능</p>}
         </div>
         {saved ? (
           <p className={styles.saved} role="status">

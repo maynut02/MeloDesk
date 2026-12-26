@@ -1,4 +1,5 @@
 import { StrictMode } from "react";
+import { RenderBoundary } from "@/components/RenderBoundary";
 import { createRoot } from "react-dom/client";
 import "pretendard/dist/web/variable/pretendardvariable.css";
 import "../globals.css";
@@ -14,6 +15,8 @@ document.addEventListener("visibilitychange", syncDocumentHidden);
 /** 항상-위 투명 알약 데스크톱 미니 플레이어 창(mini.html). */
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <MiniApp />
+    <RenderBoundary scope="compact">
+      <MiniApp />
+    </RenderBoundary>
   </StrictMode>,
 );

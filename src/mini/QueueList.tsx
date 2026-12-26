@@ -157,15 +157,17 @@ const QueueRow = memo(function QueueRow({
   playing,
   separated,
   onSelect,
+  index,
 }: {
   track: Track;
   isCurrent: boolean;
   passed: boolean;
   playing: boolean;
   separated: boolean;
-  onSelect: (videoId: string) => void;
+  index?: number;
+  onSelect: (videoId: string, index?: number) => void;
 }) {
-  const handleClick = useCallback(() => onSelect(track.videoId), [onSelect, track.videoId]);
+  const handleClick = useCallback(() => onSelect(track.videoId, index), [onSelect, track.videoId, index]);
   return (
     <li
       className={styles.queueItem}
@@ -210,7 +212,7 @@ export type QueueListProps = {
   upcoming: readonly Track[];
   playing: boolean;
   open: boolean;
-  onSelect: (videoId: string) => void;
+  onSelect: (videoId: string, index?: number) => void;
 };
 
 /**
@@ -384,6 +386,7 @@ export const QueueList = memo(function QueueList({
               return (
                 <QueueRow
                   key={`${item.videoId}-${idx}`}
+                  index={idx}
                   track={item}
                   isCurrent={isCurrent}
                   passed={passed}

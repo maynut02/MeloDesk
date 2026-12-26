@@ -8,9 +8,9 @@ import {
   type PointerEvent,
   type RefObject,
 } from "react";
-import { InfoIcon, NextIcon, PauseIcon, PlayIcon, PreviousIcon, QueueIcon } from "@/components/icons";
+import { InfoIcon, NextIcon, PreviousIcon, QueueIcon } from "@/components/icons";
 import button from "@/components/Button.module.css";
-import { IconSwap } from "@/components/IconSwap";
+import { PlaybackButton } from "./PlaybackButton";
 import { useSidePanel } from "@/lib/settings";
 import { useDockable } from "@/lib/sidePanels";
 import type { LyricLine, Song } from "@/lib/song";
@@ -52,6 +52,7 @@ function areMiniPlayerPropsEqual(prev: Props, next: Props): boolean {
     prev.onExpand === next.onExpand &&
     prev.onToggleQueue === next.onToggleQueue &&
     prev.player.playing === next.player.playing &&
+    prev.player.error === next.player.error &&
     prev.player.advancing === next.player.advancing &&
     prev.player.durationMs === next.player.durationMs &&
     prev.player.volume === next.player.volume &&
@@ -75,7 +76,6 @@ function areMiniPlayerPropsEqual(prev: Props, next: Props): boolean {
 export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert, onExpand, onToggleQueue }: Props) {
   const queueOpen = useSidePanel("queue");
   const dockable = useDockable();
-  const { playing, togglePlay } = player;
   const track = useTrackSkip(player);
   const alone = track.count < 2;
   const rootRef = useRef<HTMLDivElement>(null);
@@ -144,6 +144,7 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
         <MiniNowLine
           title={song.title}
           artist={song.artist}
+          error={player.error}
           lines={song.lyricsSynced ? song.lines : NO_LINES}
           clock={clock}
         />
@@ -162,16 +163,7 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
           >
             <PreviousIcon />
           </button>
-          <button
-            type="button"
-            className={`${button.icon} ${pillStyles.button} ${pillStyles.play}`}
-            aria-label={playing ? "일시정지" : "재생"}
-            data-tooltip=""
-            data-shortcut="Space"
-            onClick={togglePlay}
-          >
-            <IconSwap active={playing} on={<PauseIcon />} off={<PlayIcon />} />
-          </button>
+          <PlaybackButton player={player} className={`${pillStyles.button} ${pillStyles.play}`} />
           <button
             type="button"
             className={`${button.icon} ${pillStyles.button} ${pillStyles.next} ${styles.next}`}

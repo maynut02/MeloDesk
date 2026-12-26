@@ -105,7 +105,7 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
   const { skip } = useNowPlaying();
   // 곡이 끝나면 현재 재생목록의 다음 곡으로 넘어간다.
   const onEnded = useCallback(() => {
-    skip(1);
+    skip(1, true);
   }, [skip]);
   const fallbackDurationSec =
     song.info?.durationSec ??

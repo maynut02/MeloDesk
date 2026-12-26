@@ -2,6 +2,7 @@ import { CloseOnPathnameChange } from "@/router";
 import { lazy, memo, Suspense, useCallback, useMemo, useRef, useState } from "react";
 import {
   ChevronRightIcon,
+  DownloadIcon,
   InfoIcon,
   LyricsIcon,
   MoreHorizontalIcon,
@@ -11,6 +12,7 @@ import {
   TrashIcon,
 } from "@/components/icons";
 import button from "@/components/Button.module.css";
+import { exportLyrics } from "@/lib/lyricsExport";
 import { MarqueeText } from "@/components/MarqueeText";
 import scrollFade from "@/components/ScrollFade.module.css";
 import { menuPlaceProps, placeMenu, type MenuPlace } from "@/components/topbar/floatingPlace";
@@ -102,7 +104,7 @@ export const SongMenu = memo(function SongMenu({
 
   const hasSyncItem = unsynced || hasLyrics;
   const translationOrder = hasSyncItem ? 8 : 7;
-  const goOrder = hasLyrics ? 10 : hasAnyLyrics ? translationOrder + 1 : 7;
+  const goOrder = hasLyrics ? 11 : hasAnyLyrics ? translationOrder + 2 : 7;
 
   return (
     <>
@@ -211,8 +213,17 @@ export const SongMenu = memo(function SongMenu({
                       <span className={topbar.itemLabel}>{hasTranslation ? "번역 수정" : "번역 추가"}</span>
                     </button>
                   ) : null}
+                  {hasAnyLyrics ? (
+                    <button {...item(translationOrder + 1, () => {
+                      const lines = hasLyrics ? song.lines : song.musicLyrics!.lines;
+                      void exportLyrics(track, { synced: !unsynced, lines });
+                    })}>
+                      <DownloadIcon className={topbar.itemIcon} />
+                      <span className={topbar.itemLabel}>가사 내보내기</span>
+                    </button>
+                  ) : null}
                   {hasLyrics ? (
-                    <button {...item(9, onDeleteLyrics, true)}>
+                    <button {...item(10, onDeleteLyrics, true)}>
                       <TrashIcon className={topbar.itemIcon} />
                       <span className={topbar.itemLabel}>가사 삭제</span>
                     </button>

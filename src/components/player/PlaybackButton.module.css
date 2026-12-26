@@ -1,0 +1,5 @@
+.recovery[data-recovery] {
+  --button-pad: 0.75rem;
+  --button-size: 2.25rem;
+  font-size: var(--text-meta);
+}

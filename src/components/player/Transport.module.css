@@ -238,11 +238,21 @@
 }
 
 /* 버튼(Button.module.css의 .icon)은 폭(--button-size)만 정하고 높이는 폭을 따르게 해, 줄어들어도 원이다. */
-.buttons button {
+.buttons button:not([data-recovery]) {
   flex: 0 1 auto;
   min-width: 0;
   height: auto;
   aspect-ratio: 1;
+}
+
+.buttons:not([data-compact]):has([data-recovery]) {
+  min-height: min(5.5rem, 25cqi);
+}
+
+.recovery {
+  display: grid;
+  justify-items: center;
+  gap: 0.25rem;
 }
 
 /*

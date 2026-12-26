@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isAirPlayVolumeActive } from "@/lib/airplay";
 import { api } from "@/lib/api";
+import { showToast } from "@/lib/toast";
 import { IDLE_PLAYER, isPlaying, type PlayerState } from "@/lib/player";
 import {
   clampSeekTarget,
@@ -51,7 +52,7 @@ export type Player = {
   durationMs: number;
   volume: number;
   muted: boolean;
-  error: string | null;
+  error: PlayerState["error"];
   /** YouTube Music이 광고를 틀고 있다(Premium이 아닌 계정). */
   ad: boolean;
   readMs: () => number;
@@ -368,12 +369,11 @@ export function usePlayer(
         startMs > 0 ? startMs : undefined,
         restoredDurationMs > 0 ? restoredDurationMs : undefined,
       )
-      .catch((error: unknown) => {
-      if (videoIdRef.current !== videoId) return;
-      const message = error instanceof Error ? error.message : "재생할 수 없습니다.";
-      viewRef.current = { ...viewRef.current, status: "error", error: message };
-      setView((current) => ({ ...current, status: "error", error: message }));
-    });
+      .catch(() => {
+        if (videoIdRef.current !== videoId) return;
+        viewRef.current = { ...viewRef.current, status: "error", error: "load" };
+        setView((current) => ({ ...current, status: "error", error: "load" }));
+      });
   }, [videoId, receive, bumpClock]);
 
   // 앱 시작 시 저장된 재생목록에 곡 길이가 없었더라도 곡 정보(`song.info.durationSec`)가 뒤늦게 도착하면
@@ -408,6 +408,14 @@ export function usePlayer(
   }, []);
 
   const togglePlay = useCallback(() => {
+    if (viewRef.current.error === "account") {
+      void api.connectForPlayback().catch(() => showToast("로그인 창을 열 수 없습니다."));
+      return;
+    }
+    if (viewRef.current.error === "load") {
+      void api.loadTrack(videoIdRef.current, true).catch(() => showToast("곡을 불러올 수 없습니다."));
+      return;
+    }
     // 상태 변화가 엔진에서 돌아오기 전에 효과부터 띄워 누른 즉시 반응하게 한다.
     const action = isPlaying(stateRef.current.status) ? "pause" : "play";
     pendingFlashRef.current = { action, until: performance.now() + FLASH_MATCH_MS };
