@@ -43,6 +43,21 @@ https://github.com/user-attachments/assets/304a1197-5d94-44df-b583-e2e3bc4fdef5
 #### 📝 다중 가사 검색 & AI 줄별 번역
 YouTube Music·LRCLIB·NetEase·QQ Music에서 가사를 한 번에 찾고, 어긋난 싱크를 조절하거나 OpenAI·Claude·Gemini·커스텀 AI로 줄별 한국어 번역을 채워 감상할 수 있습니다.
 
+재생 화면이나 **가사가 있는 곡**의 곡 메뉴에서 **가사 내보내기**를 선택하면 번역을 포함해 싱크 가사는 LRC, 일반 가사는 TXT로 저장됩니다. 한 곡에 가사를 불러오려면 **가사 추가·변경 → 직접 입력 → 파일 열기**에서 LRC 또는 TXT를 선택한 뒤 내용을 확인하고 저장하세요.
+
+번역이나 시각처럼 보이는 원문이 있는 TXT에는 `[MeloDesk TXT v1]` 머리말을 붙이고 번역 줄을 `↳ `로 표시합니다. 이 표시가 없는 TXT 파일은 모두 원문으로 읽습니다. 시각 표기를 싱크로 쓰려면 `.lrc`로 열거나 직접 입력란에 붙여 넣으세요.
+
+직접 입력은 20만 자, 일반 가사 5,000줄, LRC는 번역·간주를 포함해 시각 표기 5,000개까지 지원합니다. 시각이 24시간을 넘거나 반복을 풀었을 때 100만 자를 넘는 LRC는 저장하지 않습니다. 기존 번역을 새 가사에 옮길 때도 반복해서 붙는 번역까지 합쳐 100만 자로 제한합니다. LRC 내보내기는 0.01초 단위이므로 정확한 시각과 가사 구조를 보존하려면 JSON으로 백업하세요.
+
+**설정 → 가사 → 전체 백업**은 현재 저장된 가사와 싱크, 번역만 JSON 파일에 담습니다. **백업 복원**에서 새 곡은 자동으로 추가하고, 가사가 다른 곡은 체크한 곡만 덮어씁니다. 출처나 저장 날짜만 다른 곡은 건너뜁니다. 덮어쓰기 전 가사는 이 기기의 버전 기록에 남습니다. 이전 백업에 들어 있는 버전 기록은 가져오지 않습니다. 복원에 실패하면 이전 상태를 유지합니다.
+
+복원할 때는 임시 디스크 공간이 필요합니다. 백업은 최대 10만 곡, 곡당 16만 줄·40MiB까지 지원하며 JSON 중첩은 128단계까지입니다. 한도를 넘는 기존 파일은 열 수 없습니다. 복원한 곡은 **가사가 있는 곡**에서 50곡씩 **더 불러오기**로 확인할 수 있습니다. 제목을 받지 못한 곡은 영상 ID로 표시합니다.
+
+곡 옆의 **비교**를 누르면 현재 가사와 백업 가사에서 원문, 번역, 싱크가 다른 줄만 나란히 표시됩니다. **차이만 보기**를 끄면 전체 가사를 볼 수 있습니다. **현재 유지**는 체크를 해제하고 **백업 선택**은 체크합니다. 실제 가사는 목록에서 **복원**을 누를 때 바뀝니다.
+
+#### 🎵 긴 플레이리스트 재생과 편집
+긴 플레이리스트는 먼저 받은 곡부터 재생하고 나머지를 이어서 불러옵니다. 그동안 현재 재생목록에서 곡을 지우거나 순서를 바꿀 수 있습니다. 같은 곡이 여러 번 있어도 선택한 항목만 편집하고, 계정의 플레이리스트에서 항목을 구별할 수 없으면 변경하지 않습니다. 현재 재생목록을 새 플레이리스트로 저장할 때는 최대 500곡까지 가능하며, 초과한 목록을 임의로 잘라 저장하지 않습니다.
+
 #### 🪟 방해 없는 미니 플레이어
 항상 위에 띄워 두는 반투명 미니 플레이어와 분리형 재생목록으로 다른 작업 중에도 실시간 가사와 재생을 손쉽게 다룹니다.
 
@@ -50,6 +65,8 @@ YouTube Music·LRCLIB·NetEase·QQ Music에서 가사를 한 번에 찾고, 어�
 5밴드 곡선 이퀄라이저, 크로스페이드, 음량 평준화에 더해 작업 표시줄 재생 컨트롤과 앱 내 자동 업데이트를 제공합니다.
 
 ## 개발 및 기술 문서
+
+**[디자인 시스템](./docs/design-system/DESIGN.md)** · UI 선택 기준, 토큰과 공용 컴포넌트 사용법입니다. [시각 가이드](./docs/design-system/index.html)는 내려받은 `docs/design-system/index.html`을 브라우저에서 직접 열면 됩니다. 설치나 서버가 필요 없으며 앱에는 포함되지 않습니다. 가이드를 갱신할 때만 `npm install` 후 `npm run design`을 실행하세요.
 
 <details>
 <summary><strong>🛠️ 개발, 빌드 및 릴리즈 가이드</strong></summary>
@@ -72,6 +89,23 @@ npm test
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
+
+**Windows 재생 E2E 테스트**
+
+MeloDesk와 5173번 포트의 개발 서버를 종료한 뒤 실행합니다. Windows 오디오 출력 장치와 PATH에 등록된 FFmpeg가 필요합니다.
+
+```bash
+npm run test:e2e
+npm run test:e2e -- --preview
+```
+
+첫 명령은 임시 프로필로 실제 앱을 열어 2,123곡 목록의 자동 로딩과 실패 복구, 중복 곡의 재생 위치, 저장 한도 안내, 재생·일시정지·탐색·자동 전환, 로그인 안내와 다음 곡 재생을 확인합니다. 목록을 기다리는 동안의 편집과 곡 선택, 가사 파일 재입력, 미리보기와 번역의 충돌 거부, 가사 목록 조회, 백업 비교·선택 복원과 화면 복구도 검사합니다.
+
+자동 검사에서는 YouTube Music 응답과 음원을 테스트 데이터와 12초 무음 AAC 파일로 대체하고, 파일 선택기 대신 임시 프로필에 만든 백업을 엽니다. WebView, Tauri IPC, 디코더와 오디오 출력은 앱의 경로를 그대로 사용합니다. Google 로그인과 온라인 스트리밍은 별도 검증 대상입니다.
+
+`--preview`로 실행하면 같은 목록을 직접 확인할 수 있습니다. 목록 끝으로 처음 스크롤하면 연결 오류가 한 번 발생합니다. **다시 시도**를 누르면 다음 페이지부터 스크롤에 맞춰 불러오며 재생을 시작하면 남은 곡도 이어서 받습니다. 창을 닫으면 임시 프로필이 정리됩니다.
+
+테스트 앱에서 **가사가 있는 곡**을 처음 열면 화면 복구 검증을 위해 렌더링 오류가 발생합니다. **다시 시도**를 누르면 테스트 가사 8곡이 표시됩니다. 여기서 직접 내보내거나 백업한 파일은 선택한 경로에 남습니다.
 
 **새 버전 배포**: 5개 버전 매니페스트·락파일(`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`)을 검증하거나 한 번에 갱신할 수 있습니다.
 
@@ -102,7 +136,7 @@ npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
 | `src-tauri/src/audio/` | 네이티브 Rust 오디오 엔진(`engine.rs`, `eq.rs`, `resolver.rs`, `cipher.rs`, `http_source.rs`, `opus_decoder.rs`, `smtc.rs`, `tracking.rs`) |
 | `src-tauri/src/audio/airplay/` | 네이티브 AirPlay 2 스택(DNS-SD 탐색·기기 분류, SRP/HAP 페어링, RTSP, PTP/NTP 클록, RTP 전송, DACP/MediaRemote 원격 제어) |
 | `src-tauri/src/innertube.rs` | InnerTube API 클라이언트(`WEB_REMIX` / `WEB`), `SAPISIDHASH` 인증 헤더 및 쿠키 자동 병합 |
-| `src-tauri/src/music.rs` | 홈 추천, 둘러보기, 아티스트·앨범·플레이리스트 검색/상세(최대 2,000곡), 보관함, 재생 기록, 곡 메뉴, 동적 목록(`upNext`) |
+| `src-tauri/src/music.rs` | 홈 추천, 둘러보기, 아티스트·앨범·플레이리스트 검색/상세, 플레이리스트 이어받기, 보관함, 재생 기록, 곡 메뉴, 동적 목록(`upNext`) |
 | `src-tauri/src/library.rs` | 좋아요·싫어요, 보관함 저장, 구독·피드백, 플레이리스트 생성·수정·삭제·곡 추가/제거/순서 변경 |
 | `src-tauri/src/lyrics_providers.rs` | 다중 가사 제공자(YouTube Music, LRCLIB, NetEase Cloud Music, QQ Music) 병렬 검색·조회 및 LRC 정규화 |
 | `src-tauri/src/songs.rs` `search.rs` `track_info.rs` `oembed.rs` `lrclib.rs` `music_lyrics.rs` | 곡 검색, 자동 생성 음원 정보(oEmbed + InnerTube), LRCLIB·YouTube Music 가사 조회 |
