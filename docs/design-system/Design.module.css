@@ -1,0 +1,491 @@
+.page {
+  font-size: var(--text-body);
+  font-variant-numeric: tabular-nums;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.sheet {
+  position: relative;
+  width: min(68rem, 100% - 4rem);
+  margin-inline: auto;
+  padding-bottom: 5rem;
+}
+
+.header,
+.header h1,
+.header nav,
+.heading,
+.heading label,
+.album,
+.buttons,
+.color {
+  display: flex;
+  align-items: center;
+}
+
+.header,
+.heading {
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.header {
+  padding-block: 1.5rem;
+  background: var(--divider-line) bottom / 100% 1px no-repeat;
+}
+
+.header h1 {
+  font-weight: 800;
+  font-size: var(--text-heading);
+  letter-spacing: -0.035em;
+  gap: 0.5rem;
+}
+
+.header img {
+  width: var(--control-size);
+  height: var(--control-size);
+}
+
+.header h1 span,
+.header nav {
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+  font-weight: 600;
+  letter-spacing: normal;
+}
+
+.header nav {
+  gap: 1.5rem;
+}
+
+.header a {
+  display: grid;
+  align-items: center;
+  min-height: var(--control-size);
+  text-decoration: none;
+}
+
+.sheet main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4rem;
+  padding-top: 2.5rem;
+}
+
+.sheet section {
+  min-width: 0;
+  scroll-margin-top: 1.5rem;
+}
+
+.sheet h2,
+.album h3 {
+  font-size: var(--text-display);
+  letter-spacing: -0.025em;
+}
+
+.sheet h2 {
+  line-height: var(--control-size);
+}
+
+.sheet p {
+  margin-top: 0.25rem;
+  color: var(--fg-muted);
+  line-height: 1.5;
+}
+
+.sheet code {
+  color: var(--fg-muted);
+  font: var(--text-meta) ui-monospace, Consolas, monospace;
+  white-space: nowrap;
+}
+
+.heading label {
+  gap: 0.5rem;
+  min-height: var(--control-size);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.heading input {
+  width: 1.125rem;
+  height: 1.125rem;
+  accent-color: var(--control-on);
+}
+
+.stage {
+  display: grid;
+  grid-template-columns: minmax(22rem, 2fr) 3fr;
+  align-items: center;
+  gap: 2rem;
+  padding: 1.5rem;
+  margin: 1.5rem 0 1rem;
+  border-radius: calc(var(--thumb-radius) + 1.5rem);
+  background-color: var(--glass);
+  backdrop-filter: var(--glass-blur);
+}
+
+.album {
+  gap: 1.5rem;
+}
+
+.art {
+  width: 10rem;
+  border-radius: var(--thumb-radius);
+  box-shadow: var(--shadow-md);
+}
+
+.buttons {
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.album .buttons {
+  margin-inline-start: -0.5rem;
+}
+
+.palette {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.token {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  border-radius: var(--thumb-radius);
+  cursor: pointer;
+}
+
+.band {
+  display: grid;
+  text-align: center;
+  gap: 0.75rem;
+}
+
+.band span {
+  height: 7.5rem;
+}
+
+.band:first-child span {
+  border-radius: var(--thumb-radius) 0 0 var(--thumb-radius);
+}
+
+.band:last-child span {
+  border-radius: 0 var(--thumb-radius) var(--thumb-radius) 0;
+}
+
+.colors {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  row-gap: 0.5rem;
+}
+
+.color {
+  gap: 0.75rem;
+  padding: var(--row-pad);
+  border-radius: var(--row-radius);
+  font-weight: 600;
+}
+
+.color i {
+  flex: none;
+  width: var(--control-size);
+  height: var(--control-size);
+  border-radius: var(--thumb-radius);
+}
+
+.color code {
+  display: block;
+  margin-top: 0.25rem;
+}
+
+.table,
+.icons,
+section > .columns {
+  margin-top: 1.5rem;
+}
+
+.table {
+  display: grid;
+}
+
+.table .token {
+  display: grid;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem var(--row-pad);
+  min-height: 3rem;
+}
+
+.table .token + .token {
+  border-top: var(--row-gap) solid transparent;
+  background-clip: padding-box;
+}
+
+.table code:last-child {
+  text-align: right;
+}
+
+.table .typeRow {
+  grid-template-columns: 2fr 1fr 1fr 6rem;
+  min-height: 4rem;
+}
+
+.typeRow span:nth-child(2) {
+  color: var(--fg-muted);
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3rem;
+}
+
+.columns h3 {
+  font-size: var(--text-heading);
+  letter-spacing: -0.02em;
+}
+
+.examples {
+  padding-block: 1rem;
+}
+
+.examples h3:not(:first-child) {
+  margin-top: 2.5rem;
+}
+
+.examples form {
+  margin-top: 1rem;
+}
+
+.list {
+  min-width: 0;
+  padding: var(--panel-pad);
+  border-radius: calc(var(--row-radius) + var(--panel-pad));
+  background-color: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+
+.list h3 {
+  margin: 0.75rem var(--row-pad);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.list [role="tablist"] {
+  display: grid;
+  margin-bottom: 0.5rem;
+}
+
+.thumb {
+  width: var(--thumb);
+  border-radius: var(--thumb-radius);
+  font-size: var(--icon-md);
+}
+
+.measure {
+  grid-template-columns: var(--control-size) 1fr 9rem 5rem;
+}
+
+.table i {
+  display: block;
+  height: 1rem;
+  background-color: var(--control-on);
+  border-radius: 0.25rem;
+}
+
+.duration {
+  grid-template-columns: 6rem 6rem 1fr 3rem;
+}
+
+.rail {
+  container-type: inline-size;
+  overflow-x: clip;
+  height: 0.25rem;
+  border-radius: var(--control-radius);
+  background-color: var(--glass-active);
+}
+
+.rail i {
+  width: 1rem;
+  margin-top: -0.375rem;
+  border-radius: 50%;
+  transition: translate var(--dur-sm) var(--ease-out);
+}
+
+[data-moved] .rail i {
+  translate: calc(100cqw - 100%) 0;
+}
+
+.icons {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(3.5rem, 1fr));
+  justify-items: center;
+  gap: 1rem 0.5rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .header a:hover,
+  .token:hover code {
+    color: var(--fg);
+  }
+
+  .token:hover {
+    background-color: var(--glass);
+  }
+}
+
+@media (max-width: 60rem) {
+  .header {
+    flex-wrap: wrap;
+  }
+
+  .header nav {
+    order: 1;
+    width: 100%;
+    justify-content: space-between;
+    gap: 0.25rem;
+  }
+
+  .colors {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .columns {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2rem;
+  }
+}
+
+@media (max-width: 48rem) {
+  .sheet {
+    width: calc(100% - 2rem);
+  }
+
+  .header {
+    padding-block: 1rem;
+  }
+
+  .header h1 span {
+    font-size: var(--text-meta);
+  }
+
+  .header img {
+    width: 2rem;
+    height: 2rem;
+  }
+
+  .header button {
+    --button-pad: 0.75rem;
+    font-size: var(--text-meta);
+  }
+
+  .sheet main {
+    padding-top: 1.5rem;
+    gap: 2.5rem;
+  }
+
+  .stage {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+    padding: 1rem;
+    border-radius: calc(var(--thumb-radius) + 1rem);
+  }
+
+  .album {
+    justify-content: center;
+    gap: 1rem;
+  }
+
+  .art {
+    width: min(42%, 9rem);
+  }
+
+  .band {
+    gap: 0.5rem;
+  }
+
+  .band span {
+    height: 4rem;
+  }
+
+  .colors {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .color {
+    padding-inline: 0.25rem;
+    gap: 0.5rem;
+  }
+
+  .color i {
+    width: 2rem;
+    height: 2rem;
+    border-radius: 0.5rem;
+  }
+
+  .table .typeRow {
+    grid-template-columns: 1fr auto;
+    gap: 0.5rem;
+  }
+
+  .typeRow span:nth-child(2) {
+    text-align: right;
+  }
+
+  .table .measure,
+  .table .duration {
+    gap: 0.5rem;
+    padding-inline: 0.25rem;
+  }
+
+  .measure {
+    grid-template-columns: var(--control-size) 1fr 7.25rem 4.25rem;
+  }
+
+  .duration {
+    grid-template-columns: 4.75rem 5.25rem 1fr 3rem;
+  }
+}
+
+@media (max-width: 24rem) {
+  .colors {
+    grid-template-columns: 1fr;
+  }
+
+  .header h1 span {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail i {
+    transition-property: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .list,
+  .stage,
+  .rail {
+    outline: 1px solid CanvasText;
+  }
+
+  /* 색 견본만 원색을 유지한다. 이름과 버튼 경계·초점은 시스템 색을 따른다. */
+  .band span,
+  .color i {
+    forced-color-adjust: none;
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+
+  .table i {
+    background-color: Highlight;
+  }
+}

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480" viewBox="0 0 480 480">
+  <defs>
+    <radialGradient id="planet" cx=".26" cy=".18" r=".83">
+      <stop stop-color="#ffdd85"/><stop offset=".55" stop-color="#fa6b57"/><stop offset="1" stop-color="#a51a51"/>
+    </radialGradient>
+    <filter id="grain"><feTurbulence baseFrequency=".58" numOctaves="3" stitchTiles="stitch"/></filter>
+    <g id="rings" fill="none" stroke="#ffd79c" stroke-width="3">
+      <ellipse rx="278" ry="63"/><ellipse rx="307" ry="75"/><ellipse rx="360" ry="89"/>
+    </g>
+    <clipPath id="front"><path d="M-360 0h720v98h-720z"/></clipPath>
+  </defs>
+  <path fill="#632242" d="M0 0H480V480H0z"/>
+  <g transform="translate(240 240) rotate(-31)">
+    <use href="#rings"/>
+    <circle r="172" fill="url(#planet)"/>
+    <use href="#rings" clip-path="url(#front)"/>
+    <circle cx="-94" cy="-196" r="19" fill="#ffc969"/>
+    <circle cx="77" cy="198" r="27" fill="#ff9471"/>
+  </g>
+  <path filter="url(#grain)" opacity=".32" d="M0 0H480V480H0z"/>
+</svg>

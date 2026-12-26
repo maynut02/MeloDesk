@@ -1,6 +1,45 @@
 # MeloDesk Design System (`DESIGN.md`)
 
-MeloDesk의 UI/UX 설계 원칙과 구현 계약을 정의하는 기준 문서입니다. 모든 신규 화면·컴포넌트·모션·접근성 작업은 이 문서의 토큰과 규칙을 따르며, 의도적인 예외가 필요할 때는 코드 주석에 이유를 남깁니다.
+**AI 작업 순서**: 아래 표에서 작업에 맞는 원본을 먼저 열고, 관련 절과 공통 접근성 규칙(§7)을 읽습니다. 변경 후 §10을 확인합니다. 이 문서는 **선택 기준**, [globals.css](../../src/globals.css)는 **전역 토큰 값**, 각 TSX와 CSS Module은 **API·상태·예외**의 기준입니다. 값이 다르면 현재 구현을 확인하고 문서를 맞춥니다. 예외가 필요하면 사용처에 이유를 남깁니다.
+
+**시각 가이드**: 같은 폴더의 [index.html](index.html)을 브라우저에서 직접 엽니다. 앱과 별개로 동작하며 인터넷 연결이나 개발 서버가 필요 없습니다. [예시 원본](main.tsx)은 앱의 CSS와 컴포넌트를 가져옵니다. 반대로 앱에서 가이드를 가져오거나 예시 앨범의 색을 상수로 옮기지 않습니다.
+
+**갱신**: 아래 코드 경로는 저장소 루트 기준입니다. 이 문서, 예시, 공용 UI 또는 토큰을 바꾼 뒤 루트에서 `npm run design`을 실행해 `docs/design-system/index.html`을 다시 생성합니다. 생성된 파일은 직접 편집하지 않습니다.
+
+### 작업별 진입점
+
+| 만들려는 UI | 먼저 재사용할 원본 | 선택 기준 |
+|---|---|---|
+| 버튼·입력 줄 | [Button.module.css](../../src/components/Button.module.css), [ButtonGroup.module.css](../../src/components/ButtonGroup.module.css), [NewPlaylistForm](../../src/components/tracks/NewPlaylistForm.tsx) | 텍스트는 `.pill`, 그 자리의 주 동작 하나만 `.primary`, 보조는 `.quiet`, 되돌릴 수 없는 동작은 `.danger`. 붙는 요소는 `.group` 안에 한 줄로 배치 (§2) |
+| 아이콘·토글 | [icons](../../src/components/icons.tsx), [IconSwap](../../src/components/IconSwap.tsx), [PlaybackButton](../../src/components/player/PlaybackButton.tsx) | `.icon` + `aria-label`. 단독이면 `.filled`, 보조면 `.muted`. 켜짐은 `aria-pressed`, 패널 열림은 `aria-expanded`. 말풍선은 `data-tooltip=""` (§3·6) |
+| 탭 전환 | [SegmentedTabs](../../src/components/SegmentedTabs.tsx) | `options`, `value`, `onChange`, `label` 전달. `idPrefix` 사용 시 패널은 `id="{접두사}-{값}-panel"`과 `aria-labelledby="{접두사}-{값}"`로 연결. 방향키·Home·End는 컴포넌트가 처리 |
+| 곡 목록·로딩 | [TrackList](../../src/components/tracks/TrackList.tsx), [SkeletonRows](../../src/components/tracks/SkeletonRows.tsx), [Cover](../../src/components/music/Cover.tsx) | 일반 목록은 기본 크기, 큐는 `compact`. 재생 중인 줄은 `aria-current`. 줄 전체와 끝 동작은 **형제 버튼**. 로딩·표지 실패에도 줄 높이 유지 (§2·5·8) |
+| 메뉴·팝오버 | [useMenu](../../src/components/topbar/useMenu.ts), [useFloating](../../src/components/topbar/useFloating.ts), [TopBar.module.css](../../src/components/topbar/TopBar.module.css) | 메뉴 키보드 이동은 `useMenu`, 최상위 층 위치·닫힘은 `useFloating`과 [placeMenu](../../src/components/topbar/floatingPlace.ts). 닫을 때 트리거에 초점 복귀 (§4·6·9) |
+| 편집·확인 창 | [Dialog / DialogFooter](../../src/components/Dialog.tsx), [Dialog.module.css](../../src/components/Dialog.module.css) | `title` 또는 `song` 중 하나. 긴 내용은 `DialogList` / `DialogTextarea`. `unsaved`는 닫기 전, `confirm`은 저장 전 확인 (§7·9) |
+| 결과 안내·오류 | [showToast](../../src/lib/toast.ts), [ToastLayer](../../src/components/Toast.tsx), [TooltipLayer](../../src/components/Tooltip.tsx) | 일시적 결과는 `showToast(message, { tone: "error" })` 등으로 알림. 입력을 고쳐야 하는 오류는 폼 안에도 표시. 루트 레이어를 화면마다 중복 생성하지 않음 (§7) |
+| 배경·재생 화면 | [palette](../../src/lib/palette.ts), [Backdrop](../../src/components/player/Backdrop.tsx), [NowPlayingSheet](../../src/components/player/NowPlayingSheet.tsx), [usePlaybackClock](../../src/components/player/usePlaybackClock.ts) | 배경색과 패널색을 구분. 재생 위치는 필요한 주기의 구독만 사용 (§4·5) |
+| 창 크기·도킹 | [sidePanels](../../src/lib/sidePanels.ts), [PageScroll](../../src/components/PageScroll.tsx), [SidePanel.module.css](../../src/components/side/SidePanel.module.css) | 기존 미디어 쿼리와 `--page-*` 사용. 별도 창은 [미니](../../src/mini/MiniApp.tsx)·[트레이](../../src/tray/TrayMenu.tsx) 진입점도 확인 (§9) |
+
+### 최소 구현 예시
+
+```tsx
+import button from "@/components/Button.module.css";
+import { HeartIcon } from "@/components/icons";
+import { IconSwap } from "@/components/IconSwap";
+
+function LikeToggle({ liked, onToggle }: { liked: boolean; onToggle: () => void }) {
+  return (
+    <button type="button" className={`${button.icon} ${button.muted}`}
+      aria-label="좋아요" aria-pressed={liked} data-tooltip="" onClick={onToggle}>
+      <IconSwap active={liked} on={<HeartIcon solid />} off={<HeartIcon />} />
+    </button>
+  );
+}
+```
+
+- 배치·크기만 사용처 CSS에서 조절합니다(`--button-size`, `--button-icon`, `--button-pad`). 공용 버튼의 호버·눌림·고대비 스타일을 복제하지 않습니다.
+- 조작 불가는 보통 `disabled`로 표시합니다. 화살표로 지나갈 메뉴 항목 등 `aria-disabled`만 쓰는 경우에는 실행도 직접 막습니다.
+- 새 전역 토큰은 기존 역할로 표현할 수 없고 여러 사용처가 공유할 때만 추가합니다. 한 화면만의 값은 해당 모듈에 둡니다. 공용 계약을 바꾸면 관련 예시와 §10 검증 범위도 함께 갱신합니다.
 
 ---
 
@@ -42,8 +81,8 @@ R_outer = R_inner + padding
 - `1rem` 미만의 밀집 구간에 한해 **2px 보조 단계**(`0.125`, `0.375`, `0.625rem`)를 허용합니다. `1rem` 이상에는 사용하지 않습니다.
 - 동심원 모서리를 이루는 컨테이너의 바깥 여백은 상하·좌우를 동일하게 맞춥니다.
 
-### 6단계 글자 크기 (`globals.css`)
-임의의 중간 크기(`14px`, `17px` 등)를 섞지 않고 아래 6단계만 사용합니다. 같은 묶음 안의 위계는 `font-weight`와 `--fg-muted`로 구분합니다. (가사 본문만 창 폭에 비례하는 자체 크기 허용)
+### 일반 6단계 + 가사 전용 1단계 (`globals.css`)
+본문은 `Pretendard Variable`을 상속합니다. 임의의 중간 크기(`14px`, `17px` 등)를 섞지 않고 같은 묶음 안의 위계는 `font-weight`와 `--fg-muted`로 구분합니다. 표의 px는 루트 글자 크기 16px 기준이며 구현에서는 토큰을 씁니다.
 
 | 토큰 | 크기 | 용도 |
 |---|---:|---|
@@ -53,6 +92,7 @@ R_outer = R_inner + padding
 | `--text-title` | `1rem` (16px) | 곡 줄 제목·패널/대화상자 제목 |
 | `--text-heading` | `1.25rem` (20px) | 화면 제목 |
 | `--text-display` | `1.5rem` (24px) | 플레이리스트/아티스트 주인공 제목·재생 화면 곡 제목 |
+| `--text-lyric` | `1.75rem` (기본 28px) | 가사 본문 전용. [설정의 `LYRIC_SIZES`](../../src/lib/settings.ts) 24 / 28 / 34px을 [SongPlayer](../../src/components/player/SongPlayer.tsx)가 가사 영역에 rem으로 적용 |
 
 - **숫자 정렬**: 재생 시간, 남은 시간, 트랙 번호, 카운터에는 반드시 `font-variant-numeric: tabular-nums`를 적용합니다.
 - **시각 포맷 가드 (`src/lib/lyrics.ts`)**:
@@ -70,11 +110,21 @@ R_outer = R_inner + padding
 
 ## 4. OKLCH 표면 시스템 & 동적 앨범 팔레트
 
+| 필요한 역할 | 사용할 토큰 | 주의점 |
+|---|---|---|
+| 기본 배경·번지는 빛 | `--c0` / `--c1` … `--c4` | `@property`의 초깃값이 앱 기본색. 앨범 색은 `Backdrop` 내부에 적용되므로 형제 패널의 색으로 직접 쓰지 않음 |
+| 글자 | `--fg`, `--fg-muted`, `--fg-placeholder` | 제목·본문 / 부제·설명 / 비어 있는 입력칸 안내 순서. 흐린 글씨를 비활성 상태의 유일한 단서로 쓰지 않음 |
+| 배경 위 조작 요소 | `--glass`, `--glass-hover`, `--glass-active` | 투명도 단계. 버튼 종류별 실제 배경은 `Button.module.css`에 위임 |
+| 메뉴·창 / 작은 알림 | `--surface` / `--surface-raised` | 바탕 위 흐림은 `--surface-filter`. 덮개는 사진에 `--cover-scrim`, 모달 뒤에 `--scrim` |
+| 스위치·주 버튼 | `--control-off`, `--control-on`, `--control-hole` | 꺼짐 / 켜짐 바탕 / 켜진 바탕 위의 글자·손잡이. `--control-on` 위에 흰 글자를 올리지 않음 |
+| 파괴적 동작 | `--danger`, `--danger-glass`, `--danger-glass-hover` | 앨범 색과 무관. 일반 강조나 좋아요 표시에는 사용하지 않음 |
+| 경계·깊이 | `--divider-line`, `--focus-ring`, `--focus-inset`, `--shadow-sm` … `--shadow-xl` | 구분선 / 키보드 초점 / 입력칸 내부 초점. 그림자는 말풍선 → 토스트·표지 → 펼침 패널 → 모달 순 |
+
 - **색상 추출 (`src/lib/palette.ts`)**: 앨범아트 중앙 정사각형(`48×48` 캔버스)에서 우세 색상을 추출해 OKLCH 공간으로 변환하고, 흰 텍스트 가독성과 비형광 톤을 위해 밝기·채도를 제한합니다(`BASE_L: 0.22`, `SURFACE_LIFT: 0.12`, `SURFACE_ALPHA: 0.82`, `MAX_C: 0.14`, `SURFACE_MAX_C: 0.05`).
 - **파생 표면 토큰 (`:root, [data-surface]`)**: `--surface`로부터 상대 색 문법(`oklch(from var(--surface) ...)`)으로 `--control-off`, `--control-on`, `--control-hole`, `--divider`, `--surface-raised`, `--focus-ring`, 색조를 맞춘 다층 `--shadow-sm`~`--shadow-xl`을 계산합니다.
   - 자체 `--surface`를 지정하는 영역(`NowPlayingSheet`, `TooltipLayer` 등)은 반드시 `data-surface=""` 속성을 함께 부여해 파생 토큰이 해당 바탕색에서 다시 계산되도록 합니다.
 - **중첩 `backdrop-filter` 금지**: `backdrop-filter`가 걸린 부모 안에 또 다른 블러 오버레이(메뉴·되묻기 패널·음량바)가 들어가면 Chromium 합성기에서 안쪽 블러가 뒤 배경을 보지 못합니다. 바탕과 `--surface-filter`는 본체가 아닌 `::before` 의사 요소에 분리해 칠합니다(`Dialog.module.css`, `MiniPlayer.module.css`).
-- **상속 변수 전환 범위 분리**: `:root`의 `--page-left`·`--page-right`와 `:root[data-player-expanded]`의 `--surface`는 문서 전체 스타일 재계산을 막기 위해 즉시 전환(`--surface`는 `0s step-end var(--player-expand)`)하고, 영향을 받는 요소가 각자 GPU 속성(`translate`, `transform`, `opacity`)만 `--side-slide` / `--side-ease`로 동기화합니다. 반면 `NowPlayingSheet` 내부(`.root`)의 `--surface`는 곡이 바뀔 때 `Backdrop`과 함께 색이 자연스럽게 녹아들도록 `transition: --surface var(--ambient-surface-dur) ease`(`1.4s`, `prefers-reduced-motion: reduce`에서는 `0ms`)를 유지해 접기 알약·메뉴·대화상자의 색을 매끄럽게 전환합니다.
+- **상속 변수 전환 범위 분리**: 문서 전체의 스타일 재계산을 막기 위해 `:root`의 `--page-left`·`--page-right`는 즉시 바꾸고, `:root[data-player-expanded]`의 `--surface`는 시트가 덮은 뒤 한 번만 바꿉니다(`0s step-end var(--player-expand)`). 도킹 시 각 요소가 `--side-slide` / `--side-ease`에 맞춰 자기 위치를 전환합니다(토스트는 `translate`, 미니 플레이어는 `left`·`right`). 반면 `NowPlayingSheet` 내부의 `--surface`는 곡 변경 시 `Backdrop`과 함께 `--ambient-surface-dur`(`1.4s`, 움직임 줄이기에서는 `0ms`) 동안 색을 전환합니다.
 - **투명도 축소 대응 (`prefers-reduced-transparency: reduce`)**: `--surface-filter`·`--glass-blur`를 `none`으로 끄고 불투명 `--surface` / `--surface-raised`로 전환합니다.
 
 ---
@@ -89,9 +139,9 @@ R_outer = R_inner + padding
 - **합성기 전용 속성 원칙**:
   - `transition: all` **금지**.
   - 고빈도 인터랙션에서 `width`·`height`·`top`·`left`·`right`·`bottom`·`margin`·`padding` 전환을 피하고 `transform`·`translate`·`opacity`·`clip-path`를 사용합니다.
-  - 가사 비활성 줄의 피사계 심도 블러(`filter: blur(calc(var(--distance) * 0.55px))`)는 호버 배경 박스 번짐을 막기 위해 버튼 전체가 아닌 글자 요소(`:is(.text, .translation)`)에만 한정합니다.
+  - [가사 비활성 줄](../../src/components/player/LyricsView.module.css)의 블러는 `data-distance="1"`~`"4"`에 따라 `0.55px`~`2.2px`로 **고정**하고 글자 요소(`:is(.text, .translation)`)에만 적용합니다. `filter`를 보간하지 않고 `opacity`로 강조합니다.
   - 간주 슬롯(`.interlude`, `LyricsView.module.css`)은 `ResizeObserver` 스래싱을 막기 위해 고정 높이(`1.2em`)를 유지하되, 비활성 상태에서도 빈 구멍으로 숨기지 않고 은은한 `...` 마커를 거리 기반 블러와 함께 상시 표시하며, 활성(`data-open`) 시 선명하게 밝아지며 호흡·진행률 채움을 재생합니다. `[data-browsing]`, `prefers-reduced-motion`, `forced-colors: active`에서는 블러를 즉시 해제합니다.
-- **미니 플레이어 `shape()` 시크바/음량바 모핑 (`MiniPlayer.module.css`, `MiniPill.module.css`)**:
+- **미니 플레이어 `shape()` 시크바/음량바 모핑**: [MiniPillShared](../../src/components/player/MiniPillShared.tsx)와 [MiniPillProgress.module.css](../../src/components/player/MiniPillProgress.module.css)가 공통 구현입니다. `MiniPlayer.module.css`와 `MiniPill.module.css`는 각각 앱 내부와 별도 창의 배치를 담당합니다.
   - 등록 `@property` (`--mini-rise`, `--mini-vol`, `--mini-bar`, `inherits: true`)와 `clip-path: shape(...)` 윤곽선 오려내기, `color-mix(in oklch, ...)` 색 혼합으로 알약 위로 부드럽게 솟아오르고 두께(`0.5rem ↔ 0.75rem`)가 변하는 시그니처 모핑을 유지합니다. 터치/거친 포인터(`hover: none`, `pointer: coarse`) 조작과 `pointercancel` / 비정상 `lostpointercapture` 시 `seek` 미확정 복구, `forced-colors`·`reduced-motion` 가드를 함께 보장합니다.
 - **차분한 단색 펄스 스켈레톤 (`Skeleton.module.css`, `globals.css`)**:
   - 모든 로딩 스켈레톤은 과한 유리 광택이나 빛줄기 쉬머 없이 공용 `Skeleton.module.css`의 차분한 단색 `opacity` 펄스(`1.5s ease-in-out infinite alternate`, `opacity: 0.55`)와 낮은 명도의 2단 톤(`--skeleton: rgb(255 255 255 / 0.07)`, `--skeleton-subtle: rgb(255 255 255 / 0.045)`)을 공유합니다.
@@ -108,11 +158,13 @@ R_outer = R_inner + padding
 | `--dur-sm` | `150ms` | 호버·초점 색/투명도, 빠른 닫힘 |
 | `--dur-md` | `200ms` | 목록/메뉴 배경, 오버레이 페이드 |
 | `--dur-lg` | `250ms` | 스포트라이트 검색·대화상자 닫힘·토스트 진입 |
-| `--dur-xl` | `300ms` | 메뉴 펼침(`--morph-open-dur`), 드릴다운 이동, `IconSwap` 모핑 |
+| `--dur-xl` | `300ms` | 드릴다운 등 패널 안 화면 전환. 메뉴의 실제 펼침 시간은 별도 계산 |
 | `--dur-2xl` | `400ms` | 대화상자 열림, 검색 결과 캐스케이드 등장 |
 | `--dur-3xl` | `500ms` | 재생 서랍·가사 탭 슬라이드 전환 |
 | `--side-slide` | `420ms` | 고정 옆 패널·페이지·미니 플레이어·토스트 동기 수평 이동 |
 | `--player-expand` / `--player-collapse` | `500ms` / `620ms` | 전체 화면 재생 시트 펼침(`cubic-bezier(0.3, 0, 0, 1)`)·접힘(`cubic-bezier(0.4, 0, 0.2, 1)`), 드래그 릴리즈 시에도 `--fold`를 자연스럽게 보간 |
+
+[useMorphDuration](../../src/components/topbar/morphDuration.ts)이 이동 거리에 따라 `--morph-open-dur` / `--morph-close-dur`를 정합니다. 일반 메뉴는 열기 220~420ms·닫기 130~260ms, `data-side`는 180~240ms·130~170ms, 움직임 줄이기는 모두 0ms입니다.
 
 ### 이징 곡선
 - **기본 진입·상호작용·퇴장**: `--ease-out: cubic-bezier(0.23, 1, 0.32, 1)` (Emil Kowalski 강감속 커브).
@@ -168,6 +220,12 @@ R_outer = R_inner + padding
 
 ## 9. Windows Tauri v2 데스크톱 인체공학
 
+| 기준 | 레이아웃 결정 |
+|---|---|
+| `≤ 640px` | `useCompactTopBar()`로 검색을 단일 버튼으로 축소. `Dialog`는 하단 시트로 전환 |
+| `≤ 860px` | `useNarrowPlayer()`로 재생 화면을 한 열로 전환 |
+| `≥ 76rem` | `useDockable()`일 때만 좌우 패널 고정 가능. `useDockMark()`가 루트의 `data-nav-docked` / `data-queue-docked`와 여백을 동기화 |
+
 - **커스텀 타이틀바 Pointer Events 드래그 (`src/lib/bridge.ts`)**:
   - `mousedown` 대신 `pointerdown` / `pointermove` / `pointerup` / `pointercancel`을 `window` 캡처 단계에서 처리해 마우스·Windows 2-in-1 터치스크린·스타일러스를 모두 지원합니다.
   - `4px` 이동 임계값 이후에 `plugin:window|start_dragging`을 호출해 더블클릭·더블탭 최대화(`450ms`, 마우스 `6px` / 터치 `24px` 허용 오차)가 Win32 모달 드래그 루프에 삼켜지지 않게 합니다.
@@ -181,7 +239,8 @@ R_outer = R_inner + padding
 
 ## 10. UI 변경 전 검증 체크리스트
 
-1. **정적 검사**: `npm run typecheck`, `npm run lint`, `npm run build` 통과.
-2. **UI 크래프트 감사**: `audit_ui_craft.py` 실행 시 에러 0건(`transition: all`, `ease-in`, 무가드 `outline: none`, `prefers-reduced-motion` 누락, `< 28px` 히트 영역 등).
-3. **고대비 & 축소 모션 확인**: Edge DevTools / CDP `forced-colors: active` 및 `prefers-reduced-motion: reduce` 에뮬레이션에서 모든 활성 상태·슬라이더·탭·오버레이 가독성 검증.
-4. **경계 뷰포트 확인**: `1216×800`(우측 `QueueDock` 단독 도킹 시 토스트/미니플레이어), 긴 제목 툴팁(넘침·세로 클램프), `480×860`·`480×600` 좁은 창 레이아웃 검증.
+- [ ] **재사용**: 새 색·크기·모션 값보다 기존 토큰과 컴포넌트를 먼저 확인합니다. `--panel-pad` 변경 시 `PANEL_PAD_REM`, 줄 높이 변경 시 `TrackList`의 `estimateRowStride`와 `SkeletonRows`도 대조합니다.
+- [ ] **상태**: 해당하는 기본·호버·키보드 초점·눌림·선택·비활성, 로딩·빈 결과·오류·긴 제목을 확인합니다. 탭 순서, 방향키, Escape 한 번에 한 층 닫기와 포커스 복귀도 확인합니다.
+- [ ] **환경**: Edge DevTools에서 `forced-colors: active`, `prefers-contrast: more`, `prefers-reduced-motion: reduce`, `prefers-reduced-transparency: reduce`를 각각 확인합니다. 스크럽·재정렬은 포인터 취소도 확인합니다.
+- [ ] **크기**: `480×600`·`480×860` 좁은 창, `1216×800` 우측 큐만 고정한 창, 125%·150% 배율에서 잘림·줄 간격·토스트와 미니 플레이어 위치를 확인합니다.
+- [ ] **실행**: `npm run lint`, `npm run build`(타입 검사 포함). 공용 스타일은 `npm run design`으로 갱신한 [index.html](index.html)에서 비교하고, 실제 창 동작·재생·도킹은 `npm run tauri:dev`에서 확인합니다. 시각 가이드는 네이티브 앱 테스트를 대신하지 않습니다.

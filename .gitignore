@@ -48,6 +48,7 @@ Desktop.ini
 $RECYCLE.BIN/
 
 # Editors & IDEs
+/.mixdog/project.id
 .vscode/*
 !.vscode/extensions.json
 .idea/

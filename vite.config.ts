@@ -13,6 +13,9 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5173,
     strictPort: true,
+    // Vite 기본 차단 목록을 유지하고, 로컬 전용 가이드도 제공하지 않는다.
+    fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/docs/design-system/**"] },
+    watch: { ignored: ["**/docs/design-system/**"] },
   },
   build: {
     outDir: "dist",
