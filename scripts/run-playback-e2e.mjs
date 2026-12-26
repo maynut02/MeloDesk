@@ -25,7 +25,7 @@ try {
     const lyrics = Array.from({ length: 102 }, (_, i) => ({
       videoId: "MDE" + String(i).padStart(8, "0"), source: "manual", synced: false,
       createdAt: date, updatedAt: date,
-      lines: Array.from({ length: i === 100 ? 101 : 1 }, (_, n) => ({ startMs: 0, text: `복원 ${i}-${n}` })),
+      lines: Array.from({ length: i === 100 ? 601 : 1 }, (_, n) => ({ startMs: 0, text: `복원 ${i}-${n}` })),
     }));
     await writeFile(join(roaming, "sample.json"), JSON.stringify({ format: "MeloDesk.lyrics", version: 1, lyrics }));
   }
@@ -35,14 +35,28 @@ try {
   let finish;
   const result = new Promise((resolve) => { finish = resolve; });
   server = await createServer({
-    server: { host: "127.0.0.1", port: 5173, strictPort: true, hmr: false },
+    cacheDir: "node_modules/.vite-e2e",
+    server: { host: "127.0.0.1", port: 15173, strictPort: false, hmr: false },
     define: { "import.meta.env.E2E_PREVIEW": JSON.stringify(preview) },
     plugins: [{
       name: "melodesk-playback-test",
       enforce: "pre",
-      transformIndexHtml: { order: "pre", handler: (html) => html.replace("/src/main.tsx", "/tests/e2e/playback.ts") },
+      transformIndexHtml: {
+        order: "pre",
+        handler(html) {
+          if (!preview && html.includes('src="/src/mini/')) {
+            return html.replace("</body>", '<script type="module" src="/tests/e2e/mini.ts"></script></body>');
+          }
+          return html.replace("/src/main.tsx", "/tests/e2e/playback.ts");
+        },
+      },
       // The synthetic video IDs have no public artwork.
       transform(code, id) {
+        if (id.endsWith("/src/components/player/NowPlayingSheet.tsx")) {
+          return code.replace(/function SheetView\(.*?\) \{/, `$&
+            if (expanded && document.documentElement.hasAttribute("data-e2e-fail-player")) throw new Error("Test player failure");
+          `);
+        }
         if (id.endsWith("/src/pages/lyrics/LyricsPage.tsx")) {
           return code.replace("export function LyricsPage() {", `export function LyricsPage() {
             if (document.documentElement.hasAttribute("data-e2e-fail-lyrics")) throw new Error("Test render failure");
@@ -66,15 +80,18 @@ try {
     }],
   });
   await server.listen();
+  const address = server.httpServer.address();
+  if (!address || typeof address === "string") throw new Error("테스트 서버 주소를 확인할 수 없습니다.");
   const exe = resolve(process.env.CARGO_TARGET_DIR ?? "src-tauri/target", "debug/melodesk.exe");
   app = spawn(exe, [], { stdio: "inherit", env: {
     ...process.env, MELODESK_E2E: "1", MELODESK_E2E_BACKUP: preview ? "0" : "1",
+    MELODESK_E2E_PORT: String(address.port),
     APPDATA: roaming, LOCALAPPDATA: join(profile, "local"),
     WEBVIEW2_USER_DATA_FOLDER: join(profile, "webview"),
   } });
   const exited = once(app, "exit");
   if (!preview) {
-    timer = setTimeout(() => finish("FAIL WebView 테스트 시간 초과"), 60_000);
+    timer = setTimeout(() => finish("FAIL WebView 테스트 시간 초과"), 120_000);
     const outcome = await Promise.race([result, exited.then(() => "FAIL 앱이 먼저 종료되었습니다.")]);
     if (outcome !== "PASS") throw new Error(outcome);
   } else {

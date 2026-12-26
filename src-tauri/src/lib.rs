@@ -62,6 +62,18 @@ use window_mode::{
 const WINDOW_STATE_FILE: &str = "window_state.json";
 const MAX_HTTP_REDIRECTS: usize = 5;
 
+fn dev_server_port() -> u16 {
+    #[cfg(all(debug_assertions, feature = "e2e"))]
+    if e2e::enabled() {
+        return std::env::var("MELODESK_E2E_PORT")
+            .ok()
+            .and_then(|port| port.parse().ok())
+            .filter(|&port| port >= 1024)
+            .expect("missing WebView test server port");
+    }
+    5173
+}
+
 fn is_allowed_app_navigation_for(url: &url::Url, debug_mode: bool) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
@@ -82,7 +94,7 @@ fn is_allowed_app_navigation_for(url: &url::Url, debug_mode: bool) -> bool {
     debug_mode
         && url.scheme() == "http"
         && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
-        && url.port() == Some(5173)
+        && url.port() == Some(dev_server_port())
 }
 
 pub(crate) fn is_allowed_app_navigation(url: &url::Url) -> bool {
@@ -372,6 +384,16 @@ fn resolve_app_data_dir(app: &tauri::App) -> PathBuf {
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(all(debug_assertions, feature = "e2e"))]
+    let context = {
+        let mut context = context;
+        if e2e::enabled() {
+            context.config_mut().build.dev_url.as_mut().expect("dev URL")
+                .set_port(Some(dev_server_port())).expect("loopback URL");
+        }
+        context
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(state) = app.try_state::<AppState>() {
@@ -816,7 +838,7 @@ pub fn run() {
             mini_start_resize,
             mini_set_queue_open
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }
 
