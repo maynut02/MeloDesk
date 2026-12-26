@@ -955,6 +955,8 @@ async fn probe_byte_range(
         };
         let status = resp.status();
         if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
+            #[cfg(test)]
+            eprintln!("[range] secondary HTTP {}", status.as_u16());
             log::debug!(
                 "Stream range probe bytes={start}-{end} rejected with HTTP {}",
                 status.as_u16()
@@ -1030,6 +1032,8 @@ async fn fetch_initial_chunk_probe(
         };
         let status = resp.status();
         if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
+            #[cfg(test)]
+            eprintln!("[range] initial HTTP {}", status.as_u16());
             log::debug!(
                 "Initial chunk probe bytes=0-{end} rejected with HTTP {}",
                 status.as_u16()
@@ -2008,9 +2012,14 @@ async fn run_yt_dlp_json(
         Some(Ok(res)) => res.map_err(|e| ResolveError::Unavailable(e.to_string()))?,
     };
 
+    #[cfg(test)]
+    eprintln!("[fallback] authenticated={} exit={:?} bytes={}", cookie_file.is_some(), output.status.code(), output.stdout.len());
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        log::debug!("yt-dlp exited with {}: {}", output.status, stderr.trim());
+        #[cfg(test)]
+        eprintln!("[fallback] format={} sign-in={} challenge={} encode={}", stderr.contains("format is not available"),
+            stderr.contains("Sign in"), stderr.contains("challenge"), stderr.contains("UnicodeEncodeError"));
+        log::debug!("yt-dlp exited with {}", output.status);
         return Err(ResolveError::Unavailable(ERR_UNAVAILABLE.to_string()));
     }
 
@@ -2020,8 +2029,11 @@ async fn run_yt_dlp_json(
         .find(|line| line.trim_start().starts_with('{'))
         .ok_or_else(|| ResolveError::Unavailable(ERR_UNAVAILABLE.to_string()))?;
 
-    serde_json::from_str(json_line)
-        .map_err(|_| ResolveError::Unavailable(ERR_UNAVAILABLE.to_string()))
+    serde_json::from_str(json_line).map_err(|_e| {
+        #[cfg(test)]
+        eprintln!("[fallback] JSON error category={:?} at {}", _e.classify(), _e.column());
+        ResolveError::Unavailable(ERR_UNAVAILABLE.to_string())
+    })
 }
 
 async fn resolve_via_yt_dlp(
@@ -2106,6 +2118,8 @@ async fn select_probed_yt_dlp_candidate(
     cancel: &AtomicBool,
 ) -> Result<Option<ResolvedAudio>, ResolveError> {
     let entries = extract_yt_dlp_candidates(info);
+    #[cfg(test)]
+    eprintln!("[fallback] candidate count={}", entries.len());
     if entries.is_empty() {
         return Ok(None);
     }

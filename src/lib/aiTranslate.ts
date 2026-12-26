@@ -159,8 +159,8 @@ export function formatAiConfigSummary(config: AiConfigSummary | null): string {
   if (configured.length === 0) return "미설정";
   const active = resolveActiveSelection(config);
   if (active && active.model) {
-    const base = `${AI_PROVIDER_META[active.provider].label} · ${active.model}`;
-    return config.options.polish ? `${base} · 2단계` : base;
+    const base = `${AI_PROVIDER_META[active.provider].label}, ${active.model}`;
+    return config.options.polish ? `${base}, 2단계` : base;
   }
   return `${configured.length}개 연결됨`;
 }
@@ -242,6 +242,17 @@ export function testAiProvider(input: TestAiProviderInput): Promise<TestAiProvid
 
 export function translateLyricsToKorean(input: TranslateLyricsInput): Promise<TranslateLyricsResult> {
   return api.translateLyricsWithAi(input);
+}
+
+/** 번역 요청 뒤에 직접 편집한 줄은 응답으로 덮어쓰지 않는다. */
+export function mergeTranslationDraft(
+  requested: readonly string[],
+  current: readonly string[],
+  translated: readonly string[],
+): string[] {
+  return current.map((value, index) =>
+    value !== requested[index] ? value : (translated[index] ?? value).replace(/\r?\n/g, " ").trim(),
+  );
 }
 
 export function cancelAiTranslation(requestId: string): Promise<boolean> {

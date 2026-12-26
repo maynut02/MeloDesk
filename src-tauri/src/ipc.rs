@@ -13,7 +13,7 @@ use crate::error::{
 use crate::innertube::InnerTube;
 use crate::library;
 use crate::lrclib::fetch_lrclib_lyrics;
-use crate::lyrics::{read_lyrics_text, MAX_SHIFT_MS};
+use crate::lyrics::{parse_manual_lyrics, MAX_SHIFT_MS};
 use crate::lyrics_providers::{
     fetch_netease_lyrics, fetch_qqmusic_lyrics, is_valid_qq_song_mid, search_lyrics_all,
 };
@@ -58,6 +58,7 @@ const MAX_NEW_PLAYLIST_TRACKS: usize = 500;
 
 pub struct AppState {
     pub db: Arc<Database>,
+    pub(crate) lyrics_backup: crate::lyrics_restore::Pending,
     pub cache: Arc<LookupCache>,
     pub account: AccountManager,
     pub ai: AiTranslateManager,
@@ -235,6 +236,14 @@ fn read_move_target(val: &Value) -> AppResult<MoveTarget> {
     Err(AppError::user(BAD_REQUEST))
 }
 
+fn read_entry_id(value: &Value) -> AppResult<Option<&str>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_str().filter(|id| is_continuation_token(id)).map(Some)
+        .ok_or_else(|| AppError::user(BAD_REQUEST))
+}
+
 fn read_audio_quality(val: &Value) -> AppResult<AudioQuality> {
     match val.as_str() {
         Some("high") => Ok(AudioQuality::High),
@@ -375,6 +384,12 @@ fn is_mini_allowed_channel(channel: &str) -> bool {
     )
 }
 
+fn window_allows_channel(label: &str, channel: &str) -> bool {
+    label == "main"
+        || (is_mini_window_label(label) && is_mini_allowed_channel(channel))
+        || (label == MINI_WINDOW_LABEL && channel == "player:connect")
+}
+
 /// Direct typed IPC payload serialized once by Tauri without building intermediate `serde_json::Value` trees.
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -385,6 +400,11 @@ pub enum IpcData {
     Song(Option<Box<Song>>),
     SongPreview(Option<SongPreview>),
     Tracks(Vec<Track>),
+    LyricsPage { tracks: Vec<Track>, total: usize },
+    StoredLyrics(Option<Lyrics>),
+    BackupPreview(Option<crate::lyrics_restore::Preview>),
+    BackupComparison(crate::lyrics_restore::Comparison),
+    BackupResult(crate::lyrics_restore::Restored),
     LyricsCandidates(Vec<LyricsCandidate>),
     SaveLyricsResult(SaveLyricsResult),
     TranslatedCount {
@@ -443,9 +463,7 @@ pub async fn ipc_call(
     channel: String,
     args: Vec<Value>,
 ) -> Result<IpcResponse, String> {
-    let label = window.label();
-    let allowed = label == "main" || (is_mini_window_label(label) && is_mini_allowed_channel(&channel));
-    if !allowed {
+    if !window_allows_channel(window.label(), &channel) {
         return Ok(IpcResponse::err("허용되지 않은 요청입니다."));
     }
 
@@ -475,6 +493,18 @@ async fn dispatch(
             Ok(IpcData::SongSearchPage(page))
         }
         "songs:get" => {
+            #[cfg(all(debug_assertions, feature = "e2e"))]
+            if crate::e2e::enabled() {
+                let mut song = crate::e2e::song(arg(args, 0));
+                if let Some(s) = &mut song {
+                    if let Some(stored) = crate::lyrics_store::read_lyrics(&state.db, &s.video_id)? {
+                        s.lines = stored.lines;
+                        s.lyrics_source = Some(stored.source);
+                        s.lyrics_synced = stored.synced;
+                    }
+                }
+                return Ok(IpcData::Song(song.map(Box::new)));
+            }
             let song = match arg(args, 0).as_str() {
                 Some(vid) => find_song(&state.db, &state.cache, &state.yt, vid, true).await?,
                 None => None,
@@ -482,6 +512,18 @@ async fn dispatch(
             Ok(IpcData::Song(song.map(Box::new)))
         }
         "songs:preview" => {
+            #[cfg(all(debug_assertions, feature = "e2e"))]
+            if crate::e2e::enabled() {
+                let preview = crate::e2e::song(arg(args, 0)).map(|s| SongPreview {
+                    has_lyrics: crate::lyrics_store::read_lyrics(&state.db, &s.video_id)
+                        .is_ok_and(|lyrics| lyrics.is_some()),
+                    video_id: s.video_id,
+                    title: s.title,
+                    artist: s.artist,
+                    art_track: s.art_track,
+                });
+                return Ok(IpcData::SongPreview(preview));
+            }
             let song = match arg(args, 0).as_str() {
                 Some(vid) => find_song(&state.db, &state.cache, &state.yt, vid, false).await?,
                 None => None,
@@ -497,9 +539,84 @@ async fn dispatch(
         }
         "songs:withLyrics" => {
             let limit = read_int(arg(args, 0), MAX_LYRIC_SONGS, 1, MAX_LYRIC_SONGS);
-            let tracks =
-                find_songs_with_lyrics(&state.db, &state.cache, &state.yt, limit).await?;
-            Ok(IpcData::Tracks(tracks))
+            let offset = read_int(arg(args, 1), 0, 0, i64::MAX as usize);
+            let (ids, total) = crate::lyrics_store::lyrics_page(&state.db, offset, limit)?;
+            #[cfg(all(debug_assertions, feature = "e2e"))]
+            if crate::e2e::enabled() {
+                let tracks = ids.into_iter().map(|id| {
+                    let Some(song) = crate::e2e::song(&Value::String(id.clone())) else {
+                        return crate::songs::unavailable_track(id);
+                    };
+                    Track {
+                        video_id: song.video_id, title: song.title, artist: song.artist,
+                        set_video_id: None,
+                        duration_sec: Some(12), art_track: Some(true), rank: None, rank_trend: None, plays: None,
+                    }
+                }).collect();
+                return Ok(IpcData::LyricsPage { tracks, total });
+            }
+            let tracks = find_songs_with_lyrics(&state.cache, &state.yt, ids).await;
+            Ok(IpcData::LyricsPage { tracks, total })
+        }
+        "lyrics:previewBackup" => {
+            #[cfg(all(debug_assertions, feature = "e2e"))]
+            let fixture = crate::e2e::backup_fixture();
+            #[cfg(not(all(debug_assertions, feature = "e2e")))]
+            let fixture = None;
+            let path = if let Some(path) = fixture {
+                path
+            } else if let Some(path) = crate::lyrics_export::choose_path(app, None, "json").await? {
+                path
+            } else {
+                return Ok(IpcData::BackupPreview(None));
+            };
+            let pending = Arc::clone(&state.lyrics_backup);
+            let db = Arc::clone(&state.db);
+            let preview = tokio::task::spawn_blocking(move || crate::lyrics_restore::preview(&db, &pending, path))
+                .await.map_err(|e| AppError::internal(e.to_string()))??;
+            Ok(IpcData::BackupPreview(Some(preview)))
+        }
+        "lyrics:compareBackup" => {
+            let token = arg(args, 0).as_str().ok_or_else(|| AppError::user(BAD_REQUEST))?.to_owned();
+            let video_id = read_video_id(arg(args, 1))?;
+            let pending = Arc::clone(&state.lyrics_backup);
+            let db = Arc::clone(&state.db);
+            let comparison = tokio::task::spawn_blocking(move || {
+                crate::lyrics_restore::compare(&db, &pending, &token, &video_id)
+            }).await.map_err(|e| AppError::internal(e.to_string()))??;
+            Ok(IpcData::BackupComparison(comparison))
+        }
+        "lyrics:applyBackup" | "lyrics:cancelBackup" => {
+            let token = arg(args, 0).as_str().ok_or_else(|| AppError::user(BAD_REQUEST))?;
+            let pending = crate::lyrics_restore::take(&state.lyrics_backup, token)?;
+            if channel == "lyrics:cancelBackup" {
+                return Ok(IpcData::Null);
+            }
+            let overwrite_ids = arg(args, 1).as_array().ok_or_else(|| AppError::user(BAD_REQUEST))?
+                .iter().map(|id| read_video_id_str(id).map(str::to_owned))
+                .collect::<AppResult<_>>()?;
+            let db = Arc::clone(&state.db);
+            let result = tokio::task::spawn_blocking(move || pending.apply(&db, overwrite_ids))
+                .await.map_err(|e| AppError::internal(e.to_string()))??;
+            Ok(IpcData::BackupResult(result))
+        }
+        "lyrics:stored" => {
+            let id = read_video_id_str(arg(args, 0))?;
+            let stored = crate::lyrics_store::read_lyrics(&state.db, id)?;
+            Ok(IpcData::StoredLyrics(stored.map(|s| Lyrics { synced: s.synced, lines: s.lines })))
+        }
+        "lyrics:export" | "lyrics:backup" => {
+            let export = if channel == "lyrics:backup" {
+                crate::lyrics_export::Export::Backup
+            } else {
+                let name = arg(args, 0).as_str().ok_or_else(|| AppError::user(BAD_REQUEST))?;
+                let synced = arg(args, 1).as_bool().ok_or_else(|| AppError::user(BAD_REQUEST))?;
+                let text = arg(args, 2).as_str().filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                    .ok_or_else(|| AppError::user(BAD_REQUEST))?;
+                crate::lyrics_export::Export::Song { name: name.to_owned(), synced, text: text.to_owned() }
+            };
+            let saved = crate::lyrics_export::save(app, Arc::clone(&state.db), export).await?;
+            Ok(IpcData::Bool(saved))
         }
         "lyrics:search" => {
             let input = read_lyrics_search(arg(args, 0))?;
@@ -565,13 +682,13 @@ async fn dispatch(
                         },
                     )
                 }
-                SaveLyricsRequest::Manual { text } => {
+                SaveLyricsRequest::Manual { text, preview } => {
                     if text.chars().count() > MAX_LRC_LENGTH {
                         return Err(AppError::user("가사가 너무 깁니다."));
                     }
-                    let l = read_lyrics_text(&text, &text);
-                    if l.lines.is_empty() {
-                        return Err(AppError::user("가사를 찾을 수 없습니다."));
+                    let l = parse_manual_lyrics(&text).map_err(AppError::user)?;
+                    if preview.as_ref().is_some_and(|shown| shown != &l) {
+                        return Err(AppError::user("미리보기와 저장할 가사가 다릅니다. 입력 형식을 확인해 주세요."));
                     }
                     (LyricsSource::Manual, None, l)
                 }
@@ -637,7 +754,8 @@ async fn dispatch(
                 translations.push(s);
             }
             let seed = read_translation_seed(arg(args, 2))?;
-            match save_translations_or_seed(&state.db, vid, &translations, seed)? {
+            let expected = Lyrics::deserialize(arg(args, 3)).map_err(|_| AppError::user(BAD_REQUEST))?;
+            match save_translations_or_seed(&state.db, vid, &translations, seed, &expected)? {
                 SaveTranslationsResult::Saved => {
                     let count = translations.iter().filter(|t| !t.trim().is_empty()).count();
                     Ok(IpcData::TranslatedCount {
@@ -704,6 +822,20 @@ async fn dispatch(
         "music:album" => {
             let id = read_music_id_str(arg(args, 0))?;
             Ok(IpcData::Collection(state.music.fetch_album(id).await?))
+        }
+        "music:playlistPage" => {
+            let id = read_music_id_str(arg(args, 0))?;
+            use crate::music::PlaylistLoad;
+            let mode = match arg(args, 1).as_str() {
+                Some("first") => PlaylistLoad::First,
+                Some("next") => PlaylistLoad::Next(
+                    arg(args, 2).as_u64().and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| AppError::user(BAD_REQUEST))?,
+                ),
+                Some("all") => PlaylistLoad::All,
+                _ => return Err(AppError::user(BAD_REQUEST)),
+            };
+            Ok(IpcData::Collection(state.music.playlist_page(id, mode).await?))
         }
         "music:playlist" => {
             let id = read_music_id_str(arg(args, 0))?;
@@ -853,7 +985,8 @@ async fn dispatch(
         "library:removeFromPlaylist" => {
             let id = read_music_id_str(arg(args, 0))?;
             let vid = read_video_id_str(arg(args, 1))?;
-            library::remove_from_playlist(&state.music, id, vid).await?;
+            let entry = read_entry_id(arg(args, 2))?;
+            library::remove_from_playlist(&state.music, id, vid, entry).await?;
             Ok(IpcData::Null)
         }
         "library:movePlaylistTrack" => {
@@ -864,10 +997,12 @@ async fn dispatch(
                 MoveTarget::After { after } => after.as_str(),
                 MoveTarget::Before { before } => before.as_str(),
             };
-            if neighbor == moved {
+            let entry = read_entry_id(arg(args, 3))?;
+            let anchor = read_entry_id(arg(args, 4))?;
+            if (neighbor == moved && (entry.is_none() || anchor.is_none())) || (entry.is_some() && entry == anchor) {
                 return Err(AppError::user(BAD_REQUEST));
             }
-            library::move_playlist_track(&state.music, id, moved, &target).await?;
+            library::move_playlist_track(&state.music, id, moved, &target, entry, anchor).await?;
             Ok(IpcData::Null)
         }
         "player:state" => Ok(IpcData::PlayerState(Box::new(state.player.state()))),
@@ -891,6 +1026,17 @@ async fn dispatch(
         }
         "player:play" => {
             state.player.play();
+            Ok(IpcData::Null)
+        }
+        // Only the failed player can request sign-in. The mini window has no account IPC access.
+        "player:connect" => {
+            if state.player.state().error == Some(crate::models::PlaybackError::Account) {
+                if state.account.is_connected() {
+                    state.player.play();
+                } else {
+                    state.account.open_login(app)?;
+                }
+            }
             Ok(IpcData::Null)
         }
         "player:pause" => {
@@ -952,8 +1098,9 @@ async fn dispatch(
         }
         "player:jumpTo" => {
             let vid = read_video_id(arg(args, 0))?;
+            let index = arg(args, 1).as_u64();
             state.suspend.deliver_to_main(app, move |h| {
-                let _ = h.emit_to("main", "player:jumpTo", vid);
+                let _ = h.emit_to("main", "player:jumpTo", serde_json::json!({ "videoId": vid, "index": index }));
             });
             Ok(IpcData::Null)
         }
@@ -1314,6 +1461,9 @@ mod tests {
         assert!(read_move_target(&json!({ "after": "bad" })).is_err());
         assert!(read_move_target(&json!({})).is_err());
         assert!(read_move_target(&Value::Null).is_err());
+        assert_eq!(read_entry_id(&json!("row_2")).unwrap(), Some("row_2"));
+        assert!(read_entry_id(&json!("")).is_err());
+        assert!(read_entry_id(&json!("row\n2")).is_err());
     }
 
     #[test]
@@ -1381,6 +1531,10 @@ mod tests {
 
     #[test]
     fn mini_window_ipc_allowlist_restricts_privileged_channels() {
+        assert!(window_allows_channel(MINI_WINDOW_LABEL, "player:connect"));
+        assert!(!window_allows_channel(MINI_QUEUE_WINDOW_LABEL, "player:connect"));
+        assert!(!window_allows_channel("google-login", "player:connect"));
+        assert!(!window_allows_channel(MINI_WINDOW_LABEL, "account:login"));
         assert!(is_mini_allowed_channel("player:play"));
         assert!(is_mini_allowed_channel("player:seek"));
         assert!(is_mini_allowed_channel("player:triggerKey"));

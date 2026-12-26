@@ -37,6 +37,7 @@ import {
   matchEqPreset,
   parseEqBands,
   type AudioQuality,
+  type LyricSize,
   type CrossfadeSeconds,
   type EqBands,
 } from "@/lib/settings";
@@ -97,16 +98,18 @@ describe("Settings, PlayerStores, Library, Updater, AirPlay & Version Manifests 
           -0.2,
         ] as unknown as EqBands,
         quality: rng.pick<AudioQuality>(["high", "normal", "low"]),
+        lyricSize: rng.pick<LyricSize>([24, 28, 34]),
         crossfade: rng.pick<CrossfadeSeconds>([0, 2, 4, 6, 8, 10, 12]),
         latency: rng.pick(AIRPLAY_LATENCY_OPTIONS),
         normalize: rng.bool(),
       }),
       noShrink,
-      async ({ rawBands, quality, crossfade, latency, normalize }) => {
+      async ({ rawBands, quality, lyricSize, crossfade, latency, normalize }) => {
         const env = installMockEnv();
         try {
           const s1 = await loadFreshStores();
           s1.settings.setAudioQuality(quality);
+          s1.settings.setLyricSize(lyricSize);
           s1.settings.setCrossfadeSeconds(crossfade);
           s1.settings.setAirPlayLatencyMs(latency);
           s1.settings.setNormalize(normalize);
@@ -114,6 +117,7 @@ describe("Settings, PlayerStores, Library, Updater, AirPlay & Version Manifests 
 
           // Invalid runtime enums must be ignored
           s1.settings.setAudioQuality("ultra" as AudioQuality);
+          s1.settings.setLyricSize(99 as LyricSize);
           s1.settings.setCrossfadeSeconds(99 as CrossfadeSeconds);
           s1.settings.setAirPlayLatencyMs(777 as (typeof AIRPLAY_LATENCY_OPTIONS)[number]);
 
@@ -128,6 +132,7 @@ describe("Settings, PlayerStores, Library, Updater, AirPlay & Version Manifests 
           const s2 = await loadFreshStores();
           assert.deepEqual(s2.settings.getEqBands(), expectedBands, "EQ bands must survive reload without null-reset");
           assert.equal(s2.settings.getAudioQuality(), quality);
+          assert.equal(s2.settings.getLyricSize(), lyricSize);
           assert.equal(s2.settings.getCrossfadeSeconds(), crossfade);
           assert.equal(s2.settings.getAirPlayLatencyMs(), latency);
           assert.equal(s2.settings.getNormalize(), normalize);
@@ -142,6 +147,7 @@ describe("Settings, PlayerStores, Library, Updater, AirPlay & Version Manifests 
     try {
       const payloads = [
         "{not json",
+        JSON.stringify({ lyricSize: 999 }),
         "null",
         "[]",
         JSON.stringify({ audioQuality: "lossless", crossfadeSeconds: 3, airplayLatencyMs: 13, eqBands: [NaN], upNext: "yes" }),
@@ -151,6 +157,7 @@ describe("Settings, PlayerStores, Library, Updater, AirPlay & Version Manifests 
         env.localStorage.setItem("lyrics-player:settings", raw);
         const { settings } = await loadFreshStores();
         assert.ok(["high", "normal", "low"].includes(settings.getAudioQuality()));
+        assert.equal(settings.getLyricSize(), 28);
         assert.ok([0, 2, 4, 6, 8, 10, 12].includes(settings.getCrossfadeSeconds()));
         assert.ok(AIRPLAY_LATENCY_OPTIONS.includes(settings.getAirPlayLatencyMs()));
         const bands = settings.getEqBands();
@@ -843,7 +850,7 @@ describe("Settings, PlayerStores, Library, Updater, AirPlay & Version Manifests 
       });
       assert.equal(apSub.notifications, 1);
       assert.equal(stores.airplay.isAirPlayVolumeActive(), true);
-      assert.equal(stores.airplay.describeAirPlaySpeaker(speaker, apSub.read()), "연결됨 · PTP 112ms");
+      assert.equal(stores.airplay.describeAirPlaySpeaker(speaker, apSub.read()), "연결됨, PTP 112ms");
 
       // Error state shows toast once; duplicate error does not duplicate toast
       const prevToastId = toastSub.read()?.id ?? 0;

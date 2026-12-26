@@ -3,12 +3,16 @@ pub mod ai_translate;
 pub mod audio;
 pub mod cache;
 pub mod db;
+#[cfg(all(debug_assertions, feature = "e2e"))]
+mod e2e;
 mod error;
 pub mod innertube;
 pub mod ipc;
 mod library;
 mod lrclib;
 pub mod lyrics;
+mod lyrics_export;
+mod lyrics_restore;
 pub mod lyrics_providers;
 mod lyrics_store;
 #[cfg(windows)]
@@ -524,9 +528,7 @@ pub fn run() {
                 Arc::new(move |status| {
                     let connected = status.connected;
                     let missing_profile = connected && status.email.is_none() && status.name.is_none();
-                    if !connected {
-                        player_acc.dispose();
-                    }
+                    player_acc.on_account_status(connected);
                     suspend_acc.deliver_to_main(&app_acc, move |h| {
                         let _ = h.emit_to("main", ACCOUNT_CHANGED_EVENT, status);
                     });
@@ -540,7 +542,10 @@ pub fn run() {
                     }
                 }),
                 Arc::new(move || {
-                    player_closed.dispose();
+                    // A cancelled login publishes disconnected status immediately after this callback.
+                    if account_closed.is_connected() {
+                        player_closed.dispose();
+                    }
                     let yt_c = yt_closed.clone();
                     let music_c = music_closed.clone();
                     let acc_c = account_closed.clone();
@@ -783,6 +788,7 @@ pub fn run() {
 
             app.manage(AppState {
                 db,
+                lyrics_backup: Default::default(),
                 cache,
                 account,
                 ai,
