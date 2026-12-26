@@ -1,9 +1,9 @@
 use crate::error::{AppError, AppResult};
 use crate::innertube::{
-    continuation_token_from_items, find_all, find_first, ClientKind, InnerTube,
+    continuation_token_from_items, find_first, ClientKind, InnerTube,
 };
 use crate::models::{
-    is_music_id, CollectionKind, EditablePlaylist, LibraryPlaylist, MoveTarget, MusicCollection,
+    is_continuation_token, is_music_id, CollectionKind, EditablePlaylist, LibraryPlaylist, MoveTarget, MusicCollection,
     MusicLink, MusicLinkKind, PlaylistPrivacy, Track, LIKED_PLAYLIST_ID,
     MAX_PLAYLIST_DESCRIPTION_LENGTH, MAX_PLAYLIST_NAME_LENGTH,
 };
@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 const DEFAULT_NAME: &str = "새 플레이리스트";
 const EDIT_FAILED: &str = "플레이리스트를 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.";
-const MAX_ROW_PAGES: usize = 20;
+const ROW_UNKNOWN: &str = "플레이리스트에서 선택한 항목을 구별할 수 없습니다. 목록을 다시 열어 주세요.";
 
 fn clean_name(name: &str) -> String {
     let trimmed = name.trim();
@@ -339,35 +339,70 @@ async fn edit_playlist(
     done
 }
 
-fn find_playlist_video_continuation(data: &Value) -> Option<String> {
-    // Page 1: continuation sits strictly inside `playlistVideoListRenderer.contents`.
-    if let Some(items) = data
-        .get("contents")
-        .and_then(|c| find_first(c, "playlistVideoListRenderer"))
-        .and_then(|list| list.get("contents"))
-        .and_then(Value::as_array)
-    {
-        if let Some(tok) = continuation_token_from_items(items) {
-            return Some(tok);
-        }
-    }
+#[derive(Default)]
+struct PlaylistRows {
+    entries: HashMap<String, String>,
+    // Once a cursor is followed, only accept an append for the original list.
+    target: Option<String>,
+}
 
-    // Continuation pages: `onResponseReceivedActions` / `onResponseReceivedEndpoints`.
-    for key in ["onResponseReceivedActions", "onResponseReceivedEndpoints"] {
-        if let Some(actions) = data.get(key).and_then(Value::as_array) {
-            for action in actions {
-                if let Some(items) = action
-                    .pointer("/appendContinuationItemsAction/continuationItems")
-                    .and_then(Value::as_array)
-                {
-                    if let Some(tok) = continuation_token_from_items(items) {
-                        return Some(tok);
-                    }
-                }
+fn playlist_video_items<'a>(data: &'a Value, rows: &mut PlaylistRows) -> Option<&'a [Value]> {
+    let first = data.get("contents").and_then(|c| find_first(c, "playlistVideoListRenderer"));
+    let mut lists = ["onResponseReceivedActions", "onResponseReceivedEndpoints"]
+        .into_iter()
+        .filter_map(|key| data.get(key)?.as_array())
+        .flatten()
+        .filter_map(|action| action.get("appendContinuationItemsAction"));
+    match (rows.target.as_deref(), first, lists.next()) {
+        (None, Some(list), None) => {
+            rows.target = list.get("targetId").and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty()).map(str::to_owned);
+            Some(list.get("contents")?.as_array()?)
+        }
+        (Some(target), None, Some(append)) if lists.next().is_none()
+            && append.get("targetId")?.as_str()? == target =>
+        {
+            Some(append.get("continuationItems")?.as_array()?)
+        }
+        _ => None,
+    }
+}
+
+// Only needed when the Music response omitted an entry ID. A later page may
+// contain another copy of a video already encountered on the first page.
+fn collect_unique_rows(
+    data: &Value,
+    targets: &[&str],
+    rows: &mut PlaylistRows,
+) -> AppResult<Option<String>> {
+    let invalid = || AppError::user(ROW_UNKNOWN);
+    let items = playlist_video_items(data, rows).filter(|items| !items.is_empty()).ok_or_else(invalid)?;
+    let mut next = None;
+    for item in items {
+        if item.get("continuationItemRenderer").is_some() {
+            if next.is_some() || rows.target.is_none() {
+                return Err(invalid());
             }
+            next = Some(continuation_token_from_items(std::slice::from_ref(item)).ok_or_else(invalid)?);
+            continue;
+        }
+        let video = item.get("playlistVideoRenderer").ok_or_else(invalid)?;
+        let id = video["videoId"].as_str().filter(|id| !id.is_empty()).ok_or_else(invalid)?;
+        if !targets.contains(&id) {
+            continue;
+        }
+        let entry = video["setVideoId"].as_str().filter(|id| is_continuation_token(id))
+            .ok_or_else(|| AppError::user(ROW_UNKNOWN))?;
+        if rows.entries.insert(id.to_owned(), entry.to_owned()).is_some() {
+            return Err(AppError::user(ROW_UNKNOWN));
         }
     }
-    None
+    Ok(next)
+}
+
+#[cfg(test)]
+fn find_playlist_video_continuation(data: &Value) -> Option<String> {
+    collect_unique_rows(data, &[], &mut PlaylistRows::default()).ok().flatten()
 }
 
 async fn find_rows(
@@ -375,36 +410,28 @@ async fn find_rows(
     playlist_id: &str,
     video_ids: &[&str],
 ) -> AppResult<HashMap<String, String>> {
-    let targets: HashSet<&str> = video_ids.iter().copied().collect();
-    let mut rows: HashMap<String, String> = HashMap::with_capacity(targets.len());
+    let mut rows = PlaylistRows::default();
+    if video_ids.is_empty() {
+        return Ok(rows.entries);
+    }
     let browse_id = format!("VL{}", normalize_playlist_id(playlist_id));
     let mut data = yt
         .execute(ClientKind::Web, "/browse", json!({ "browseId": browse_id }))
         .await?;
 
-    for page_idx in 0..MAX_ROW_PAGES {
-        let mut videos = Vec::new();
-        find_all(&data, "playlistVideoRenderer", &mut videos);
-        for v in videos {
-            let vid = v.get("videoId").and_then(Value::as_str);
-            let set_id = v.get("setVideoId").and_then(Value::as_str);
-            if let (Some(vid), Some(set_id)) = (vid, set_id) {
-                if !set_id.is_empty() && targets.contains(vid) && !rows.contains_key(vid) {
-                    rows.insert(vid.to_string(), set_id.to_string());
-                }
-            }
+    let mut visited = HashSet::new();
+    while let Some(token) = collect_unique_rows(&data, video_ids, &mut rows)? {
+        if !is_continuation_token(&token) || !visited.insert(token.clone()) {
+            return Err(AppError::user(ROW_UNKNOWN));
         }
-        if rows.len() == targets.len() || page_idx + 1 >= MAX_ROW_PAGES {
-            break;
-        }
-        let Some(token) = find_playlist_video_continuation(&data) else {
-            break;
-        };
         data = yt
             .execute(ClientKind::Web, "/browse", json!({ "continuation": token }))
             .await?;
     }
-    Ok(rows)
+    if video_ids.iter().any(|id| !rows.entries.contains_key(*id)) {
+        return Err(AppError::user(ROW_UNKNOWN));
+    }
+    Ok(rows.entries)
 }
 
 pub async fn create_playlist<S: serde::Serialize>(
@@ -571,17 +598,44 @@ pub async fn add_to_playlist(
     Ok(())
 }
 
+fn entry_position(tracks: &[Track], video: &str, entry: Option<&str>) -> Option<usize> {
+    let mut matches = tracks.iter().enumerate().filter(|(_, track)| {
+        track.video_id == video && entry.is_none_or(|id| track.set_video_id.as_deref() == Some(id))
+    });
+    let (position, _) = matches.next()?;
+    matches.next().is_none().then_some(position)
+}
+
+// A continuation token belongs to the old order. Do not resume from it after an edit.
+fn patch_tracks(music: &MusicService, playlist_id: &str, edit: impl FnOnce(&mut Vec<Track>) -> Option<()>) {
+    let mut invalidate = false;
+    music.patch_playlist(playlist_id, |pl| {
+        invalidate = pl.playlist_progress.is_some() || edit(&mut pl.tracks).is_none();
+    });
+    if invalidate {
+        music.forget_playlist(playlist_id);
+    }
+    music.refresh_library();
+}
+
 pub async fn remove_from_playlist(
     music: &MusicService,
     playlist_id: &str,
     video_id: &str,
+    entry: Option<&str>,
 ) -> AppResult<()> {
     music.yt().require_account()?;
+    let set_id = match entry {
+        Some(id) => id.to_owned(),
+        None => find_rows(music.yt(), playlist_id, &[video_id]).await?
+            .remove(video_id).ok_or_else(|| AppError::user(ROW_UNKNOWN))?,
+    };
     let done = edit_playlist(
         music,
         playlist_id,
         json!([{
-            "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+            "action": "ACTION_REMOVE_VIDEO",
+            "setVideoId": set_id,
             "removedVideoId": video_id
         }]),
     )
@@ -589,41 +643,44 @@ pub async fn remove_from_playlist(
     if !done {
         return Err(AppError::user(EDIT_FAILED));
     }
-    music.patch_playlist(playlist_id, |pl| without_track(pl, video_id));
-    music.refresh_library();
+    patch_tracks(music, playlist_id, |tracks| {
+        let position = entry_position(tracks, video_id, entry)?;
+        tracks.remove(position);
+        Some(())
+    });
     Ok(())
 }
 
-fn move_tracks_in_place(tracks: &mut Vec<Track>, video_id: &str, target: &MoveTarget) {
+fn move_tracks_in_place(
+    tracks: &mut Vec<Track>,
+    video_id: &str,
+    target: &MoveTarget,
+    entry: Option<&str>,
+    anchor_entry: Option<&str>,
+) -> Option<()> {
     let anchor_id = match target {
         MoveTarget::After { after } => after.as_str(),
         MoveTarget::Before { before } => before.as_str(),
     };
-    if video_id == anchor_id {
-        return;
+    let from = entry_position(tracks, video_id, entry)?;
+    let anchor = entry_position(tracks, anchor_id, anchor_entry)?;
+    if from == anchor {
+        return None;
     }
-    let Some(first_pos) = tracks.iter().position(|t| t.video_id == video_id) else {
-        return;
-    };
-    if !tracks.iter().any(|t| t.video_id == anchor_id) {
-        return;
-    }
-    let track = tracks.remove(first_pos);
-    tracks.retain(|t| t.video_id != video_id);
-    let Some(anchor) = tracks.iter().position(|t| t.video_id == anchor_id) else {
-        return;
-    };
+    let track = tracks.remove(from);
+    let anchor = anchor - usize::from(from < anchor);
     let insert_at = match target {
         MoveTarget::After { .. } => anchor + 1,
         MoveTarget::Before { .. } => anchor,
     };
     tracks.insert(insert_at, track);
+    Some(())
 }
 
 #[cfg(test)]
 fn moved_to(tracks: &[Track], video_id: &str, target: &MoveTarget) -> Vec<Track> {
     let mut out = tracks.to_vec();
-    move_tracks_in_place(&mut out, video_id, target);
+    move_tracks_in_place(&mut out, video_id, target, None, None);
     out
 }
 
@@ -632,19 +689,29 @@ pub async fn move_playlist_track(
     playlist_id: &str,
     video_id: &str,
     target: &MoveTarget,
+    entry: Option<&str>,
+    anchor_entry: Option<&str>,
 ) -> AppResult<()> {
     music.yt().require_account()?;
     let neighbor = match target {
         MoveTarget::After { after } => after.as_str(),
         MoveTarget::Before { before } => before.as_str(),
     };
-    let rows = find_rows(music.yt(), playlist_id, &[video_id, neighbor]).await?;
-    let Some(moved) = rows.get(video_id) else {
-        return Err(AppError::user("플레이리스트에서 곡을 찾을 수 없습니다."));
-    };
-    let Some(anchor) = rows.get(neighbor) else {
-        return Err(AppError::user("플레이리스트에서 곡을 찾을 수 없습니다."));
-    };
+    let mut missing = Vec::new();
+    if entry.is_none() {
+        missing.push(video_id);
+    }
+    if anchor_entry.is_none() {
+        missing.push(neighbor);
+    }
+    let rows = find_rows(music.yt(), playlist_id, &missing).await?;
+    let moved = entry.or_else(|| rows.get(video_id).map(String::as_str))
+        .ok_or_else(|| AppError::user(ROW_UNKNOWN))?;
+    let anchor = anchor_entry.or_else(|| rows.get(neighbor).map(String::as_str))
+        .ok_or_else(|| AppError::user(ROW_UNKNOWN))?;
+    if moved == anchor {
+        return Err(AppError::user(ROW_UNKNOWN));
+    }
 
     let action = match target {
         MoveTarget::After { .. } => json!({
@@ -664,10 +731,9 @@ pub async fn move_playlist_track(
         return Err(AppError::user(EDIT_FAILED));
     }
 
-    music.patch_playlist(playlist_id, |pl| {
-        move_tracks_in_place(&mut pl.tracks, video_id, target);
+    patch_tracks(music, playlist_id, |tracks| {
+        move_tracks_in_place(tracks, video_id, target, entry, anchor_entry)
     });
-    music.refresh_library();
     Ok(())
 }
 
@@ -690,6 +756,7 @@ mod tests {
     fn track(id: &str) -> Track {
         Track {
             video_id: id.to_string(),
+            set_video_id: None,
             title: format!("Title {id}"),
             artist: "Artist".to_string(),
             duration_sec: Some(180),
@@ -698,6 +765,92 @@ mod tests {
             rank_trend: None,
             plays: None,
         }
+    }
+
+    #[test]
+    fn moving_one_duplicate_preserves_the_other() {
+        let first = Track { set_video_id: Some("one".into()), ..track("a") };
+        let second = Track { set_video_id: Some("two".into()), ..track("a") };
+        let mut tracks = vec![first.clone(), track("b"), second.clone(), track("c")];
+        assert_eq!(entry_position(&tracks, "a", None), None);
+        assert_eq!(entry_position(&tracks, "a", Some("two")), Some(2));
+        move_tracks_in_place(&mut tracks, "a", &MoveTarget::After { after: "c".into() }, Some("one"), None).unwrap();
+        assert_eq!(tracks, vec![track("b"), second.clone(), track("c"), first.clone()]);
+        move_tracks_in_place(&mut tracks, "a", &MoveTarget::After { after: "a".into() }, Some("two"), Some("one")).unwrap();
+        assert_eq!(tracks, vec![track("b"), track("c"), first, second]);
+    }
+
+    #[test]
+    fn fallback_refuses_duplicates_even_on_later_pages() {
+        let mut rows = PlaylistRows::default();
+        let page = |id| json!({"contents":{"playlistVideoListRenderer":{"targetId":"list","contents":[
+            {"playlistVideoRenderer": {"videoId": "a", "setVideoId": id}},
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"p2"}}}}
+        ]}}});
+        let next = json!({"onResponseReceivedEndpoints":[{"appendContinuationItemsAction":{
+            "targetId":"list", "continuationItems":[
+                {"playlistVideoRenderer": {"videoId": "a", "setVideoId": "second"}}
+            ]
+        }}]});
+        collect_unique_rows(&page("first"), &["a"], &mut rows).unwrap();
+        assert_eq!(rows.entries["a"], "first");
+        assert!(collect_unique_rows(&next, &["a"], &mut rows).is_err());
+        assert!(collect_unique_rows(&page(""), &["a"], &mut PlaylistRows::default()).is_err());
+    }
+
+    #[test]
+    fn fallback_rejects_continuation_for_another_list() {
+        let first = json!({"contents":{"playlistVideoListRenderer":{
+            "targetId":"playlist",
+            "contents":[
+                {"playlistVideoRenderer":{"videoId":"a","setVideoId":"first"}},
+                {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"p2"}}}}
+            ]
+        }}});
+        let last = |target| json!({"onResponseReceivedActions":[{"appendContinuationItemsAction":{
+            "targetId": target,
+            "continuationItems":[{"playlistVideoRenderer":{"videoId":"b","setVideoId":"second"}}]
+        }}]});
+        let mut rows = PlaylistRows::default();
+        assert_eq!(collect_unique_rows(&first, &["a"], &mut rows).unwrap().as_deref(), Some("p2"));
+        assert!(collect_unique_rows(&last("other"), &["a"], &mut rows).is_err());
+        assert!(collect_unique_rows(&first, &["b"], &mut rows).is_err());
+        let mut unlabelled = last("playlist");
+        unlabelled["onResponseReceivedActions"][0]["appendContinuationItemsAction"]["targetId"] = Value::Null;
+        assert!(collect_unique_rows(&unlabelled, &["a"], &mut rows).is_err());
+        assert_eq!(collect_unique_rows(&last("playlist"), &["a"], &mut rows).unwrap(), None);
+        let mut unknown = first;
+        unknown["contents"]["playlistVideoListRenderer"]["targetId"] = Value::Null;
+        assert!(collect_unique_rows(&unknown, &["a"], &mut PlaylistRows::default()).is_err());
+    }
+
+    #[test]
+    fn fallback_rejects_unrecognized_pages_and_broken_cursors() {
+        let mut rows = PlaylistRows {
+            entries: HashMap::from([("a".to_owned(), "first".to_owned())]),
+            target: Some("list".into()),
+        };
+        // We already found one copy. A successful HTTP response is not proof
+        // that the remaining playlist was returned in full.
+        assert!(collect_unique_rows(&json!({}), &["a"], &mut rows).is_err());
+        let invalid = json!({"onResponseReceivedActions":[{"appendContinuationItemsAction":{
+            "targetId": "list",
+            "continuationItems": [
+                {"playlistVideoRenderer":{"videoId":"b","setVideoId":"other"}},
+                {"continuationItemRenderer":{"continuationEndpoint":{}}}
+            ]
+        }}]});
+        assert!(collect_unique_rows(&invalid, &["a"], &mut rows).is_err());
+        let with_sidebar = json!({
+            "contents":{"playlistVideoListRenderer":{"contents":[
+                {"playlistVideoRenderer":{"videoId":"b","setVideoId":"second"}}
+            ]}},
+            "sidebar":{"playlistVideoRenderer":{"videoId":"a","setVideoId":"unrelated"}}
+        });
+        let mut found = PlaylistRows::default();
+        collect_unique_rows(&with_sidebar, &["a", "b"], &mut found).unwrap();
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries["b"], "second");
     }
 
     #[test]
@@ -734,6 +887,7 @@ mod tests {
                         "tabRenderer": {
                             "content": {
                                 "playlistVideoListRenderer": {
+                                    "targetId": "list",
                                     "contents": [
                                         { "playlistVideoRenderer": { "videoId": "aaaaaaaaaaa", "setVideoId": "s1" } },
                                         {
@@ -751,8 +905,9 @@ mod tests {
                 }
             }
         });
+        let mut rows = PlaylistRows::default();
         assert_eq!(
-            find_playlist_video_continuation(&page1).as_deref(),
+            collect_unique_rows(&page1, &[], &mut rows).unwrap().as_deref(),
             Some("PLAYLIST_PAGE_2")
         );
 
@@ -760,6 +915,7 @@ mod tests {
         let page2 = json!({
             "onResponseReceivedActions": [{
                 "appendContinuationItemsAction": {
+                    "targetId": "list",
                     "continuationItems": [
                         { "playlistVideoRenderer": { "videoId": "bbbbbbbbbbb", "setVideoId": "s2" } },
                         {
@@ -774,7 +930,7 @@ mod tests {
             }]
         });
         assert_eq!(
-            find_playlist_video_continuation(&page2).as_deref(),
+            collect_unique_rows(&page2, &[], &mut rows).unwrap().as_deref(),
             Some("PLAYLIST_PAGE_3")
         );
 
@@ -786,6 +942,7 @@ mod tests {
                         "tabRenderer": {
                             "content": {
                                 "playlistVideoListRenderer": {
+                                    "targetId": "list",
                                     "contents": [
                                         { "playlistVideoRenderer": { "videoId": "ddddddddddd", "setVideoId": "s4" } },
                                         {
@@ -831,13 +988,14 @@ mod tests {
             },
             "onResponseReceivedActions": [{
                 "appendContinuationItemsAction": {
+                    "targetId": "list",
                     "continuationItems": [
                         { "playlistVideoRenderer": { "videoId": "ccccccccccc", "setVideoId": "s3" } }
                     ]
                 }
             }]
         });
-        assert_eq!(find_playlist_video_continuation(&final_page), None);
+        assert_eq!(collect_unique_rows(&final_page, &[], &mut rows).unwrap(), None);
     }
 
     #[tokio::test]

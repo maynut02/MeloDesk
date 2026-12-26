@@ -2,7 +2,7 @@ use crate::cache::LookupCache;
 use crate::db::Database;
 use crate::error::AppResult;
 use crate::innertube::InnerTube;
-use crate::lyrics_store::{find_videos_with_lyrics, list_videos_with_lyrics, read_lyrics};
+use crate::lyrics_store::{find_videos_with_lyrics, read_lyrics};
 use crate::models::{is_video_id, Song, SongSearchPage, SongSearchResult, Track, TrackInfo};
 use crate::music_lyrics::fetch_music_lyrics;
 use crate::oembed::{fetch_video_meta, VideoMeta};
@@ -55,8 +55,10 @@ pub async fn find_song(
         }
     );
 
-    let Some((meta, info)) = meta_info else {
-        return Ok(None);
+    let (meta, info) = match meta_info {
+        Some(pair) => pair,
+        None if stored_lyrics.is_some() => (VideoMeta::Restricted, None),
+        None => return Ok(None),
     };
 
     let (title, artist, artists, art_track) = match meta {
@@ -155,6 +157,7 @@ async fn find_track(cache: &LookupCache, yt: &InnerTube, video_id: &str) -> Opti
         };
         return Some(Track {
             video_id: video_id.to_string(),
+            set_video_id: None,
             title: info.title,
             artist,
             duration_sec: (info.duration_sec > 0).then_some(info.duration_sec),
@@ -167,6 +170,7 @@ async fn find_track(cache: &LookupCache, yt: &InnerTube, video_id: &str) -> Opti
 
     found_title.map(|title| Track {
         video_id: video_id.to_string(),
+        set_video_id: None,
         title,
         artist: found_author,
         duration_sec: None,
@@ -180,15 +184,13 @@ async fn find_track(cache: &LookupCache, yt: &InnerTube, video_id: &str) -> Opti
 /// Fetches track metadata for saved-lyrics songs using a sliding concurrency window of
 /// `TRACK_LOOKUPS_AT_ONCE` (eliminating fixed-chunk tail-latency barriers, B5).
 pub async fn find_songs_with_lyrics(
-    db: &Database,
     cache: &Arc<LookupCache>,
     yt: &Arc<InnerTube>,
-    limit: usize,
-) -> AppResult<Vec<Track>> {
-    let video_ids = list_videos_with_lyrics(db, limit)?;
+    video_ids: Vec<String>,
+) -> Vec<Track> {
     let mut ordered: Vec<Option<Track>> = vec![None; video_ids.len()];
     let mut set = JoinSet::new();
-    let mut iter = video_ids.into_iter().enumerate();
+    let mut iter = video_ids.iter().cloned().enumerate();
 
     let spawn_next = |set: &mut JoinSet<(usize, Option<Track>)>, idx: usize, vid: String| {
         let cache_c = Arc::clone(cache);
@@ -211,5 +213,22 @@ pub async fn find_songs_with_lyrics(
         }
     }
 
-    Ok(ordered.into_iter().flatten().collect())
+    // Metadata is optional. A failed lookup must not hide locally saved lyrics.
+    ordered.into_iter().zip(video_ids).map(|(track, video_id)| {
+        track.unwrap_or_else(|| unavailable_track(video_id))
+    }).collect()
+}
+
+pub(crate) fn unavailable_track(video_id: String) -> Track {
+    Track {
+        title: video_id.clone(),
+        video_id,
+        set_video_id: None,
+        artist: "곡 정보를 불러올 수 없습니다".into(),
+        duration_sec: None,
+        art_track: None,
+        rank: None,
+        rank_trend: None,
+        plays: None,
+    }
 }

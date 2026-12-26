@@ -446,6 +446,7 @@ fn parse_yt_video_search_page(data: &Value, art_tracks_only: bool) -> (Vec<Track
 
         hits.push(Track {
             video_id: vid.to_string(),
+            set_video_id: None,
             title,
             artist,
             duration_sec,

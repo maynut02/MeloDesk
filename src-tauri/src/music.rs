@@ -9,7 +9,7 @@ use crate::models::{
     is_browse_params, is_continuation_token, is_feedback_token, is_music_id, is_video_id,
     ArtistRun, CollectionKind, HistorySection, HistoryTrack, HomeChip, LibraryPlaylist, MenuToggle,
     MusicArtist, MusicBrowse, MusicCard, MusicCollection, MusicHome, MusicLibrary, MusicLink,
-    MusicLinkKind, MusicSearch, MusicShelf, MusicTopResult, PlaylistPrivacy, RankTrend,
+    MusicLinkKind, MusicSearch, MusicShelf, MusicTopResult, PlaylistPrivacy, PlaylistProgress, RankTrend,
     SearchSuggestionQuery, SearchSuggestions, ShelfMore, Track, TrackMenuInfo, LIKED_PLAYLIST_ID,
 };
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -25,8 +25,13 @@ use std::time::{Duration, Instant};
 
 const CARD_THUMBNAIL_PX: u64 = 226;
 const COVER_THUMBNAIL_PX: u64 = 540;
-const MAX_PLAYLIST_TRACKS: usize = 2000;
-const MAX_PLAYLIST_PAGES: usize = 30;
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PlaylistLoad {
+    First,
+    Next(usize),
+    All,
+}
+
 const LIST_PAGES: usize = 8;
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_CACHED: usize = 200;
@@ -329,18 +334,7 @@ impl MusicService {
                     search_music_kind(&self.yt, query, MusicLinkKind::Playlist, "EgWKAQIoAQ%3D%3D"),
                 );
 
-                let result = match (r_top, r_videos, r_artists, r_albums, r_playlists) {
-                    (Err(_), Err(_), Err(err), Err(_), Err(_)) => return Err(err),
-                    (r_top, r_videos, r_artists, r_albums, r_playlists) => MusicSearch {
-                        top_result: r_top.unwrap_or(None),
-                        videos: r_videos.unwrap_or_default(),
-                        artists: r_artists.unwrap_or_default(),
-                        albums: r_albums.unwrap_or_default(),
-                        playlists: r_playlists.unwrap_or_default(),
-                    },
-                };
-
-                Ok((Arc::new(result), true))
+                combine_search_results(r_top, r_videos, r_artists, r_albums, r_playlists)
             })
             .await
     }
@@ -378,6 +372,7 @@ impl MusicService {
                         artist_runs: header.artist_runs,
                         thumbnail: header.thumbnail,
                         tracks,
+                        playlist_progress: None,
                         editable: false,
                         saved,
                         privacy: None,
@@ -430,41 +425,14 @@ impl MusicService {
                     None
                 };
 
-                let (mut tracks, mut seen, mut continuation) = parsed.into_playlist_parts();
-
-                let mut seen_tokens: HashSet<String> = HashSet::new();
-                let mut pages_fetched: usize = 0;
-                while let Some(token) = continuation {
-                    if tracks.len() >= MAX_PLAYLIST_TRACKS || pages_fetched >= MAX_PLAYLIST_PAGES {
-                        break;
-                    }
-                    if !seen_tokens.insert(token.clone()) {
-                        break;
-                    }
-                    pages_fetched += 1;
-                    let page_bytes = self
-                        .yt
-                        .execute_bytes(
-                            ClientKind::YtMusic,
-                            "/browse",
-                            json!({ "continuation": token }),
-                        )
-                        .await?;
-                    let before = tracks.len();
-                    let (had_items, next_token) =
-                        parse_playlist_continuation_bytes(&page_bytes, &mut tracks, &mut seen)?;
-                    if !had_items || tracks.len() == before {
-                        break;
-                    }
-                    continuation = next_token;
-                }
-
-                tracks.truncate(MAX_PLAYLIST_TRACKS);
-                // 보관함에 저장된 차트 플레이리스트는 YouTube Music 서버가 계정 정렬(예: 아티스트순)로 내려줄 수 있으므로,
-                // customIndexColumn 순위가 있는 공식 차트는 항상 실제 순위(1, 2, 3 …) 오름차순으로 맞춘다.
-                if !editable {
-                    sort_chart_tracks(&mut tracks);
-                }
+                let (tracks, continuation) = parsed.into_playlist_parts();
+                let progress = continuation.map(|token| PlaylistProgress {
+                    token,
+                    retry: false,
+                    visited: HashSet::new(),
+                    paging: Default::default(),
+                    empty_pages: 0,
+                });
 
                 let stored = Arc::new(StoredCollection {
                     collection: Arc::new(MusicCollection {
@@ -477,6 +445,7 @@ impl MusicService {
                         artist_runs: header.artist_runs,
                         thumbnail: header.thumbnail,
                         tracks,
+                        playlist_progress: progress,
                         editable,
                         saved,
                         privacy,
@@ -495,8 +464,58 @@ impl MusicService {
         Ok(Arc::clone(&self.fetch_stored_album(id).await?.collection))
     }
 
+    pub(crate) async fn playlist_page(&self, id: &str, mode: PlaylistLoad) -> AppResult<Arc<MusicCollection>> {
+        let sid = self.yt.session_id().await;
+        let initial = self.fetch_stored_playlist(id).await?;
+        if mode == PlaylistLoad::First {
+            return Ok(Arc::clone(&initial.collection));
+        }
+        let Some(cursor) = &initial.collection.playlist_progress else {
+            return Ok(Arc::clone(&initial.collection));
+        };
+        // Scroll and playback can request the same continuation concurrently.
+        let _guard = cursor.paging.lock().await;
+        let base = self.fetch_stored_playlist(id).await?;
+        if base.collection.playlist_progress.is_none()
+            || matches!(mode, PlaylistLoad::Next(visible) if base.collection.tracks.len() > visible)
+        {
+            return Ok(Arc::clone(&base.collection));
+        }
+        let mut updated = (*base.collection).clone();
+        while let Some(cursor) = &updated.playlist_progress {
+            if self.yt.session_id().await != sid {
+                return Err(AppError::user("계정이 변경되었습니다."));
+            }
+            let bytes = self.yt
+                .execute_bytes(ClientKind::YtMusic, "/browse", json!({ "continuation": cursor.token }))
+                .await;
+            if !append_playlist_page(&mut updated.playlist_progress, &mut updated.tracks, bytes)
+                // If the cache expired while reading, catch up before replacing visible rows.
+                || matches!(mode, PlaylistLoad::Next(visible) if updated.tracks.len() > visible)
+            {
+                break;
+            }
+        }
+        if self.yt.session_id().await != sid {
+            return Err(AppError::user("계정이 변경되었습니다."));
+        }
+        let updated = Arc::new(updated);
+        let key = format!("playlist:{}", base.collection.id);
+        // Never replace a concurrent edit, a refreshed playlist or a different account's data.
+        self.cache.patch_typed::<StoredCollection>(&key, |current| {
+            if Arc::ptr_eq(&current.collection, &base.collection) {
+                current.collection = Arc::clone(&updated);
+            }
+        });
+        Ok(updated)
+    }
+
     pub(crate) async fn fetch_playlist(&self, id: &str) -> AppResult<Arc<MusicCollection>> {
-        Ok(Arc::clone(&self.fetch_stored_playlist(id).await?.collection))
+        let collection = self.playlist_page(id, PlaylistLoad::All).await?;
+        if collection.playlist_progress.is_some() {
+            return Err(AppError::user("일부 곡을 불러오지 못했습니다. 플레이리스트에서 다시 시도하세요."));
+        }
+        Ok(collection)
     }
 
     pub(crate) async fn fetch_save_target(
@@ -913,7 +932,14 @@ raw_struct! {
     RawOverlayContent { music_play_button_renderer: Option<RawPlayBtn<'a>> }
     RawOverlayRenderer { content: Option<RawOverlayContent<'a>> }
     RawOverlay { music_item_thumbnail_overlay_renderer: Option<RawOverlayRenderer<'a>> }
-    RawPlaylistItemData { video_id: Option<Cow<'a, str>> }
+    RawPlaylistItemData { video_id: Option<Cow<'a, str>>, playlist_set_video_id: Option<Cow<'a, str>> }
+    RawEditAction { set_video_id: Option<Cow<'a, str>>, removed_video_id: Option<Cow<'a, str>> }
+    RawPlaylistEdit { actions: Vec<RawEditAction<'a>> }
+    RawServiceEndpoint { playlist_edit_endpoint: Option<RawPlaylistEdit<'a>> }
+    RawMenuService { service_endpoint: Option<RawServiceEndpoint<'a>> }
+    RawMenuItem { menu_service_item_renderer: Option<RawMenuService<'a>> }
+    RawMenuRenderer { items: Vec<RawMenuItem<'a>> }
+    RawRowMenu { menu_renderer: Option<RawMenuRenderer<'a>> }
     RawIcon { icon_type: Option<Cow<'a, str>> }
     RawCustomIndexInner { text: Option<RawText<'a>>, icon: Option<RawIcon<'a>> }
     RawCustomIndexCol { music_custom_index_column_renderer: Option<RawCustomIndexInner<'a>> }
@@ -922,6 +948,7 @@ raw_struct! {
         fixed_columns: Vec<RawFixedCol<'a>>,
         overlay: Option<RawOverlay<'a>>,
         playlist_item_data: Option<RawPlaylistItemData<'a>>,
+        menu: Option<RawRowMenu<'a>>,
         custom_index_column: Option<RawCustomIndexCol<'a>>,
     }
     RawContCmd { token: Option<Cow<'a, str>> }
@@ -1001,6 +1028,20 @@ impl RawText<'_> {
 
     fn to_owned_string(&self) -> String {
         self.as_cow().into_owned()
+    }
+}
+
+impl RawRowMenu<'_> {
+    fn entry_id(&self, video_id: &str) -> Option<&str> {
+        self.menu_renderer.as_ref()?.items.iter().find_map(|item| {
+            let endpoint = item.menu_service_item_renderer.as_ref()?.service_endpoint.as_ref()?;
+            endpoint.playlist_edit_endpoint.as_ref()?.actions.iter().find_map(|action| {
+                if action.removed_video_id.as_deref()? != video_id {
+                    return None;
+                }
+                action.set_video_id.as_deref().filter(|id| is_continuation_token(id))
+            })
+        })
     }
 }
 
@@ -1116,6 +1157,11 @@ impl RawTrackRow<'_> {
 
         Some(Track {
             video_id: video_id.to_string(),
+            set_video_id: self.playlist_item_data.as_ref()
+                .and_then(|item| item.playlist_set_video_id.as_deref())
+                .filter(|id| is_continuation_token(id))
+                .or_else(|| self.menu.as_ref()?.entry_id(video_id))
+                .map(str::to_owned),
             title,
             artist,
             duration_sec,
@@ -1166,20 +1212,14 @@ fn first_raw_continuation(conts: &[RawContWrapper<'_>]) -> Option<String> {
 fn collect_raw_shelf_items(
     items: Vec<RawShelfItem<'_>>,
     tracks: &mut Vec<Track>,
-    seen: &mut HashSet<[u8; 11]>,
     fallback_artist: &str,
 ) -> Option<String> {
     tracks.reserve(items.len());
-    seen.reserve(items.len());
     let mut item_cont: Option<String> = None;
     for item in items {
         if let Some(row) = item.music_responsive_list_item_renderer {
             if let Some(track) = row.into_track(fallback_artist) {
-                if let Some(key) = video_id_key(&track.video_id) {
-                    if seen.insert(key) {
-                        tracks.push(track);
-                    }
-                }
+                tracks.push(track);
             }
         }
         if let Some(tok) = item
@@ -1194,11 +1234,44 @@ fn collect_raw_shelf_items(
     item_cont
 }
 
+/// Keep the cursor on failures. A page with only duplicate rows can still lead to new songs.
+fn append_playlist_page(
+    progress: &mut Option<PlaylistProgress>,
+    tracks: &mut Vec<Track>,
+    bytes: AppResult<Vec<u8>>,
+) -> bool {
+    let Some(cursor) = progress.as_mut() else { return false };
+    let before = tracks.len();
+    let parsed = bytes.and_then(|data| Ok(parse_playlist_continuation_bytes(&data, tracks)?));
+    match parsed {
+        Ok((_, Some(next))) if next != cursor.token && !cursor.visited.contains(&next) => {
+            // Guard against a stream of empty pages with ever-changing tokens.
+            cursor.empty_pages = if tracks.len() == before { cursor.empty_pages + 1 } else { 0 };
+            if cursor.empty_pages >= 3 {
+                cursor.empty_pages = 0;
+                cursor.retry = true;
+                return false;
+            }
+            cursor.visited.insert(std::mem::replace(&mut cursor.token, next));
+            cursor.retry = false;
+            true
+        }
+        Ok((_, None)) => {
+            *progress = None;
+            false
+        }
+        _ => {
+            tracks.truncate(before);
+            cursor.retry = true;
+            false
+        }
+    }
+}
+
 /// Single-pass zero-DOM deserializer for playlist pagination (`/browse` continuation).
 fn parse_playlist_continuation_bytes(
     bytes: &[u8],
     tracks: &mut Vec<Track>,
-    seen: &mut HashSet<[u8; 11]>,
 ) -> serde_json::Result<(bool, Option<String>)> {
     let page: RawContinuationPage<'_> = serde_json::from_slice(bytes)?;
     if let Some(cc) = page.continuation_contents {
@@ -1212,7 +1285,7 @@ fn parse_playlist_continuation_bytes(
                 let list = if use_items { shelf.items } else { shelf.contents };
                 let had_items = !list.is_empty();
                 let header_cont = first_raw_continuation(&shelf.continuations);
-                let item_cont = collect_raw_shelf_items(list, tracks, seen, "");
+                let item_cont = collect_raw_shelf_items(list, tracks, "");
                 return Ok((had_items, header_cont.or(item_cont)));
             }
         }
@@ -1220,11 +1293,11 @@ fn parse_playlist_continuation_bytes(
     for action in page.on_response_received_actions {
         if let Some(append) = action.append_continuation_items_action {
             let had_items = !append.continuation_items.is_empty();
-            let next = collect_raw_shelf_items(append.continuation_items, tracks, seen, "");
+            let next = collect_raw_shelf_items(append.continuation_items, tracks, "");
             return Ok((had_items, next));
         }
     }
-    Ok((false, None))
+    Err(serde::de::Error::custom("missing playlist continuation shelf"))
 }
 
 #[derive(Default)]
@@ -1236,11 +1309,9 @@ struct ParsedCollectionPage {
     detail_header: Option<Value>,
     has_playlist_shelf: bool,
     playlist_tracks: Vec<Track>,
-    playlist_seen: HashSet<[u8; 11]>,
     playlist_cont: Option<String>,
     music_rows: Vec<Track>,
     music_tracks: Vec<Track>,
-    music_seen: HashSet<[u8; 11]>,
     music_cont: Option<String>,
     section_list_cont: Option<String>,
     top_section_cont: Option<String>,
@@ -1276,16 +1347,14 @@ impl ParsedCollectionPage {
         tracks
     }
 
-    fn into_playlist_parts(self) -> (Vec<Track>, HashSet<[u8; 11]>, Option<String>) {
-        let (tracks, seen, shelf_cont) = if self.has_playlist_shelf {
-            (self.playlist_tracks, self.playlist_seen, self.playlist_cont)
-        } else {
-            (self.music_tracks, self.music_seen, self.music_cont)
-        };
+    fn into_playlist_parts(self) -> (Vec<Track>, Option<String>) {
+        if self.has_playlist_shelf {
+            // A parent section can keep paging recommendations after the playlist ends.
+            return (self.playlist_tracks, self.playlist_cont);
+        }
         (
-            tracks,
-            seen,
-            shelf_cont.or(self.top_section_cont).or(self.section_list_cont),
+            self.music_tracks,
+            self.music_cont.or(self.top_section_cont).or(self.section_list_cont),
         )
     }
 }
@@ -1363,7 +1432,6 @@ impl<'de> Visitor<'de> for CollectionBrowseSeed<'_> {
                     let item_cont = collect_raw_shelf_items(
                         shelf.contents,
                         &mut self.out.playlist_tracks,
-                        &mut self.out.playlist_seen,
                         "",
                     );
                     if self.out.playlist_cont.is_none() {
@@ -1377,7 +1445,6 @@ impl<'de> Visitor<'de> for CollectionBrowseSeed<'_> {
                         let item_cont = collect_raw_shelf_items(
                             shelf.contents,
                             &mut self.out.music_tracks,
-                            &mut self.out.music_seen,
                             "",
                         );
                         if self.out.music_cont.is_none() {
@@ -1498,6 +1565,7 @@ fn raw_panel_to_tracks(panel: RawPanel<'_>, exclude_video_id: Option<&str>) -> V
             .and_then(RawWatchEndpoint::art_track);
         tracks.push(Track {
             video_id: vid.to_string(),
+            set_video_id: None,
             title,
             artist,
             duration_sec,
@@ -1732,6 +1800,7 @@ fn parse_panel_tracks(panel: &Value, exclude_video_id: Option<&str>) -> Vec<Trac
             );
             tracks.push(Track {
                 video_id: vid.to_string(),
+                set_video_id: None,
                 title,
                 artist,
                 duration_sec,
@@ -1844,6 +1913,40 @@ fn parse_search_suggestions(data: &Value) -> SearchSuggestions {
     SearchSuggestions { queries, items }
 }
 
+fn combine_search_results(
+    top: AppResult<Option<MusicTopResult>>,
+    videos: AppResult<Vec<Track>>,
+    artists: AppResult<Vec<MusicLink>>,
+    albums: AppResult<Vec<MusicLink>>,
+    playlists: AppResult<Vec<MusicLink>>,
+) -> AppResult<(Arc<MusicSearch>, bool)> {
+    let failed_sections: Vec<String> = [
+        ("topResult", top.is_err()),
+        ("videos", videos.is_err()),
+        ("artists", artists.is_err()),
+        ("albums", albums.is_err()),
+        ("playlists", playlists.is_err()),
+    ]
+    .into_iter()
+    .filter(|(_, failed)| *failed)
+    .map(|(section, _)| section.to_owned())
+    .collect();
+    if failed_sections.len() == 5 {
+        return Err(AppError::user("검색에 실패했습니다."));
+    }
+    // Do not cache partial results. Retry must request missing sections again.
+    let complete = failed_sections.is_empty();
+    let result = MusicSearch {
+        failed_sections,
+        top_result: top.unwrap_or_default(),
+        videos: videos.unwrap_or_default(),
+        artists: artists.unwrap_or_default(),
+        albums: albums.unwrap_or_default(),
+        playlists: playlists.unwrap_or_default(),
+    };
+    Ok((Arc::new(result), complete))
+}
+
 async fn search_top_result(yt: &InnerTube, query: &str) -> AppResult<Option<MusicTopResult>> {
     let data = yt
         .execute(ClientKind::YtMusic, "/search", json!({ "query": query }))
@@ -1893,6 +1996,7 @@ fn parse_top_result(shelf: &Value) -> Option<MusicTopResult> {
         MusicCard::Song {
             track: Track {
                 video_id: vid.to_string(),
+                set_video_id: None,
                 title,
                 artist,
                 duration_sec,
@@ -2399,6 +2503,14 @@ fn track_of_row(item: &Value, fallback_artist: &str) -> Option<Track> {
 
     Some(Track {
         video_id: video_id.to_string(),
+        set_video_id: item.pointer("/playlistItemData/playlistSetVideoId")
+            .and_then(Value::as_str)
+            .filter(|id| is_continuation_token(id))
+            .map(str::to_owned)
+            .or_else(|| {
+                let menu = RawRowMenu::deserialize(item.get("menu")?).ok()?;
+                menu.entry_id(video_id).map(str::to_owned)
+            }),
         title,
         artist,
         duration_sec,
@@ -2407,12 +2519,6 @@ fn track_of_row(item: &Value, fallback_artist: &str) -> Option<Track> {
         rank_trend,
         plays,
     })
-}
-
-fn sort_chart_tracks(tracks: &mut [Track]) {
-    if tracks.iter().any(|t| t.rank.is_some()) {
-        tracks.sort_by_key(|t| t.rank.unwrap_or(u32::MAX));
-    }
 }
 
 fn parse_rank_trend(icon: &str) -> Option<RankTrend> {
@@ -2604,6 +2710,7 @@ fn card_of(node: &Value) -> Option<MusicCard> {
             return Some(MusicCard::Song {
                 track: Track {
                     video_id: vid.to_string(),
+                    set_video_id: None,
                     title,
                     artist,
                     duration_sec: None,
@@ -3395,15 +3502,14 @@ pub(crate) mod prop_bridge {
     ) -> serde_json::Result<(Vec<Track>, Option<String>, bool)> {
         let parsed = super::parse_collection_browse_bytes(bytes, true)?;
         let editable = parsed.editable;
-        let (tracks, _seen, cont) = parsed.into_playlist_parts();
+        let (tracks, cont) = parsed.into_playlist_parts();
         Ok((tracks, cont, editable))
     }
     pub(crate) fn parse_playlist_continuation_bytes(
         bytes: &[u8],
         tracks: &mut Vec<Track>,
-        seen: &mut HashSet<[u8; 11]>,
     ) -> serde_json::Result<(bool, Option<String>)> {
-        super::parse_playlist_continuation_bytes(bytes, tracks, seen)
+        super::parse_playlist_continuation_bytes(bytes, tracks)
     }
     pub(crate) fn service_cache_insert(
         svc: &MusicService,
@@ -3465,6 +3571,24 @@ mod tests {
 
         // When all matching entries lack required tokens, returns None.
         assert!(toggle_of(&menu[..2], &[("BOOKMARK_BORDER", false), ("BOOKMARK", true)]).is_none());
+    }
+
+    #[test]
+    fn search_distinguishes_empty_partial_and_failed_results() {
+        let (empty, cache) = combine_search_results(
+            Ok(None), Ok(vec![]), Ok(vec![]), Ok(vec![]), Ok(vec![]),
+        ).unwrap();
+        assert!(cache);
+        assert!(empty.failed_sections.is_empty());
+        let failure = || AppError::user("offline");
+        let (partial, cache) = combine_search_results(
+            Ok(None), Ok(vec![]), Err(failure()), Ok(vec![]), Err(failure()),
+        ).unwrap();
+        assert!(!cache);
+        assert_eq!(serde_json::to_value(&partial).unwrap()["failedSections"], json!(["artists", "playlists"]));
+        assert!(combine_search_results(
+            Err(failure()), Err(failure()), Err(failure()), Err(failure()), Err(failure()),
+        ).is_err());
     }
 
     #[test]
@@ -3632,6 +3756,25 @@ mod tests {
     }
 
     #[test]
+    fn playlist_rows_keep_duplicate_entry_ids_from_data_and_remove_menu() {
+        let mut row = json!({
+            "playlistItemData": { "videoId": "D1PvIWdJ8xo", "playlistSetVideoId": "first" },
+            "flexColumns": [{ "musicResponsiveListItemFlexColumnRenderer": { "text": { "simpleText": "Song" } } }]
+        });
+        let first = row.clone();
+        row["playlistItemData"] = json!({"videoId": "D1PvIWdJ8xo"});
+        row["menu"] = json!({"menuRenderer": {"items": [{"menuServiceItemRenderer": {"serviceEndpoint": {
+            "playlistEditEndpoint": {"actions": [{"removedVideoId": "D1PvIWdJ8xo", "setVideoId": "second"}]}
+        }}}]}});
+        for (item, id) in [(first, "first"), (row, "second")] {
+            let value = track_of_row(&item, "").unwrap();
+            let raw = RawTrackRow::deserialize(&item).unwrap().into_track("").unwrap();
+            assert_eq!(raw.set_video_id.as_deref(), Some(id));
+            assert_eq!(value, raw);
+        }
+    }
+
+    #[test]
     fn track_of_row_parses_chart_rank_and_trend() {
         let make = |rank: &str, icon: &str| {
             json!({
@@ -3659,11 +3802,6 @@ mod tests {
         let same = track_of_row(&make("1", "ARROW_CHART_NEUTRAL"), "").unwrap();
         assert_eq!(same.rank, Some(1));
         assert_eq!(same.rank_trend, Some(RankTrend::Same));
-
-        let mut list = vec![down, same, up];
-        sort_chart_tracks(&mut list);
-        let ranks: Vec<Option<u32>> = list.iter().map(|t| t.rank).collect();
-        assert_eq!(ranks, vec![Some(1), Some(2), Some(5)]);
     }
 
     #[test]
@@ -3851,7 +3989,7 @@ mod tests {
         let parsed = parse_collection_browse_bytes(&p1_bytes, true).unwrap();
         assert!(parsed.editable);
         assert_eq!(parsed.privacy, Some(PlaylistPrivacy::Unlisted));
-        let (mut tracks, mut seen, cont) = parsed.into_playlist_parts();
+        let (mut tracks, cont) = parsed.into_playlist_parts();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].video_id, "D1PvIWdJ8xo");
         assert_eq!(tracks[0].title, "Blueming");
@@ -3883,12 +4021,15 @@ mod tests {
             }]
         });
         let p2_bytes = serde_json::to_vec(&page2).unwrap();
-        let (had, next) = parse_playlist_continuation_bytes(&p2_bytes, &mut tracks, &mut seen).unwrap();
+        let (had, next) = parse_playlist_continuation_bytes(&p2_bytes, &mut tracks).unwrap();
         assert!(had);
         assert_eq!(next, None);
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[1].video_id, "dQw4w9WgXcQ");
         assert_eq!(tracks[1].duration_sec, Some(245));
+        parse_playlist_continuation_bytes(&p2_bytes, &mut tracks).unwrap();
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[1].video_id, tracks[2].video_id);
 
         // 3. `/next` panel tracks parity.
         let next_payload = json!({
@@ -3918,6 +4059,57 @@ mod tests {
             None,
         );
         assert_eq!(typed_panel, val_panel);
+    }
+
+    #[test]
+    fn complete_playlist_does_not_follow_suggestions_in_the_parent_section() {
+        let mut page = json!({"contents":{"sectionListRenderer":{
+            "contents":[{"musicPlaylistShelfRenderer":{"contents":[
+                {"musicResponsiveListItemRenderer":{
+                    "playlistItemData":{"videoId":"MDE00000001"},
+                    "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{
+                        "text":{"runs":[{"text":"Playlist song"}]}
+                    }}]
+                }}
+            ]}}],
+            "continuations":[{"nextContinuationData":{"continuation":"suggestions"}}]
+        }}});
+        let parse = |data: &Value| {
+            parse_collection_browse_bytes(&serde_json::to_vec(data).unwrap(), true)
+                .unwrap().into_playlist_parts()
+        };
+        let (tracks, next) = parse(&page);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(next, None);
+        page["contents"]["sectionListRenderer"]["contents"][0]["musicPlaylistShelfRenderer"]["continuations"] =
+            json!([{"nextContinuationData":{"continuation":"songs"}}]);
+        assert_eq!(parse(&page).1.as_deref(), Some("songs"));
+    }
+
+    #[test]
+    fn playlist_resume_preserves_cursor_until_a_valid_page_and_stops_cycles() {
+        let mut progress = Some(PlaylistProgress {
+            token: "a".into(), retry: false, visited: HashSet::new(),
+            paging: Default::default(), empty_pages: 0,
+        });
+        let mut tracks = vec![];
+        let page = |next: &str| Ok(serde_json::to_vec(&json!({
+            "continuationContents": {"musicPlaylistShelfContinuation": {
+                "contents": [],
+                "continuations": [{"nextContinuationData": {"continuation": next}}]
+            }}
+        })).unwrap());
+        assert!(append_playlist_page(&mut progress, &mut tracks, page("b")));
+        for failure in [Err(AppError::user("offline")), Ok(b"{}".to_vec()), page("a"), page("b")] {
+            assert!(!append_playlist_page(&mut progress, &mut tracks, failure));
+            assert_eq!(progress.as_ref().unwrap().token, "b");
+            assert_eq!(serde_json::to_value(&progress).unwrap(), json!({"retry":true}));
+        }
+        assert!(append_playlist_page(&mut progress, &mut tracks, page("c")));
+        assert!(!progress.as_ref().unwrap().retry);
+        let end = br#"{"continuationContents":{"musicPlaylistShelfContinuation":{"contents":[]}}}"#;
+        assert!(!append_playlist_page(&mut progress, &mut tracks, Ok(end.to_vec())));
+        assert!(progress.is_none());
     }
 
     #[test]
@@ -3953,6 +4145,7 @@ mod tests {
                     artist_runs: Vec::new(),
                     thumbnail: None,
                     tracks: Vec::new(),
+                    playlist_progress: None,
                     editable: true,
                     saved: None,
                     privacy: None,

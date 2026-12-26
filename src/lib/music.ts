@@ -1,5 +1,10 @@
 import type { Track } from "./song";
 
+/** 원본 메타데이터는 검색과 분류에 그대로 쓰고, 표시할 때만 구분 기호를 뺀다. */
+export function displaySubtitle(text: string): string {
+  return text.replace(/\s+[·•]\s+/g, "\u2002");
+}
+
 /**
  * YouTube Music에서 받아 화면에 그리는 것들. Rust 백엔드(src-tauri/src/music.rs, src-tauri/src/library.rs)가 YouTube 응답을 이 모양으로 추려 준다.
  * 곡은 앱의 다른 목록과 같은 곡 줄(Track)로 다룬다.
@@ -111,6 +116,8 @@ export type MusicCollection = {
   artistRuns: ArtistRun[];
   thumbnail: string | null;
   tracks: Track[];
+  /** 남은 곡이 있으면 표시한다. 이어받기 토큰은 앱의 세션 캐시에만 둔다. */
+  playlistProgress?: { retry: boolean };
   /** 내 계정의 플레이리스트라 이름과 곡을 고칠 수 있다. */
   editable: boolean;
   /** 계정 보관함에 저장했는지. 저장하는 것이 아니면(내 플레이리스트, 좋아요 표시한 음악) null이다. */
@@ -150,6 +157,7 @@ export type MusicArtist = {
 
 /** 검색 결과에서 곡이 아닌 것들 + 상위 결과 + 동영상. 노래는 songs:search가 따로 준다. */
 export type MusicSearch = {
+  failedSections?: ("topResult" | "videos" | "artists" | "albums" | "playlists")[];
   topResult?: MusicTopResult | null;
   videos: Track[];
   artists: MusicLink[];
@@ -198,6 +206,9 @@ export const LIKED_PLAYLIST_ID = "LM";
 export const MAX_PLAYLIST_NAME_LENGTH = 150;
 /** 플레이리스트 설명의 최대 길이 */
 export const MAX_PLAYLIST_DESCRIPTION_LENGTH = 5000;
+/** 새 목록 생성 요청 한 건의 상한. Rust의 MAX_NEW_PLAYLIST_TRACKS와 같다. */
+export const MAX_NEW_PLAYLIST_TRACKS = 500;
+export const PLAYLIST_LIMIT_MESSAGE = `새 플레이리스트에는 한 번에 ${MAX_NEW_PLAYLIST_TRACKS}곡까지 담을 수 있습니다.`;
 
 /** 플레이리스트 안에서 곡을 옮길 자리: 그 곡 바로 뒤(after)나 바로 앞(before). 맨 앞으로 옮길 때만 before를 쓴다. */
 export type MoveTarget = { after: string } | { before: string };

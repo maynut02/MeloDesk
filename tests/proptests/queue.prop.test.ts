@@ -295,9 +295,64 @@ describe("queue.ts property suite (FE-06..FE-10, A4, B54)", () => {
     );
   });
 
-  test("[FE-08] playTracks duplicate videoId index resolution finds clicked track by videoId", () => {
+  test("다음에 재생과 삭제는 중복 곡 중 선택한 항목에만 적용된다", () => {
+    const [first, current, other, last] = ["A1", "B", "C", "A2"].map((title) => ({
+      videoId: title[0], title, artist: "", durationSec: null,
+    }));
+    const queue = { tracks: [first, current, other, last], index: 1, suggested: null };
+    const next = withNext(queue, last);
+    assert.deepEqual(next.tracks, [first, current, last, other]);
+    assert.equal(next.index, 1);
+    assert.deepEqual(withoutTrack(next, last.videoId, last).tracks, [first, current, other]);
+    const same = withNext({ ...queue, index: 0 }, last);
+    assert.deepEqual(same.tracks, [first, last, current, other]);
+  });
+
+  test("플레이리스트에서 다음에 재생할 때 복사·재시작 후에도 선택한 항목만 옮긴다", () => {
+    const entries = ["A1", "B", "C", "A2"].map((title) => ({
+      videoId: title[0].repeat(11), title, artist: "", durationSec: null, setVideoId: `row-${title}`,
+    }));
+    const queue = withAppended(EMPTY_QUEUE, entries, true);
+    const env = installMockEnv();
+    try {
+      env.localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queue));
+      const restored = readStoredQueue()!;
+      for (const source of [queue, restored]) {
+        const next = withNext({ ...source, index: 1 }, entries[3]);
+        assert.deepEqual(next.tracks.map((t) => t.setVideoId), ["row-A1", "row-B", "row-A2", "row-C"]);
+        assert.equal(withNext(source, entries[3]).tracks[1].setVideoId, "row-A2");
+      }
+    } finally {
+      env.restore();
+    }
+  });
+
+  test("이어받기는 삭제한 항목을 되살리지 않고 사용자가 정한 순서 뒤에 새 항목만 붙인다", () => {
+    const [a, b, c, d, extra] = ["A1", "B", "C", "A2", "E"].map((title) => ({
+      videoId: title[0], title, artist: "", durationSec: null,
+    }));
+    const initial = [a, b, c, d];
+    const current = { tracks: [c, b, d], index: 1, suggested: null };
+    const loaded = [...initial, extra];
+    const result = withAppended(current, loaded, true, initial);
+    assert.deepEqual(result.tracks, [c, b, d, extra]);
+    assert.equal(result.index, 1);
+    assert.equal(withAppended(current, initial, true, initial), current);
+    const incoming = { ...a, title: "A3", setVideoId: "new" };
+    const first = { ...a, setVideoId: "first" };
+    const second = { ...d, setVideoId: "second" };
+    const edited = { ...current, tracks: [c, b, second] };
+    const shuffled = withAppended(edited, [incoming, b, second, first, c], true, [first, b, c, second]);
+    assert.deepEqual(shuffled.tracks, [c, b, second, incoming]);
+    // 기다리다 첫 항목을 삭제한 뒤, 같은 영상의 두 번째 항목만 직접 추가했다.
+    const before = { tracks: [b, first], index: 0, suggested: null };
+    const replaced = withNext(withoutTrack(before, first.videoId, first), second);
+    assert.deepEqual(withAppended(replaced, [b, first, second, c], true, before.tracks).tracks, [b, second, c]);
+  });
+
+  test("[FE-08] playlist queue keeps duplicate entries and the selected position", () => {
     forall(
-      "playTracks uniqueTracks findIndex",
+      "playlist queue preserves occurrences",
       350,
       (rng) => {
         const pool = gens.videoIdPool(rng, rng.int(1, 5));
@@ -308,13 +363,10 @@ describe("queue.ts property suite (FE-06..FE-10, A4, B54)", () => {
       },
       noShrink,
       ({ tracks, startIndex }) => {
-        const first = tracks[startIndex];
-        const unique = uniqueTracks(tracks);
-        const uniqueIndex = unique.findIndex((t) => t.videoId === first.videoId);
-        assert.ok(uniqueIndex >= 0 && uniqueIndex < unique.length, "must resolve valid index");
-        assert.equal(unique[uniqueIndex].videoId, first.videoId, "must play clicked videoId");
-        const q: Queue = { tracks: unique, index: uniqueIndex, suggested: null };
-        assertQueueInvariants(q, "playTracks");
+        const q = withAppended(EMPTY_QUEUE, tracks, true);
+        assert.deepEqual(q.tracks, tracks);
+        assert.equal(withSelected({ ...q, index: startIndex }, tracks[startIndex]).index, startIndex);
+        assert.equal(withAppended(q, tracks, true), q);
       },
     );
   });
@@ -506,6 +558,11 @@ describe("queue.ts property suite (FE-06..FE-10, A4, B54)", () => {
           }
         },
       );
+
+      const repeated = { videoId: "D1PvIWdJ8xo", title: "A", artist: "B", durationSec: 12 };
+      storeQueue({ tracks: [repeated, repeated], index: 1, suggested: null });
+      assert.equal(readStoredQueue()?.index, 1);
+      assert.equal(readStoredQueue()?.tracks.length, 2);
 
       // storeQueue -> readStoredQueue roundtrip
       forall(

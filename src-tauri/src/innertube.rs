@@ -326,6 +326,10 @@ impl InnerTube {
     }
 
     pub(crate) async fn session_id(&self) -> u64 {
+        #[cfg(all(debug_assertions, feature = "e2e"))]
+        if crate::e2e::enabled() {
+            return 1;
+        }
         self.get_context().await.session_id
     }
 
@@ -387,6 +391,10 @@ impl InnerTube {
         endpoint: &str,
         mut payload: Value,
     ) -> AppResult<Vec<u8>> {
+        #[cfg(all(debug_assertions, feature = "e2e"))]
+        if crate::e2e::enabled() {
+            return crate::e2e::response(endpoint, &payload);
+        }
         let mut cookie = self.account.read_cookie_arc();
         let mut ctx = self.get_context_for_cookie(&cookie).await;
         let clean_ep: Cow<'_, str> = if endpoint.starts_with('/') {
