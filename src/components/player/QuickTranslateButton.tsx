@@ -130,7 +130,7 @@ export const QuickTranslateButton = memo(function QuickTranslateButton({
       }
 
       const seed = isDefaultLyrics ? { source: "ytmusic" as const, synced, lines: [...lines] } : undefined;
-      await api.saveTranslations(targetVideoId, trimmed, seed);
+      await api.saveTranslations(targetVideoId, trimmed, { synced: song.lyricsSynced, lines: song.lines }, seed);
       if (!mountedRef.current || attemptIdRef.current !== attempt) return;
 
       succeeded = true;

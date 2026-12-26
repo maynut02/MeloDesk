@@ -1735,6 +1735,10 @@ svg.itemCheck {
   background-color: rgb(0 0 0 / 0.2);
 }
 
+.lyricSizeGrid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .airplayLatencyOption {
   display: grid;
   place-items: center;

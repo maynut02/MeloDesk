@@ -26,7 +26,7 @@ import skeleton from "@/components/Skeleton.module.css";
 import { TrackMenu, type TrackMenuHandle } from "@/components/tracks/TrackMenu";
 import { api } from "@/lib/api";
 import { markLyricsPresence, useHasLyrics } from "@/lib/lyricsPresence";
-import type { MusicLink, SearchSuggestions } from "@/lib/music";
+import { displaySubtitle, type MusicLink, type SearchSuggestions } from "@/lib/music";
 import { musicHref, searchHref } from "@/lib/routes";
 import { addSearchHistory, removeSearchHistory, useSearchHistory } from "@/lib/searchHistory";
 import { trackMeta, type SongPreview, type Track } from "@/lib/song";
@@ -920,7 +920,7 @@ const LinkOption = memo(function LinkOption({
           <MarqueeText text={link.title} singleLine flowing={selected || flow.flowing} />
         </span>
         <span className={styles.resultMeta}>
-          <span className={styles.resultMetaText}>{link.subtitle || KIND_FALLBACK[link.kind]}</span>
+          <span className={styles.resultMetaText}>{link.subtitle ? displaySubtitle(link.subtitle) : KIND_FALLBACK[link.kind]}</span>
         </span>
       </span>
       {selected && <kbd className={styles.enterHint}>Enter</kbd>}

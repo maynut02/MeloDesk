@@ -1,0 +1,131 @@
+.prompt {
+  color: var(--fg-muted);
+  font-size: var(--text-body);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: -0.5rem;
+}
+
+.head h3 {
+  font-size: var(--text-body);
+}
+
+.head h3 span {
+  margin-inline-start: 0.25rem;
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.head .selectAll,
+.pager button,
+.row .compare {
+  --button-size: 2rem;
+  --button-pad: 0.75rem;
+  font-size: var(--text-meta);
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+.list {
+  min-height: 0;
+  max-height: 21rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--inner-radius);
+  background: var(--glass);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  padding-right: 0.75rem;
+}
+
+.choice {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 1.125rem minmax(0, 1fr);
+  gap: 0.875rem;
+  align-items: center;
+  padding: 0.625rem 0.875rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.row:hover,
+.row:focus-within {
+  background: var(--glass-hover);
+}
+
+.row input, .tick {
+  grid-area: 1 / 1;
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+.row input {
+  appearance: none;
+  cursor: inherit;
+  border-radius: 0.375rem;
+  border: 1.5px solid var(--fg-muted);
+  background: transparent;
+}
+
+.row input:checked {
+  border-color: var(--fg);
+  background: var(--fg);
+}
+
+.row input:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 3px;
+}
+
+.tick {
+  pointer-events: none;
+  color: #202127;
+  visibility: hidden;
+}
+
+.row input:checked + .tick {
+  visibility: visible;
+}
+
+.song {
+  display: grid;
+  gap: 0.125rem;
+  font-size: var(--text-body);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.song span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.artist {
+  color: var(--fg-muted);
+  font-size: var(--text-meta);
+  font-weight: 400;
+}
+
+@media (forced-colors: active) {
+  .row input { appearance: auto; }
+  .tick { display: none; }
+}

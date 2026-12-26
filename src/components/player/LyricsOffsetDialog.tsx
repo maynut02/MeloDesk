@@ -120,7 +120,7 @@ function OffsetEditor({ song, live, active, player, clock, onSaved }: EditorProp
         <div className={styles.preview}>
           <p className={styles.near}>{lines[index - 1]?.text}</p>
           {/* 닫힌 사이 가사가 더 짧은 것으로 바뀌면, 다시 열어 줄을 새로 찾기 전까지 줄 번호가 가사 밖을 가리킬 수 있다. */}
-          <p className={styles.now}>{lines[index]?.text ?? "···"}</p>
+          <p className={styles.now}>{lines[index]?.text ?? "…"}</p>
           <p className={styles.near}>{lines[index + 1]?.text}</p>
         </div>
       ) : (

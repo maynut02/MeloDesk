@@ -3,9 +3,9 @@ import button from "@/components/Button.module.css";
 import group from "@/components/ButtonGroup.module.css";
 import { DialogList } from "@/components/Dialog";
 import { PauseIcon, PlayIcon } from "@/components/icons";
-import { carryTranslations, formatStamp, plainLyricLines, readLyricsText } from "@/lib/lyrics";
+import { formatStamp } from "@/lib/lyrics";
 import { prefersReducedMotion } from "@/lib/motion";
-import type { LyricLine, Song } from "@/lib/song";
+import type { LyricLine, Lyrics, Song } from "@/lib/song";
 import { useNowPlaying } from "./nowPlayingContext";
 import type { Clock } from "./usePlaybackClock";
 import type { Player } from "./usePlayer";
@@ -43,11 +43,9 @@ export const EMPTY_SYNC_DRAFT: SyncDraft = { lines: [], cursor: 0 };
  * - 입력이 이미 LRC(시각 포함)면 기존 시각·간주를 그대로 살려 필요한 줄만 다시 찍거나 미세 조정할 수 있다.
  * - 시간 없는 텍스트인데 이전 초안과 줄 수가 같으면(오타만 고친 경우) 기존에 찍어 둔 시각을 그대로 유지한다.
  */
-export function buildSyncDraft(text: string, song: Song, previous?: SyncDraft): SyncDraft {
-  const parsed = readLyricsText(text);
+export function buildSyncDraft(parsed: Lyrics, previous?: SyncDraft): SyncDraft {
   if (parsed.synced && parsed.lines.length > 0) {
-    const carried = carryTranslations(song.lines, parsed.lines).lines;
-    const lines: SyncLine[] = carried.map((line) => ({
+    const lines: SyncLine[] = parsed.lines.map((line) => ({
       text: line.text,
       startMs: line.startMs,
       endMs: line.endMs ?? null,
@@ -56,17 +54,11 @@ export function buildSyncDraft(text: string, song: Song, previous?: SyncDraft): 
     return { lines, cursor: 0 };
   }
 
-  const texts = plainLyricLines(text);
-  if (texts.length === 0) return EMPTY_SYNC_DRAFT;
-  const carried = carryTranslations(
-    song.lines,
-    texts.map((lineText) => ({ startMs: 0, text: lineText })),
-  ).lines;
-  const keep = previous !== undefined && texts.length === previous.lines.length;
-  const lines = texts.map((lineText, index): SyncLine => {
-    const { translation } = carried[index];
+  if (parsed.lines.length === 0) return EMPTY_SYNC_DRAFT;
+  const keep = previous !== undefined && parsed.lines.length === previous.lines.length;
+  const lines = parsed.lines.map(({ text, translation }, index): SyncLine => {
     const { startMs, endMs } = keep ? previous.lines[index] : { startMs: null, endMs: null };
-    return { text: lineText, startMs, endMs, ...(translation ? { translation } : null) };
+    return { text, startMs, endMs, ...(translation ? { translation } : null) };
   });
   const next = lines.findIndex((line) => line.startMs === null);
   return { lines, cursor: next < 0 ? lines.length : next };
@@ -369,7 +361,7 @@ export function LyricsSync({ song, live, active, player, clock, draft, onChange,
     <div ref={panelRef} className={styles.root}>
       {live ? (
         <p className={dialog.hint}>
-          Space 다음 줄 · Enter 간주 · Backspace 되돌리기 · ↑↓ 줄 이동 · ←→ 3초 · K 재생/일시정지
+          Space 다음 줄&ensp;Enter 간주&ensp;Backspace 되돌리기&ensp;↑↓ 줄 이동&ensp;←→ 3초&ensp;K 재생/일시정지
         </p>
       ) : (
         <p className={dialog.hint} role="status">

@@ -79,12 +79,6 @@
   font-weight: 600;
 }
 
-.modelTriggerSep {
-  flex: none;
-  color: var(--fg-muted);
-  opacity: 0.6;
-}
-
 .modelTriggerName {
   min-width: 0;
   overflow: hidden;

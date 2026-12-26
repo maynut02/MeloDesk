@@ -1,13 +1,9 @@
-/* 둘째 줄의 다른 항목처럼 가운뎃점으로 이어 붙는다. 줄이 좁아도 줄어들지 않는다. */
+/* 줄이 좁아도 아이콘은 줄어들지 않는다. */
 .mark {
   display: flex;
   flex: none;
   align-items: center;
-  white-space: pre;
-}
-
-.mark::before {
-  content: " · ";
+  margin-inline-start: 0.5em;
 }
 
 /* 옆 글자보다 조금만 크게 둔다. 글자 크기 그대로면 선 사이가 메워져 뭉개지고, 더 크면 글자보다 먼저 눈에 띈다. */

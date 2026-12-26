@@ -23,6 +23,8 @@ import {
   ExternalLinkIcon,
   InfoIcon,
   KeyboardIcon,
+  LyricsIcon,
+  UploadIcon,
   MixIcon,
   NormalizeIcon,
   PlaybackIcon,
@@ -31,6 +33,8 @@ import {
   SparklesIcon,
   UserIcon,
 } from "@/components/icons";
+import { openLyricsBackup } from "@/components/LyricsRestoreDialog";
+import { backupLyrics } from "@/lib/lyricsExport";
 import scrollFade from "@/components/ScrollFade.module.css";
 import { openShortcutsDialog } from "@/components/ShortcutDialog";
 import { useAccountStatus } from "@/lib/account";
@@ -42,16 +46,19 @@ import {
   DEFAULT_EQ_BANDS,
   EQ_BAND_LABELS,
   EQ_PRESETS,
+  LYRIC_SIZES,
   matchEqPreset,
   setAudioQuality,
   setCrossfadeSeconds,
   setEqBands,
+  setLyricSize,
   setNormalize,
   toggleUpNext,
   useAirPlayLatencyMs,
   useAudioQuality,
   useCrossfadeSeconds,
   useEqBands,
+  useLyricSize,
   useNormalize,
   useUpNext,
   type AirPlayLatencyMs,
@@ -91,7 +98,7 @@ import type { Drilldown } from "./useDrilldown";
 import styles from "./TopBar.module.css";
 
 /** 1단계 하위 화면에 보일 항목 */
-export type SettingsSub = "airplay" | "playback" | "account" | "about";
+export type SettingsSub = "airplay" | "playback" | "lyrics" | "account" | "about";
 
 /** 재생(1단계) 안의 2단계 하위 화면 */
 type PlaybackSub = "quality" | "eq" | "crossfade";
@@ -99,6 +106,7 @@ type PlaybackSub = "quality" | "eq" | "crossfade";
 const SUB_TITLES: Record<SettingsSub, string> = {
   airplay: "AirPlay 출력",
   playback: "재생",
+  lyrics: "가사",
   account: "Google 계정",
   about: "정보",
 };
@@ -177,7 +185,7 @@ function AirPlaySummary() {
   let text = "이 PC";
   if (airplay.status === "connected" && airplay.activeSpeaker) {
     const lead = airplay.effectiveLeadMs ?? latencyMs;
-    text = `${airplay.activeSpeaker.name} · ${lead}ms`;
+    text = `${airplay.activeSpeaker.name}\u2002${lead}ms`;
   } else if ((airplay.status === "connecting" || airplay.status === "reconnecting") && airplay.activeSpeaker) {
     text = `${airplay.activeSpeaker.name} 연결 중…`;
   }
@@ -204,7 +212,7 @@ function PlaybackSummary() {
   }
   return (
     <span className={`${styles.itemDescription} ${styles.metaNumeric} ${styles.playbackSummary}`}>
-      {parts.join(" · ")}
+      {parts.join("\u2002")}
     </span>
   );
 }
@@ -215,7 +223,7 @@ function AboutSummary() {
   let text: string;
   if (status === "available" && updateInfo) {
     text = versionLabel
-      ? `${versionLabel} · v${updateInfo.latestVersion} 업데이트 가능`
+      ? `${versionLabel}\u2002v${updateInfo.latestVersion} 업데이트 가능`
       : `v${updateInfo.latestVersion} 업데이트 가능`;
   } else if (status === "downloading" || status === "verifying" || status === "installing") {
     text = "업데이트 진행 중…";
@@ -266,7 +274,7 @@ function AirPlaySubView() {
           <span className={styles.airplaySectionTitle}>재생 지연</span>
           <span className={styles.airplayLatencyValue}>
             <span className={styles.airplayLatencyCurrent}>{latencyMs}ms</span>
-            {airplay.status === "connected" && airplay.timing === "NTP" ? " · NTP 최소 250ms" : ""}
+            {airplay.status === "connected" && airplay.timing === "NTP" ? "\u2002NTP 최소 250ms" : ""}
           </span>
         </div>
         <div className={styles.airplayLatencyGrid} role="group" aria-label="재생 지연">
@@ -359,6 +367,33 @@ function UpNextRow() {
       </span>
       <span className={`${styles.switch} ${styles.itemEnd}`} aria-hidden="true" />
     </button>
+  );
+}
+
+function LyricSizeSetting() {
+  const size = useLyricSize();
+  return (
+    <div role="group" aria-label="글자 크기">
+      <div className={styles.groupLabel}>글자 크기</div>
+      <div className={`${styles.airplayLatencyGrid} ${styles.lyricSizeGrid}`}>
+        {LYRIC_SIZES.map(({ value, label }) => (
+          <button
+            key={value}
+            type="button"
+            role="menuitemradio"
+            tabIndex={-1}
+            aria-checked={size === value}
+            data-initial-focus={size === value || undefined}
+            className={size === value
+              ? `${styles.airplayLatencyOption} ${styles.airplayLatencyOptionActive}`
+              : styles.airplayLatencyOption}
+            onClick={() => setLyricSize(value)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -1108,11 +1143,27 @@ export function SettingsDrilldownViews({
           <ChevronRightIcon className={styles.itemEnd} />
         </button>
         <button
+          {...enterSub("lyrics")}
+          type="button"
+          role="menuitem"
+          aria-haspopup="menu"
+          tabIndex={-1}
+          className={itemClass}
+          style={order(3)}
+        >
+          <LyricsIcon className={styles.itemIcon} />
+          <span className={styles.itemText}>
+            <span className={styles.itemLabel}>가사</span>
+            <span className={styles.itemDescription}>글자 크기, 백업 및 복원</span>
+          </span>
+          <ChevronRightIcon className={styles.itemEnd} />
+        </button>
+        <button
           type="button"
           role="menuitem"
           tabIndex={-1}
           className={itemClass}
-          style={order(3)}
+          style={order(4)}
           onClick={() => {
             onClose();
             openAiSettingsDialog();
@@ -1132,7 +1183,7 @@ export function SettingsDrilldownViews({
           aria-haspopup="menu"
           tabIndex={-1}
           className={itemClass}
-          style={order(4)}
+          style={order(5)}
         >
           <UserIcon className={styles.itemIcon} />
           <span className={styles.itemText}>
@@ -1147,7 +1198,7 @@ export function SettingsDrilldownViews({
           role="menuitem"
           tabIndex={-1}
           className={itemClass}
-          style={order(5)}
+          style={order(6)}
           onClick={openShortcuts}
         >
           <KeyboardIcon className={styles.itemIcon} />
@@ -1163,7 +1214,7 @@ export function SettingsDrilldownViews({
           aria-haspopup="menu"
           tabIndex={-1}
           className={itemClass}
-          style={order(6)}
+          style={order(7)}
         >
           <InfoIcon className={styles.itemIcon} />
           <span className={styles.itemText}>
@@ -1190,6 +1241,21 @@ export function SettingsDrilldownViews({
           <AirPlaySubView />
         ) : sub === "playback" ? (
           <PlaybackSubView enterPlaybackSub={enterPlaybackSub} />
+        ) : sub === "lyrics" ? (
+          <>
+            <LyricSizeSetting />
+            <div className={styles.menuDivider} role="separator" />
+            <button type="button" role="menuitem" tabIndex={-1} className={styles.item}
+              onClick={() => { onClose(); void backupLyrics(); }}>
+              <UploadIcon className={styles.itemIcon} />
+              <span className={styles.itemLabel}>전체 백업</span>
+            </button>
+            <button type="button" role="menuitem" tabIndex={-1} className={styles.item}
+              onClick={() => { onClose(); void openLyricsBackup(); }}>
+              <DownloadIcon className={styles.itemIcon} />
+              <span className={styles.itemLabel}>백업 복원</span>
+            </button>
+          </>
         ) : sub === "account" ? (
           <AccountSubView onClose={onClose} />
         ) : (

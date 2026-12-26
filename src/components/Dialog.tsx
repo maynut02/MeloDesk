@@ -38,7 +38,7 @@ type Props = Head & {
   onClose: () => void;
   /** 화면을 읽는 프로그램이 읽는 창 이름. 머리줄의 제목과 다를 때 쓴다. */
   label?: string;
-  wide?: boolean;
+  wide?: boolean | "fit";
   /** 좌측 사이드바 + 우측 본문 2단 설정 창(닫기 버튼만 오른쪽 위에 겹쳐 둔다). */
   split?: boolean;
   children: ReactNode;
@@ -132,7 +132,7 @@ export function Dialog({ open, onClose, song, title, label, wide = false, split 
   const dialogClass = split
     ? `${styles.dialog} ${styles.split}`
     : wide
-      ? `${styles.dialog} ${styles.wide}`
+      ? `${styles.dialog} ${wide === "fit" ? styles.wideFit : styles.wide}`
       : styles.dialog;
 
   const closeControl = (
@@ -393,7 +393,7 @@ export function DialogFooter({
         <p className={styles.saveError} role="alert">
           {error}
         </p>
-        {error || !status ? null : <p className={styles.status}>{status}</p>}
+        {error || !status ? null : <p className={styles.status} style={asking ? { visibility: "hidden" } : undefined}>{status}</p>}
       </div>
       <div ref={anchorRef} className={`${topbar.menuAnchor} ${styles.saveAnchor}`}>
         <div className={`${styles.actions} ${group.group}`}>
