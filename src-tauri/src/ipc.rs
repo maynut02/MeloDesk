@@ -18,8 +18,9 @@ use crate::lyrics_providers::{
     fetch_netease_lyrics, fetch_qqmusic_lyrics, is_valid_qq_song_mid, search_lyrics_all,
 };
 use crate::lyrics_store::{
-    delete_lyrics, read_lyrics_history, restore_lyrics, save_lyrics, save_translations_or_seed,
-    shift_saved_lyrics, RestoreLyricsResult, SaveTranslationsResult, ShiftLyricsResult,
+    delete_lyrics, read_lyrics, read_lyrics_history, restore_lyrics, save_lyrics,
+    save_translations_or_seed, shift_saved_lyrics, LyricsSnapshot, RestoreLyricsResult,
+    SaveTranslationsResult, ShiftLyricsResult,
 };
 use crate::models::{
     is_browse_params, is_continuation_token, is_feedback_token, is_music_id, is_video_id,
@@ -51,7 +52,6 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 const MAX_SEARCH_LIMIT: usize = 40;
 const MAX_LYRIC_SONGS: usize = 200;
 const MAX_LRCLIB_QUERY_LENGTH: usize = 200;
-const MAX_LRC_LENGTH: usize = 200_000;
 const MAX_TRANSLATION_LENGTH: usize = 1_000;
 const MAX_SEED_LYRIC_LINES: usize = 2_000;
 const MAX_NEW_PLAYLIST_TRACKS: usize = 500;
@@ -309,6 +309,12 @@ fn read_ai_provider(val: &Value) -> AppResult<AiProvider> {
         .ok_or_else(|| AppError::user(BAD_REQUEST))
 }
 
+fn read_lyrics_version(val: &Value) -> AppResult<i64> {
+    json_as_exact_i64(val)
+        .filter(|version| (0..=9_007_199_254_740_991).contains(version))
+        .ok_or_else(|| AppError::user(BAD_REQUEST))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TranslationSeedPayload {
@@ -323,7 +329,7 @@ fn read_translation_seed(
     if val.is_null() {
         return Ok(None);
     }
-    let payload =
+    let mut payload =
         TranslationSeedPayload::deserialize(val).map_err(|_| AppError::user(BAD_REQUEST))?;
     if payload.source != LyricsSource::Ytmusic
         || payload.lines.is_empty()
@@ -331,23 +337,16 @@ fn read_translation_seed(
     {
         return Err(AppError::user(BAD_REQUEST));
     }
-    let mut sanitized = Vec::with_capacity(payload.lines.len());
-    for line in payload.lines {
+    for line in &mut payload.lines {
         if line.start_ms < 0
             || line.end_ms.is_some_and(|end| end < line.start_ms)
             || line.text.chars().count() > MAX_TRANSLATION_LENGTH
         {
             return Err(AppError::user(BAD_REQUEST));
         }
-        sanitized.push(LyricLine {
-            start_ms: line.start_ms,
-            end_ms: line.end_ms,
-            text: line.text,
-            translation: None,
-            stanza: line.stanza,
-        });
+        line.translation = None;
     }
-    Ok(Some((payload.source, payload.synced, sanitized)))
+    Ok(Some((payload.source, payload.synced, payload.lines)))
 }
 
 fn is_valid_lrclib_id(id: i64) -> bool {
@@ -387,7 +386,7 @@ fn is_mini_allowed_channel(channel: &str) -> bool {
 fn window_allows_channel(label: &str, channel: &str) -> bool {
     label == "main"
         || (is_mini_window_label(label) && is_mini_allowed_channel(channel))
-        || (label == MINI_WINDOW_LABEL && channel == "player:connect")
+        || (label == MINI_WINDOW_LABEL && matches!(channel, "player:connect" | "lyrics:stored"))
 }
 
 /// Direct typed IPC payload serialized once by Tauri without building intermediate `serde_json::Value` trees.
@@ -401,7 +400,7 @@ pub enum IpcData {
     SongPreview(Option<SongPreview>),
     Tracks(Vec<Track>),
     LyricsPage { tracks: Vec<Track>, total: usize },
-    StoredLyrics(Option<Lyrics>),
+    StoredLyrics(LyricsSnapshot),
     BackupPreview(Option<crate::lyrics_restore::Preview>),
     BackupComparison(crate::lyrics_restore::Comparison),
     BackupResult(crate::lyrics_restore::Restored),
@@ -418,6 +417,12 @@ pub enum IpcData {
     TrackMenu(Box<TrackMenuInfo>),
     MusicSearch(Arc<MusicSearch>),
     Collection(Arc<MusicCollection>),
+    #[serde(rename_all = "camelCase")]
+    CollectionInfo {
+        saved: Option<bool>,
+        editable: bool,
+        artist_runs: Vec<crate::models::ArtistRun>,
+    },
     Artist(Arc<MusicArtist>),
     Browse(Arc<MusicBrowse>),
     Shelves(Arc<Vec<MusicShelf>>),
@@ -497,7 +502,9 @@ async fn dispatch(
             if crate::e2e::enabled() {
                 let mut song = crate::e2e::song(arg(args, 0));
                 if let Some(s) = &mut song {
-                    if let Some(stored) = crate::lyrics_store::read_lyrics(&state.db, &s.video_id)? {
+                    let snapshot = read_lyrics(&state.db, &s.video_id)?;
+                    s.lyrics_version = snapshot.lyrics_version;
+                    if let Some(stored) = snapshot.lyrics {
                         s.lines = stored.lines;
                         s.lyrics_source = Some(stored.source);
                         s.lyrics_synced = stored.synced;
@@ -515,8 +522,8 @@ async fn dispatch(
             #[cfg(all(debug_assertions, feature = "e2e"))]
             if crate::e2e::enabled() {
                 let preview = crate::e2e::song(arg(args, 0)).map(|s| SongPreview {
-                    has_lyrics: crate::lyrics_store::read_lyrics(&state.db, &s.video_id)
-                        .is_ok_and(|lyrics| lyrics.is_some()),
+                    has_lyrics: read_lyrics(&state.db, &s.video_id)
+                        .is_ok_and(|snapshot| snapshot.lyrics.is_some()),
                     video_id: s.video_id,
                     title: s.title,
                     artist: s.artist,
@@ -602,8 +609,7 @@ async fn dispatch(
         }
         "lyrics:stored" => {
             let id = read_video_id_str(arg(args, 0))?;
-            let stored = crate::lyrics_store::read_lyrics(&state.db, id)?;
-            Ok(IpcData::StoredLyrics(stored.map(|s| Lyrics { synced: s.synced, lines: s.lines })))
+            Ok(IpcData::StoredLyrics(read_lyrics(&state.db, id)?))
         }
         "lyrics:export" | "lyrics:backup" => {
             let export = if channel == "lyrics:backup" {
@@ -627,6 +633,7 @@ async fn dispatch(
         }
         "lyrics:save" => {
             let vid = read_video_id_str(arg(args, 0))?;
+            let expected_version = read_lyrics_version(arg(args, 2))?;
             let req = SaveLyricsRequest::deserialize(arg(args, 1))
                 .map_err(|_| AppError::user(BAD_REQUEST))?;
             let (source, lrclib_id, lyrics): (LyricsSource, Option<i64>, Lyrics) = match req {
@@ -683,9 +690,6 @@ async fn dispatch(
                     )
                 }
                 SaveLyricsRequest::Manual { text, preview } => {
-                    if text.chars().count() > MAX_LRC_LENGTH {
-                        return Err(AppError::user("가사가 너무 깁니다."));
-                    }
                     let l = parse_manual_lyrics(&text).map_err(AppError::user)?;
                     if preview.as_ref().is_some_and(|shown| shown != &l) {
                         return Err(AppError::user("미리보기와 저장할 가사가 다릅니다. 입력 형식을 확인해 주세요."));
@@ -701,6 +705,7 @@ async fn dispatch(
                 lrclib_id,
                 lyrics.synced,
                 lyrics.lines,
+                expected_version,
             )?;
             Ok(IpcData::SaveLyricsResult(SaveLyricsResult {
                 line_count,
@@ -709,7 +714,8 @@ async fn dispatch(
         }
         "lyrics:delete" => {
             let vid = read_video_id_str(arg(args, 0))?;
-            if !delete_lyrics(&state.db, vid)? {
+            let expected_version = read_lyrics_version(arg(args, 1))?;
+            if !delete_lyrics(&state.db, vid, expected_version)? {
                 return Err(AppError::user("등록된 가사가 없는 곡입니다."));
             }
             Ok(IpcData::Null)
@@ -722,7 +728,8 @@ async fn dispatch(
             if !is_valid_shift_delta(delta) {
                 return Err(AppError::user(BAD_REQUEST));
             }
-            match shift_saved_lyrics(&state.db, vid, delta)? {
+            let expected_version = read_lyrics_version(arg(args, 2))?;
+            match shift_saved_lyrics(&state.db, vid, delta, expected_version)? {
                 ShiftLyricsResult::Shifted => Ok(IpcData::Null),
                 ShiftLyricsResult::Missing => Err(AppError::user("등록된 가사가 없는 곡입니다.")),
                 ShiftLyricsResult::Unsynced => Err(AppError::user(
@@ -754,8 +761,8 @@ async fn dispatch(
                 translations.push(s);
             }
             let seed = read_translation_seed(arg(args, 2))?;
-            let expected = Lyrics::deserialize(arg(args, 3)).map_err(|_| AppError::user(BAD_REQUEST))?;
-            match save_translations_or_seed(&state.db, vid, &translations, seed, &expected)? {
+            let expected_version = read_lyrics_version(arg(args, 3))?;
+            match save_translations_or_seed(&state.db, vid, &translations, seed, expected_version)? {
                 SaveTranslationsResult::Saved => {
                     let count = translations.iter().filter(|t| !t.trim().is_empty()).count();
                     Ok(IpcData::TranslatedCount {
@@ -783,7 +790,8 @@ async fn dispatch(
             if history_id < 1 {
                 return Err(AppError::user(BAD_REQUEST));
             }
-            match restore_lyrics(&state.db, vid, history_id)? {
+            let expected_version = read_lyrics_version(arg(args, 2))?;
+            match restore_lyrics(&state.db, vid, history_id, expected_version)? {
                 RestoreLyricsResult::Restored => Ok(IpcData::Null),
                 RestoreLyricsResult::Missing => Err(AppError::user(
                     "해당 버전을 찾을 수 없습니다. 이미 복원된 버전일 수 있습니다.",
@@ -818,6 +826,21 @@ async fn dispatch(
         "music:search" => {
             let q = read_query_str(arg(args, 0))?;
             Ok(IpcData::MusicSearch(state.music.search_music(q).await?))
+        }
+        "music:collectionInfo" => {
+            let id = read_music_id_str(arg(args, 1))?;
+            let collection = match arg(args, 0).as_str() {
+                Some("album") => state.music.fetch_album(id).await?,
+                Some("playlist") => {
+                    state.music.playlist_page(id, crate::music::PlaylistLoad::First).await?
+                }
+                _ => return Err(AppError::user(BAD_REQUEST)),
+            };
+            Ok(IpcData::CollectionInfo {
+                saved: collection.saved,
+                editable: collection.editable,
+                artist_runs: collection.artist_runs.clone(),
+            })
         }
         "music:album" => {
             let id = read_music_id_str(arg(args, 0))?;
@@ -1031,6 +1054,11 @@ async fn dispatch(
         // Only the failed player can request sign-in. The mini window has no account IPC access.
         "player:connect" => {
             if state.player.state().error == Some(crate::models::PlaybackError::Account) {
+                #[cfg(all(debug_assertions, feature = "e2e"))]
+                if crate::e2e::enabled() {
+                    // Do not open a real Google login window in the isolated test profile.
+                    return Err(AppError::user("테스트 로그인 취소"));
+                }
                 if state.account.is_connected() {
                     state.player.play();
                 } else {
@@ -1534,6 +1562,9 @@ mod tests {
         assert!(window_allows_channel(MINI_WINDOW_LABEL, "player:connect"));
         assert!(!window_allows_channel(MINI_QUEUE_WINDOW_LABEL, "player:connect"));
         assert!(!window_allows_channel("google-login", "player:connect"));
+        assert!(window_allows_channel(MINI_WINDOW_LABEL, "lyrics:stored"));
+        assert!(!window_allows_channel(MINI_QUEUE_WINDOW_LABEL, "lyrics:stored"));
+        assert!(!window_allows_channel(MINI_WINDOW_LABEL, "lyrics:save"));
         assert!(!window_allows_channel(MINI_WINDOW_LABEL, "account:login"));
         assert!(is_mini_allowed_channel("player:play"));
         assert!(is_mini_allowed_channel("player:seek"));
@@ -1726,6 +1757,17 @@ mod tests {
         assert_eq!(read_volume(&json!(150.0)).ok(), Some(100));
         assert!(read_volume(&json!("50")).is_err());
         assert!(read_volume(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn missing_or_unsafe_lyrics_versions_are_not_treated_as_absent() {
+        assert_eq!(read_lyrics_version(&json!(0)).unwrap(), 0);
+        assert_eq!(read_lyrics_version(&json!(42)).unwrap(), 42);
+        for invalid in [
+            Value::Null, json!(-1), json!(0.1), json!("0"), json!(9_007_199_254_740_992_i64),
+        ] {
+            assert!(read_lyrics_version(&invalid).is_err());
+        }
     }
 
     #[test]

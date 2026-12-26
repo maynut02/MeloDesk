@@ -68,9 +68,7 @@ function TranslationDialogBody({ song: playing, open, onClose }: Props) {
   );
 }
 
-function TranslationEditor({ song: latest, onSaved }: { song: Song; onSaved: () => void }) {
-  // 편집을 시작한 시점의 원문을 유지한다. 이후 복원·수정된 가사에는 저장할 수 없다.
-  const [song] = useState(latest);
+function TranslationEditor({ song, onSaved }: { song: Song; onSaved: () => void }) {
   const { saving, error: saveError, run } = useLyricsMutation(song.videoId, { onDone: onSaved });
   const idPrefix = useId();
   const fieldsRef = useRef<(HTMLTextAreaElement | null)[]>([]);
@@ -249,7 +247,7 @@ function TranslationEditor({ song: latest, onSaved }: { song: Song; onSaved: () 
     const seed = isDefaultLyrics
       ? { source: "ytmusic" as const, synced, lines }
       : undefined;
-    await run(() => api.saveTranslations(song.videoId, trimmed, { synced: song.lyricsSynced, lines: song.lines }, seed).then(() => {}));
+    await run(() => api.saveTranslations(song.videoId, trimmed, song.lyricsVersion, seed).then(() => {}));
   };
 
   return (

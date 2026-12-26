@@ -102,7 +102,7 @@ function OffsetEditor({ song, live, active, player, clock, onSaved }: EditorProp
 
   const save = async () => {
     if (offsetMs === 0) return;
-    await run(() => api.shiftLyrics(song.videoId, offsetMs).then(() => {}));
+    await run(() => api.shiftLyrics(song.videoId, offsetMs, song.lyricsVersion).then(() => {}));
   };
 
   if (lines.length === 0 || !song.lyricsSynced) {

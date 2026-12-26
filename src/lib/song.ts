@@ -70,6 +70,8 @@ export type Song = {
   lines: LyricLine[];
   /** 가사의 줄마다 시각이 있는지(Lyrics.synced). 가사가 없으면 true다. */
   lyricsSynced: boolean;
+  /** 저장된 가사의 버전. 삭제해도 갱신된다. null은 아직 읽지 않은 목록 미리보기다. */
+  lyricsVersion: number | null;
   /** 자동 생성 음원이면 YouTube에서 받은 곡 정보 */
   info?: TrackInfo;
   /** 가사를 어떻게 등록했는지. 가사가 없으면 없다. */

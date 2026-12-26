@@ -7,9 +7,12 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const PREVIEW_LINES: usize = 4;
 pub const MAX_SHIFT_MS: i64 = 600_000;
+pub(crate) const MAX_MANUAL_CHARACTERS: usize = 200_000;
 const MAX_EXPANDED_LENGTH: usize = 1_000_000;
 const MAX_LYRIC_LINES: usize = 5_000;
 pub(crate) const MAX_LYRIC_MS: i64 = 24 * 60 * 60 * 1_000;
+// Unlike the manual LRC limit, this also applies to provider and backup timestamps.
+pub(crate) const MAX_SAFE_LYRIC_MS: i64 = (1_i64 << 53) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShiftError {
@@ -135,7 +138,7 @@ fn try_parse_lrc(lrc: &str, strict: bool) -> Result<Vec<LyricLine>, &'static str
         }
         let trimmed = rest.trim();
         let trimmed = trimmed.strip_prefix('\u{200b}')
-            .filter(|rest| parse_time_tag(rest).is_some())
+            .filter(|rest| rest.starts_with('\u{200b}') || parse_time_tag(rest).is_some())
             .unwrap_or(trimmed);
         let entry_cost = trimmed.chars().count().max(1);
         expanded = expanded.saturating_add(times.len().saturating_mul(entry_cost));
@@ -246,6 +249,9 @@ fn parse_plain(text: &str, marked: bool, strict: bool) -> Result<Vec<LyricLine>,
 }
 
 pub fn parse_manual_lyrics(text: &str) -> Result<Lyrics, &'static str> {
+    if text.len() > MAX_MANUAL_CHARACTERS && text.chars().nth(MAX_MANUAL_CHARACTERS).is_some() {
+        return Err("가사는 20만 자까지 입력할 수 있습니다.");
+    }
     if text.contains('\0') {
         return Err("올바른 가사 파일이 아닙니다.");
     }
@@ -572,16 +578,16 @@ pub fn try_shift_lyrics_in_place(lines: &mut [LyricLine], delta_ms: i64) -> Resu
     } else {
         ShiftError::Overflow
     };
-    // Validate every line before mutating so overflow or negative timestamps never leave partial shifts.
+    // Validate the entire shift before mutating. Both timestamps must still
+    // round-trip through the WebView and the backup reader without precision loss.
     for line in lines.iter() {
-        let next_start = line.start_ms.checked_add(delta_ms).ok_or(overflow_err)?;
-        if next_start < 0 {
-            return Err(ShiftError::Early);
-        }
-        if let Some(end) = line.end_ms {
-            let next_end = end.checked_add(delta_ms).ok_or(overflow_err)?;
-            if next_end < 0 {
+        for ms in std::iter::once(line.start_ms).chain(line.end_ms) {
+            let next = ms.checked_add(delta_ms).ok_or(overflow_err)?;
+            if next < 0 {
                 return Err(ShiftError::Early);
+            }
+            if next > MAX_SAFE_LYRIC_MS {
+                return Err(ShiftError::Overflow);
             }
         }
     }
@@ -683,6 +689,25 @@ mod tests {
     }
 
     #[test]
+    fn shifts_allow_the_exact_js_limit_but_never_cross_it() {
+        let mut lines = unsynced_lines("first\nlast");
+        lines[1].start_ms = MAX_SAFE_LYRIC_MS - 200;
+        lines[1].end_ms = Some(MAX_SAFE_LYRIC_MS - 100);
+        let original = lines.clone();
+        try_shift_lyrics_in_place(&mut lines, 100).unwrap();
+        assert_eq!(lines[1].end_ms, Some(9_007_199_254_740_991));
+        assert_eq!(try_shift_lyrics_in_place(&mut lines, 1), Err(ShiftError::Overflow));
+        try_shift_lyrics_in_place(&mut lines, -100).unwrap();
+        assert_eq!(lines, original);
+
+        lines[1].end_ms = None;
+        try_shift_lyrics_in_place(&mut lines, 200).unwrap();
+        let at_limit = lines.clone();
+        assert_eq!(try_shift_lyrics_in_place(&mut lines, 1), Err(ShiftError::Overflow));
+        assert_eq!(lines, at_limit);
+    }
+
+    #[test]
     fn shift_rejects_i64_overflow_without_partial_mutation() {
         let mut lines = vec![
             LyricLine {
@@ -732,6 +757,42 @@ mod tests {
         assert_eq!(parse_manual_lyrics("[1440:00]limit").unwrap().lines[0].start_ms, MAX_LYRIC_MS);
         assert!(parse_manual_lyrics(&"A\n".repeat(5001)).is_err());
         assert_eq!(parse_manual_lyrics(&"A\n".repeat(5000)).unwrap().lines.len(), 5000);
+    }
+
+    #[test]
+    fn manual_lyrics_accept_exact_tag_and_character_limits() {
+        let mut input = (0..2500)
+            .map(|i| format!("[00:{i}]A\n[00:{i}]가\n"))
+            .collect::<String>();
+        let parsed = parse_manual_lyrics(&input).unwrap();
+        assert_eq!(parsed.lines.len(), 2500);
+        assert_eq!(parsed.lines[2499].translation.as_deref(), Some("가"));
+        input.push_str("[42:00.001]\n");
+        assert_eq!(parse_manual_lyrics(&input).unwrap_err(), TOO_LONG);
+
+        let mut text = "𐐀".repeat(MAX_MANUAL_CHARACTERS);
+        assert!(parse_manual_lyrics(&text).is_ok());
+        text.push('가');
+        assert!(parse_manual_lyrics(&text).is_err());
+    }
+
+    #[test]
+    fn high_precision_tags_do_not_merge_or_steal_the_previous_end() {
+        let lyrics = parse_manual_lyrics(
+            "[00:59.999]A\n[00:59.999]번역\n[01:00.00]\n[00:59.9995]B\n\
+             [01:00.001]\u{200b}\u{200b}[00:02]literal\n[1439:59.9995]",
+        )
+        .unwrap();
+        assert_eq!(lyrics.lines.len(), 3);
+        assert_eq!(lyrics.lines[0].start_ms, 59_999);
+        assert_eq!(lyrics.lines[0].end_ms, Some(60_000));
+        assert_eq!(lyrics.lines[0].translation.as_deref(), Some("번역"));
+        assert_eq!(lyrics.lines[1].start_ms, 60_000);
+        assert_eq!(lyrics.lines[1].end_ms, None);
+        assert_eq!(lyrics.lines[2].start_ms, 60_001);
+        assert_eq!(lyrics.lines[2].text, "\u{200b}[00:02]literal");
+        assert_eq!(lyrics.lines[2].end_ms, Some(MAX_LYRIC_MS));
+        assert!(parse_manual_lyrics("[1440:00.0005]bad").is_err());
     }
 
     #[test]

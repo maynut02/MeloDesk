@@ -1,6 +1,7 @@
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::lyrics_store::archive_current;
+use crate::lyrics::MAX_SAFE_LYRIC_MS;
+use crate::lyrics_store::{archive_current, lyrics_version};
 use crate::models::{is_video_id, LyricLine, Lyrics, LyricsSource};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::{self, SeqAccess, Visitor};
@@ -33,6 +34,18 @@ pub(crate) const MAX_LINES: usize = 160_000;
 // Serde still checks all JSON syntax, including skipped fields and trailing data.
 struct RecordReader<R> {
     input: R,
+    bounds: RecordBounds,
+}
+
+impl<R: Read> Read for RecordReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.bounds.check(&buf[..n])?;
+        Ok(n)
+    }
+}
+
+struct RecordBounds {
     limit: usize,
     bytes: usize,
     depth: usize,
@@ -40,10 +53,13 @@ struct RecordReader<R> {
     escaped: bool,
 }
 
-impl<R: Read> Read for RecordReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.input.read(buf)?;
-        for &byte in &buf[..n] {
+impl RecordBounds {
+    fn new(limit: usize, depth: usize) -> Self {
+        Self { limit, depth, bytes: 0, quoted: false, escaped: false }
+    }
+
+    fn check(&mut self, buf: &[u8]) -> io::Result<()> {
+        for &byte in buf {
             if self.quoted {
                 if self.escaped {
                     self.escaped = false;
@@ -82,7 +98,7 @@ impl<R: Read> Read for RecordReader<R> {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, TOO_LARGE));
             }
         }
-        Ok(n)
+        Ok(())
     }
 }
 
@@ -226,8 +242,9 @@ pub(crate) type Pending = Arc<Mutex<Option<Prepared>>>;
 pub(crate) struct Prepared {
     token: String,
     snapshot: Connection,
-    video_ids: Vec<String>,
-    existing: HashMap<String, String>,
+    // Backup order, with the revision seen at preview (also for missing songs).
+    candidates: Vec<(String, i64)>,
+    existing: HashMap<String, i64>,
 }
 
 impl Entry {
@@ -240,10 +257,10 @@ impl Entry {
             && !self.lines.is_empty()
             && self.lines.iter().all(|line| {
                 line.start_ms >= 0
-                    && line.start_ms <= 9_007_199_254_740_991
+                    && line.start_ms <= MAX_SAFE_LYRIC_MS
                     && line
                         .end_ms
-                        .is_none_or(|end| end >= line.start_ms && end <= 9_007_199_254_740_991)
+                        .is_none_or(|end| end >= line.start_ms && end <= MAX_SAFE_LYRIC_MS)
                     && !line.text.contains('\0')
             })
             && (!self.synced
@@ -289,14 +306,17 @@ fn valid_date(s: &str) -> bool {
         && s == format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
 }
 
+// Export uses the exact JSON being written. The root object and lyrics array
+// already account for two levels, including when serde skips unknown fields.
+pub(crate) fn valid_backup_record(record: &str) -> bool {
+    RecordBounds::new(MAX_RECORD_BYTES, 2).check(record.as_bytes()).is_ok()
+        && serde_json::from_str::<Entry>(record).is_ok_and(|entry| entry.valid())
+}
+
 fn read_backup(input: impl Read, limit: usize) -> AppResult<Connection> {
     let reader = RecordReader {
         input,
-        limit,
-        bytes: 0,
-        depth: 0,
-        quoted: false,
-        escaped: false,
+        bounds: RecordBounds::new(limit, 0),
     };
     let backup: Backup = serde_json::from_reader(BufReader::new(reader)).map_err(|err| {
         if err.io_error_kind() == Some(io::ErrorKind::InvalidData) {
@@ -334,8 +354,10 @@ impl Prepared {
 
     // Only the lyrics themselves matter. Source IDs and save dates can differ across devices.
     fn summarize(&mut self, conn: &Connection) -> AppResult<Preview> {
-        let mut stmt =
-            conn.prepare("select synced, lines, updated_at from lyrics where video_id=?1")?;
+        let mut stmt = conn.prepare(
+            "select version, synced, lines from lyrics_versions
+             left join lyrics using(video_id) where video_id=?1",
+        )?;
         let mut songs = self
             .snapshot
             .prepare("select video_id from songs order by rowid")?;
@@ -346,16 +368,21 @@ impl Prepared {
             empty = false;
             let video_id: String = song.get(0)?;
             let mut rows = stmt.query([&video_id])?;
-            if let Some(local) = rows.next()? {
+            let Some(local) = rows.next()? else {
+                self.candidates.push((video_id, 0));
+                continue;
+            };
+            let version = local.get(0)?;
+            if let Some(synced) = local.get::<_, Option<bool>>(1)? {
                 let backup = self.snapshot_lyrics(&video_id)?;
-                if local.get::<_, bool>(0)? == backup.synced {
+                if synced == backup.synced {
                     let current: Vec<LyricLine> =
-                        serde_json::from_str(&local.get::<_, String>(1)?)?;
+                        serde_json::from_str(&local.get::<_, String>(2)?)?;
                     if current == backup.lines {
                         continue;
                     }
                 }
-                self.existing.insert(video_id.clone(), local.get(2)?);
+                self.existing.insert(video_id.clone(), version);
                 duplicates.push(Duplicate {
                     video_id: video_id.clone(),
                     first_line: backup
@@ -369,14 +396,14 @@ impl Prepared {
                         .collect(),
                 });
             }
-            self.video_ids.push(video_id);
+            self.candidates.push((video_id, version));
         }
         if empty {
             return Err(AppError::user("복원할 가사가 없습니다."));
         }
         Ok(Preview {
             token: self.token.clone(),
-            new_songs: self.video_ids.len() - duplicates.len(),
+            new_songs: self.candidates.len() - duplicates.len(),
             duplicates,
         })
     }
@@ -387,7 +414,7 @@ pub(crate) fn preview(db: &Database, pending: &Pending, path: PathBuf) -> AppRes
     let mut plan = Prepared {
         token: format!("{:032x}", rand::random::<u128>()),
         snapshot: read_backup(file, MAX_RECORD_BYTES)?,
-        video_ids: Vec::new(),
+        candidates: Vec::new(),
         existing: HashMap::new(),
     };
     let summary = db.with_conn(|conn| plan.summarize(conn))?;
@@ -411,11 +438,12 @@ pub(crate) fn compare(
             .existing
             .get(video_id)
             .ok_or_else(|| AppError::user(CHANGED))?;
-        (plan.snapshot_lyrics(video_id)?, expected.clone())
+        (plan.snapshot_lyrics(video_id)?, *expected)
     };
     let (synced, lines): (bool, String) = db.with_conn(|conn| {
         conn.query_row(
-            "select synced, lines from lyrics where video_id=?1 and updated_at=?2",
+            "select synced, lines from lyrics join lyrics_versions using(video_id)
+             where video_id=?1 and version=?2",
             params![video_id, expected],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -455,7 +483,6 @@ impl Prepared {
             let mut result = Restored {
                 video_ids: Vec::new(),
             };
-            let mut current = tx.prepare("select updated_at from lyrics where video_id=?1")?;
             let mut insert = tx.prepare(
                 "insert into lyrics (video_id,source,lrclib_id,synced,lines,created_at,updated_at)
                  values (?1,?2,?3,?4,?5,?6,?7) on conflict(video_id) do update set
@@ -466,19 +493,17 @@ impl Prepared {
                 "select source, lrclib_id, synced, lines, created_at, updated_at
                  from songs where video_id=?1",
             )?;
-            for video_id in &self.video_ids {
-                let updated_at: Option<String> =
-                    current.query_row([video_id], |r| r.get(0)).optional()?;
-                if updated_at.as_ref() != self.existing.get(video_id) {
+            for (video_id, expected) in self.candidates {
+                if lyrics_version(tx, &video_id)? != expected {
                     return Err(AppError::user(CHANGED));
                 }
-                if updated_at.is_some() {
-                    if !overwrite_ids.contains(video_id) {
+                if self.existing.contains_key(&video_id) {
+                    if !overwrite_ids.contains(&video_id) {
                         continue;
                     }
-                    archive_current(tx, video_id)?;
+                    archive_current(tx, &video_id)?;
                 }
-                snapshot.query_row([video_id], |row| {
+                snapshot.query_row([&video_id], |row| {
                     insert.execute(params![
                         video_id,
                         row.get::<_, String>(0)?,
@@ -489,7 +514,7 @@ impl Prepared {
                         row.get::<_, String>(5)?,
                     ])
                 })?;
-                result.video_ids.push(video_id.clone());
+                result.video_ids.push(video_id);
             }
             Ok(result)
         })
@@ -501,7 +526,9 @@ mod tests {
     use super::*;
     use crate::lyrics::read_lyrics_text;
     use crate::lyrics_export::{write_file, Export};
-    use crate::lyrics_store::{read_lyrics, read_lyrics_history, save_lyrics};
+    use crate::lyrics_store::{
+        current_version, delete_lyrics, read_lyrics, read_lyrics_history, save_lyrics,
+    };
     const A: &str = "MDE00000001";
     const B: &str = "MDE00000002";
 
@@ -514,6 +541,7 @@ mod tests {
             None,
             parsed.synced,
             parsed.lines,
+            current_version(db, id),
         )
         .unwrap();
     }
@@ -552,7 +580,7 @@ mod tests {
         let prepared = take(&pending, &summary.token).unwrap();
         assert_eq!(
             summary.new_songs + summary.duplicates.len(),
-            prepared.video_ids.len()
+            prepared.candidates.len()
         );
         assert_eq!(summary.duplicates.len(), prepared.existing.len());
         for duplicate in summary.duplicates {
@@ -583,14 +611,14 @@ mod tests {
         );
         assert!(read_lyrics_history(&db, A).unwrap().is_empty());
         assert_eq!(
-            read_lyrics(&db, A).unwrap().unwrap().lines,
+            read_lyrics(&db, A).unwrap().lyrics.unwrap().lines,
             pair.current.lines
         );
         let plan = take(&pending, &token).unwrap();
         assert!(compare(&db, &pending, &token, A).is_err());
         plan.apply(&db, HashSet::from([A.into()])).unwrap();
         assert_eq!(
-            read_lyrics(&db, A).unwrap().unwrap().lines,
+            read_lyrics(&db, A).unwrap().lyrics.unwrap().lines,
             pair.backup.lines
         );
     }
@@ -614,6 +642,46 @@ mod tests {
     }
 
     #[test]
+    fn restoring_the_same_timestamp_invalidates_edit_compare_and_apply() {
+        let db = Database::open_in_memory().unwrap();
+        put(&db, A, "local");
+        let mut backup = sample_json();
+        backup["lyrics"].as_array_mut().unwrap().retain(|row| row["videoId"] == A);
+        let timestamp = backup["lyrics"][0]["updatedAt"].as_str().unwrap();
+        db.with_conn(|conn| {
+            conn.execute("update lyrics set updated_at=?1 where video_id=?2", params![timestamp, A])?;
+            Ok(())
+        }).unwrap();
+        let original = read_lyrics(&db, A).unwrap();
+        let pending = Pending::default();
+        let first = preview_json(&db, &pending, &backup.to_string()).unwrap();
+        let restore = take(&pending, &first.token).unwrap();
+        backup["lyrics"][0]["lines"][0]["text"] = "other backup".into();
+        let stale = preview_json(&db, &pending, &backup.to_string()).unwrap();
+
+        restore.apply(&db, HashSet::from([A.into()])).unwrap();
+        assert!(compare(&db, &pending, &stale.token, A).is_err());
+        assert!(take(&pending, &stale.token).unwrap().apply(&db, HashSet::from([A.into()])).is_err());
+        assert!(save_lyrics(
+            &db, A, LyricsSource::Manual, None, false, original.lyrics.unwrap().lines, original.lyrics_version,
+        ).is_err());
+        assert_eq!(read_lyrics(&db, A).unwrap().lyrics.unwrap().lines[0].text, "새 가사");
+        assert_eq!(read_lyrics_history(&db, A).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backup_cannot_recreate_a_song_saved_then_deleted_after_preview() {
+        let db = Database::open_in_memory().unwrap();
+        let stale = prepare(&db);
+        put(&db, B, "removed");
+        delete_lyrics(&db, B, current_version(&db, B)).unwrap();
+        assert!(stale.apply(&db, HashSet::new()).is_err());
+        assert!(read_lyrics(&db, A).unwrap().lyrics.is_none());
+        assert!(read_lyrics(&db, B).unwrap().lyrics.is_none());
+        assert_eq!(prepare(&db).apply(&db, HashSet::new()).unwrap().video_ids, [A, B]);
+    }
+
+    #[test]
     fn roundtrip_keep_overwrite_and_repeat() {
         let db = Database::open_in_memory().unwrap();
         put(&db, A, "local");
@@ -621,16 +689,16 @@ mod tests {
         assert_eq!(plan.existing.len(), 1);
         let result = plan.apply(&db, HashSet::new()).unwrap();
         assert_eq!(result.video_ids, [B]);
-        assert_eq!(read_lyrics(&db, A).unwrap().unwrap().lines[0].text, "local");
+        assert_eq!(read_lyrics(&db, A).unwrap().lyrics.unwrap().lines[0].text, "local");
         assert_eq!(
-            read_lyrics(&db, B).unwrap().unwrap().lines[1].stanza,
+            read_lyrics(&db, B).unwrap().lyrics.unwrap().lines[1].stanza,
             Some(true)
         );
         let plan = prepare(&db);
-        assert_eq!(plan.video_ids.len(), 1);
+        assert_eq!(plan.candidates.len(), 1);
         let result = plan.apply(&db, HashSet::from([A.into()])).unwrap();
         assert_eq!(result.video_ids, [A]);
-        let restored = read_lyrics(&db, A).unwrap().unwrap();
+        let restored = read_lyrics(&db, A).unwrap().lyrics.unwrap();
         assert_eq!(restored.lines[0].start_ms, 1200);
         assert_eq!(restored.lines[0].translation.as_deref(), Some("New lyrics"));
         assert_eq!(
@@ -639,7 +707,7 @@ mod tests {
         );
         let repeat = prepare(&db);
         assert!(repeat.existing.is_empty());
-        assert!(repeat.video_ids.is_empty());
+        assert!(repeat.candidates.is_empty());
         assert!(repeat
             .apply(&db, HashSet::new())
             .unwrap()
@@ -656,8 +724,8 @@ mod tests {
         let plan = prepare(&db);
         let result = plan.apply(&db, HashSet::from([B.into()])).unwrap();
         assert_eq!(result.video_ids, [B]);
-        assert_eq!(read_lyrics(&db, A).unwrap().unwrap().lines[0].text, "keep");
-        assert_eq!(read_lyrics(&db, B).unwrap().unwrap().lines[0].text, "행성");
+        assert_eq!(read_lyrics(&db, A).unwrap().lyrics.unwrap().lines[0].text, "keep");
+        assert_eq!(read_lyrics(&db, B).unwrap().lyrics.unwrap().lines[0].text, "행성");
         assert_eq!(
             read_lyrics_history(&db, B).unwrap()[0].preview[0].text,
             "replace"
@@ -672,7 +740,7 @@ mod tests {
         assert!(plan
             .apply(&db, HashSet::from([A.into(), B.into()]))
             .is_err());
-        assert!(read_lyrics(&db, B).unwrap().is_none());
+        assert!(read_lyrics(&db, B).unwrap().lyrics.is_none());
         assert!(read_lyrics_history(&db, A).unwrap().is_empty());
     }
 
@@ -680,10 +748,10 @@ mod tests {
     fn source_changes_are_ignored_but_timing_and_translations_matter() {
         let db = Database::open_in_memory().unwrap();
         let lyrics = read_lyrics_text("[00:01.20]새 가사\n[00:01.20]New lyrics", "");
-        save_lyrics(&db, A, LyricsSource::Lrclib, Some(42), true, lyrics.lines).unwrap();
+        save_lyrics(&db, A, LyricsSource::Lrclib, Some(42), true, lyrics.lines, 0).unwrap();
         let plan = prepare(&db);
         assert!(plan.existing.is_empty());
-        assert_eq!(plan.video_ids, [B]);
+        assert_eq!(plan.candidates, [(B.to_owned(), 0)]);
         assert!(plan.apply(&db, HashSet::from([A.into()])).is_err());
         put(&db, A, "[00:01.30]새 가사\n[00:01.30]New lyrics");
         assert!(prepare(&db).existing.contains_key(A));
@@ -709,6 +777,19 @@ mod tests {
             .unwrap();
         assert_eq!(result.video_ids.len(), 2);
         assert!(read_lyrics_history(&db, A).unwrap().is_empty());
+    }
+
+    #[test]
+    fn export_rejects_bad_metadata_and_excessive_nesting_even_in_ignored_fields() {
+        let mut record = sample_json()["lyrics"][0].clone();
+        record["createdAt"] = "2026-02-30T00:00:00.000Z".into();
+        assert!(!valid_backup_record(&record.to_string()));
+        record["createdAt"] = record["updatedAt"].clone();
+        record["lines"][0]["extra"] = "nested".into();
+        let raw = record.to_string();
+        assert!(valid_backup_record(&raw));
+        let deep = format!("{}0{}", "[".repeat(124), "]".repeat(124));
+        assert!(!valid_backup_record(&raw.replace("\"nested\"", &deep)));
     }
 
     #[test]
@@ -745,10 +826,10 @@ mod tests {
             preview_json(&db, &pending, &flood),
             Err(AppError::User(message)) if message == TOO_LARGE
         ));
-        assert!(read_lyrics(&db, A).unwrap().is_none());
+        assert!(read_lyrics(&db, A).unwrap().lyrics.is_none());
         let plan = take(&pending, &first.token).unwrap();
         assert_eq!(plan.apply(&db, HashSet::new()).unwrap().video_ids, [A, B]);
-        assert_eq!(read_lyrics(&db, B).unwrap().unwrap().lines[0].text, "행성");
+        assert_eq!(read_lyrics(&db, B).unwrap().lyrics.unwrap().lines[0].text, "행성");
     }
 
     #[test]
@@ -765,9 +846,9 @@ mod tests {
         })
         .unwrap();
         assert!(plan.apply(&db, HashSet::from([A.into()])).is_err());
-        assert_eq!(read_lyrics(&db, A).unwrap().unwrap().lines[0].text, "local");
+        assert_eq!(read_lyrics(&db, A).unwrap().lyrics.unwrap().lines[0].text, "local");
         assert!(read_lyrics_history(&db, A).unwrap().is_empty());
-        assert!(read_lyrics(&db, B).unwrap().is_none());
+        assert!(read_lyrics(&db, B).unwrap().lyrics.is_none());
     }
 
     #[test]
@@ -785,6 +866,6 @@ mod tests {
         let stale = prepare(&db);
         put(&db, A, "newer");
         assert!(stale.apply(&db, HashSet::new()).is_err());
-        assert!(read_lyrics(&db, B).unwrap().is_none());
+        assert!(read_lyrics(&db, B).unwrap().lyrics.is_none());
     }
 }

@@ -8,6 +8,7 @@ import type {
   LyricsCandidate,
   LyricsHistoryEntry,
   LyricsProviderFilter,
+  LyricsSource,
   SaveLyricsRequest,
   SaveLyricsResult,
   Song,
@@ -123,7 +124,7 @@ export type UpdateProgress = {
 export type TranslationSeed = {
   source: "ytmusic";
   synced: boolean;
-  lines: LyricLine[];
+  lines: readonly LyricLine[];
 };
 
 /** AI 가사 번역 프로바이더 */
@@ -226,7 +227,8 @@ export type Requests = {
   "songs:preview": (videoId: string) => SongPreview | null;
   /** 최근에 저장하거나 고친 순서로 `offset`부터 `limit`곡과 저장된 전체 곡 수. */
   "songs:withLyrics": (limit: number, offset: number) => { tracks: Track[]; total: number };
-  "lyrics:stored": (videoId: string) => Lyrics | null;
+  /** 가사가 없어도 버전은 함께 받는다. 편집을 시작할 때 읽은 버전으로만 저장할 수 있다. */
+  "lyrics:stored": (videoId: string) => { lyricsVersion: number; lyrics: (Lyrics & { source: LyricsSource }) | null };
   "lyrics:export": (name: string, synced: boolean, text: string) => boolean;
   "lyrics:backup": () => boolean;
   "lyrics:previewBackup": () => LyricsBackupPreview | null;
@@ -239,22 +241,22 @@ export type Requests = {
    * 곡의 가사를 저장한다(이미 있으면 바꾼다. 바꾸기 전 가사는 변경 기록에 남는다).
    * 바꾸기 전 가사의 번역은 새 가사의 글이 같은 줄에 옮겨 붙는다.
    */
-  "lyrics:save": (videoId: string, request: SaveLyricsRequest) => SaveLyricsResult;
+  "lyrics:save": (videoId: string, request: SaveLyricsRequest, expectedVersion: number) => SaveLyricsResult;
   /** 저장된 가사를 지운다. 지운 가사는 변경 기록에 남는다. */
-  "lyrics:delete": (videoId: string) => null;
+  "lyrics:delete": (videoId: string, expectedVersion: number) => null;
   /** 시간이 붙은 가사 전체를 deltaMs만큼 늦춘다(음수면 당긴다). 옮기기 전 가사는 변경 기록에 남는다. */
-  "lyrics:shift": (videoId: string, deltaMs: number) => null;
+  "lyrics:shift": (videoId: string, deltaMs: number, expectedVersion: number) => null;
   /** 저장된 가사의 줄마다 번역을 넣는다. 저장된 가사가 없는 기본 YouTube Music 가사는 `seed`를 함께 보내 한 번에 저장한다. */
   "lyrics:translate": (
     videoId: string,
     translations: string[],
     seed: TranslationSeed | null,
-    expected: Lyrics,
+    expectedVersion: number,
   ) => { translatedCount: number };
   /** 이 곡의 가사 변경 기록(바뀌기 전에 쓰던 가사들). 최근에 바뀐 것부터다. */
   "lyrics:history": (videoId: string) => LyricsHistoryEntry[];
   /** 변경 기록의 가사를 지금 가사로 되돌린다. 그때까지 쓰던 가사는 변경 기록으로 간다. */
-  "lyrics:restore": (videoId: string, historyId: number) => null;
+  "lyrics:restore": (videoId: string, historyId: number, expectedVersion: number) => null;
   /** YouTube Music 홈의 추천 묶음과 상단 분위기·활동 칩. 계정을 연결해야 한다. */
   "music:home": (params?: string) => MusicHome;
   /** YouTube Music 홈의 다음 추천 묶음 페이지를 이어 불러온다. */
@@ -269,6 +271,7 @@ export type Requests = {
   "music:trackMenu": (videoId: string) => TrackMenuInfo;
   /** 검색 결과의 상위 결과·동영상·아티스트·앨범·플레이리스트. 노래는 songs:search가 준다. */
   "music:search": (query: string) => MusicSearch;
+  "music:collectionInfo": (kind: MusicCollection["kind"], id: string) => Pick<MusicCollection, "saved" | "editable" | "artistRuns">;
   "music:album": (id: string) => MusicCollection;
   /** 플레이리스트와 그 곡 전부. "좋아요 표시한 음악"은 ID가 LM이다. */
   "music:playlist": (id: string) => MusicCollection;
@@ -422,6 +425,7 @@ const LISTED: Record<Channel, true> = {
   "music:history": true,
   "music:trackMenu": true,
   "music:search": true,
+  "music:collectionInfo": true,
   "music:album": true,
   "music:playlist": true,
   "music:playlistPage": true,

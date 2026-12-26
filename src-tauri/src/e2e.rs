@@ -2,7 +2,7 @@
 use crate::error::{AppError, AppResult};
 use crate::models::Song;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub fn enabled() -> bool {
     std::env::var("MELODESK_E2E").as_deref() == Ok("1")
@@ -54,6 +54,7 @@ pub fn song(id: &Value) -> Option<Song> {
         art_track: Some(true),
         lines: vec![],
         lyrics_synced: false,
+        lyrics_version: 0,
         info: None,
         lyrics_source: None,
         music_lyrics: None,
@@ -65,24 +66,31 @@ pub fn response(endpoint: &str, payload: &Value) -> AppResult<Vec<u8>> {
     if endpoint != "/browse" {
         return Ok(b"{}".to_vec());
     }
-    let page = if matches!(payload["browseId"].as_str(), Some("VLPLMeloDeskE2E" | "VLPLMeloDeskResume")) {
-        0
-    } else if let Some(n) = payload["continuation"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("batch"))
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| *n <= TOTAL / PAGE_SIZE)
-    {
-        n
+    static RESUME_FAILURES: AtomicUsize = AtomicUsize::new(0);
+    let (list, page) = if let Some(id) = payload["browseId"].as_str().and_then(|s| s.strip_prefix("VLPLMeloDesk")) {
+        (id, 0)
+    } else if let Some((list, number)) = payload["continuation"].as_str().and_then(|s| s.split_once('-')) {
+        let Some(page) = number.parse::<usize>().ok().filter(|n| *n <= TOTAL / PAGE_SIZE) else {
+            return Ok(b"{}".to_vec());
+        };
+        (list, page)
     } else {
         return Ok(b"{}".to_vec());
     };
-    // Fail the first scroll once, then serve the same page on retry.
-    if page == 1 && !FAILED_ONCE.swap(true, Ordering::Relaxed) {
+    let total = match list {
+        "E2E" | "Resume" => TOTAL,
+        "Limit" => 500,
+        "EmptyFirst" => PAGE_SIZE + 1,
+        _ => return Ok(b"{}".to_vec()),
+    };
+    // First scroll fails once. The resume fixture fails twice after making partial progress.
+    if (list == "E2E" && page == 1 && !FAILED_ONCE.swap(true, Ordering::Relaxed))
+        || (list == "Resume" && page == 2 && RESUME_FAILURES.fetch_add(1, Ordering::Relaxed) < 2)
+    {
         return Err(AppError::user("테스트 연결 오류"));
     }
     let start = page * PAGE_SIZE;
-    let end = (start + PAGE_SIZE).min(TOTAL);
+    let end = if list == "EmptyFirst" && page == 0 { 0 } else { (start + PAGE_SIZE).min(total) };
     let mut items: Vec<Value> = (start..end)
         .map(|n| {
             // Two distinct playlist entries can have the same video ID.
@@ -101,10 +109,10 @@ pub fn response(endpoint: &str, payload: &Value) -> AppResult<Vec<u8>> {
             }})
         })
         .collect();
-    if end < TOTAL {
+    if end < total {
         items.push(
             json!({"continuationItemRenderer": {"continuationEndpoint": {
-                "continuationCommand": {"token":format!("batch{}", page + 1)}
+                "continuationCommand": {"token":format!("{list}-{}", page + 1)}
             }}}),
         );
     }

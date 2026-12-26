@@ -16,7 +16,7 @@ import "./bridge";
 import type { MoveTarget, MusicCollection, PlaylistPrivacy } from "./music";
 import type { PlayerKey, PlayerState } from "./player";
 import type { AudioQuality, EqBands } from "./settings";
-import type { Lyrics, SaveLyricsRequest } from "./song";
+import type { SaveLyricsRequest } from "./song";
 
 /** 백엔드가 거절한 요청. message는 화면에 그대로 보일 말이다. */
 class ApiError extends Error {}
@@ -98,10 +98,20 @@ function callRead<K extends Channel>(channel: K, ...args: Parameters<Requests[K]
   return promise;
 }
 
-function callMutate<K extends Channel>(channel: K, ...args: Parameters<Requests[K]>): Promise<ReturnType<Requests[K]>> {
+async function callMutate<K extends Channel>(channel: K, ...args: Parameters<Requests[K]>): Promise<ReturnType<Requests[K]>> {
   inFlightReads.clear();
-  return call(channel, ...args);
+  const result = await call(channel, ...args);
+  // 저장을 기다리는 동안 시작한 조회도 저장 전 데이터를 읽었을 수 있다.
+  inFlightReads.clear();
+  return result;
 }
+
+function expectedVersion(version: number | null): number {
+  if (version === null) throw new ApiError("가사 정보를 불러온 뒤 다시 시도해 주세요.");
+  return version;
+}
+
+const lyricsSnapshot = (videoId: string) => callRead("lyrics:stored", videoId);
 
 /** 화면이 백엔드에 시키는 일. 요청마다 무엇을 하는지는 lib/bridge의 Requests에 적혀 있다. */
 export const api = {
@@ -109,7 +119,8 @@ export const api = {
   song: (videoId: string) => callRead("songs:get", videoId),
   songPreview: (videoId: string) => callRead("songs:preview", videoId),
   songsWithLyrics: (limit: number, offset = 0) => callRead("songs:withLyrics", limit, offset),
-  storedLyrics: (videoId: string) => callRead("lyrics:stored", videoId),
+  lyricsSnapshot,
+  storedLyrics: async (videoId: string) => (await lyricsSnapshot(videoId)).lyrics,
   exportLyrics: (name: string, synced: boolean, text: string) => call("lyrics:export", name, synced, text),
   backupLyrics: () => call("lyrics:backup"),
   previewLyricsBackup: () => call("lyrics:previewBackup"),
@@ -117,13 +128,16 @@ export const api = {
   applyLyricsBackup: (token: string, overwriteIds: string[]) => callMutate("lyrics:applyBackup", token, overwriteIds),
   cancelLyricsBackup: (token: string) => call("lyrics:cancelBackup", token),
   searchLyrics: (search: LyricsSearch) => callRead("lyrics:search", search),
-  saveLyrics: (videoId: string, request: SaveLyricsRequest) => callMutate("lyrics:save", videoId, request),
-  deleteLyrics: (videoId: string) => callMutate("lyrics:delete", videoId),
-  shiftLyrics: (videoId: string, deltaMs: number) => callMutate("lyrics:shift", videoId, deltaMs),
-  saveTranslations: (videoId: string, translations: string[], expected: Lyrics, seed?: TranslationSeed) =>
-    callMutate("lyrics:translate", videoId, translations, seed ?? null, expected),
+  saveLyrics: (videoId: string, request: SaveLyricsRequest, version: number | null) =>
+    callMutate("lyrics:save", videoId, request, expectedVersion(version)),
+  deleteLyrics: (videoId: string, version: number | null) => callMutate("lyrics:delete", videoId, expectedVersion(version)),
+  shiftLyrics: (videoId: string, deltaMs: number, version: number | null) =>
+    callMutate("lyrics:shift", videoId, deltaMs, expectedVersion(version)),
+  saveTranslations: (videoId: string, translations: string[], version: number | null, seed?: TranslationSeed) =>
+    callMutate("lyrics:translate", videoId, translations, seed ?? null, expectedVersion(version)),
   lyricsHistory: (videoId: string) => callRead("lyrics:history", videoId),
-  restoreLyrics: (videoId: string, historyId: number) => callMutate("lyrics:restore", videoId, historyId),
+  restoreLyrics: (videoId: string, historyId: number, version: number | null) =>
+    callMutate("lyrics:restore", videoId, historyId, expectedVersion(version)),
   musicHome: (params?: string) => callRead("music:home", params),
   musicHomeMore: (continuation: string) => callRead("music:homeMore", continuation),
   refreshMusic: () => callMutate("music:refresh"),
@@ -131,6 +145,7 @@ export const api = {
   musicHistory: () => callRead("music:history"),
   trackMenu: (videoId: string) => callRead("music:trackMenu", videoId),
   searchMusic: (query: string) => callRead("music:search", query),
+  collectionInfo: (kind: MusicCollection["kind"], id: string) => callRead("music:collectionInfo", kind, id),
   album: (id: string) => callRead("music:album", id),
   playlist: (id: string) => callRead("music:playlist", id),
   playlistPage: (id: string, mode: "first" | "next" | "all" = "first", visible = 0) =>

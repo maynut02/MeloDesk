@@ -41,8 +41,8 @@ pub async fn find_song(
         return Ok(None);
     }
 
-    let stored_lyrics = read_lyrics(db, video_id)?;
-    let should_offer = offer_lyrics && stored_lyrics.is_none();
+    let snapshot = read_lyrics(db, video_id)?;
+    let should_offer = offer_lyrics && snapshot.lyrics.is_none();
 
     let (meta_info, offered_res) = tokio::join!(
         fetch_meta_and_info(cache, yt, video_id),
@@ -57,7 +57,8 @@ pub async fn find_song(
 
     let (meta, info) = match meta_info {
         Some(pair) => pair,
-        None if stored_lyrics.is_some() => (VideoMeta::Restricted, None),
+        // 삭제 직후에도 로컬 버전 기록을 열고 복원할 수 있어야 한다.
+        None if snapshot.lyrics.is_some() || snapshot.lyrics_version != 0 => (VideoMeta::Restricted, None),
         None => return Ok(None),
     };
 
@@ -83,6 +84,7 @@ pub async fn find_song(
         art_track,
         lines: Vec::new(),
         lyrics_synced: true,
+        lyrics_version: snapshot.lyrics_version,
         info: None,
         lyrics_source: None,
         music_lyrics: None,
@@ -98,7 +100,7 @@ pub async fn find_song(
         song.info = Some(info);
     }
 
-    if let Some(lyrics) = stored_lyrics {
+    if let Some(lyrics) = snapshot.lyrics {
         song.lines = lyrics.lines;
         song.lyrics_synced = lyrics.synced;
         song.lyrics_source = Some(lyrics.source);

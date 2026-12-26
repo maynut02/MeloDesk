@@ -175,6 +175,7 @@ pub struct Song {
     pub art_track: Option<bool>,
     pub lines: Vec<LyricLine>,
     pub lyrics_synced: bool,
+    pub lyrics_version: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub info: Option<TrackInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]

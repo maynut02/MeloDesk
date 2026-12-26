@@ -1,6 +1,7 @@
 use crate::db::Database;
 use crate::error::{AppError, AppResult};
-use crate::lyrics_restore::{MAX_LINES, MAX_RECORD_BYTES, MAX_SONGS, TOO_LARGE};
+use crate::lyrics::{parse_manual_lyrics, MAX_MANUAL_CHARACTERS};
+use crate::lyrics_restore::{valid_backup_record, MAX_LINES, MAX_RECORD_BYTES, MAX_SONGS, TOO_LARGE};
 use crate::models::now_iso_string;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -82,13 +83,17 @@ fn backup(db: &Database, output: &mut impl Write) -> AppResult<()> {
         )?;
         let mut count = 0;
         while let Some(row) = rows.next()? {
-            let record: String = row.get(0)?;
+            const INVALID: &str = "복원할 수 없는 가사가 있어 백업을 저장하지 않았습니다.";
+            let record = row.get_ref(0)?.as_str().map_err(|_| AppError::user(INVALID))?;
             // Never replace a good backup with one the reader cannot open.
             if count == MAX_SONGS
                 || record.len() > MAX_RECORD_BYTES
                 || row.get::<_, usize>(1)? > MAX_LINES
             {
                 return Err(AppError::user(TOO_LARGE));
+            }
+            if !valid_backup_record(record) {
+                return Err(AppError::user(INVALID));
             }
             if count != 0 {
                 output.write_all(b",")?;
@@ -111,6 +116,19 @@ pub(crate) fn write_file(db: &Database, path: &Path, export: Export) -> AppResul
         .is_some_and(|s| s.eq_ignore_ascii_case(export.extension()))
     {
         return Err(AppError::user("파일 확장자를 확인해 주세요."));
+    }
+    if let Export::Song { text, synced, .. } = &export {
+        // The file picker caps bytes before decoding and normalizes CRLF to LF before parsing.
+        const INVALID: &str = "다시 열 수 없는 가사 파일입니다. 설정의 ‘백업 및 복원’에서 JSON으로 전체 백업해 주세요.";
+        if text.len() > MAX_MANUAL_CHARACTERS * 4 + 3 {
+            return Err(AppError::user(INVALID));
+        }
+        let normalized = text.replace("\r\n", "\n");
+        if normalized.contains('\r')
+            || !parse_manual_lyrics(&normalized).is_ok_and(|lyrics| lyrics.synced == *synced)
+        {
+            return Err(AppError::user(INVALID));
+        }
     }
     let tmp = path.with_file_name(format!(".melodesk-{:016x}.tmp", rand::random::<u64>()));
     let file = File::create_new(&tmp)?;
@@ -225,7 +243,10 @@ pub(crate) async fn choose_path(
 mod tests {
     use super::*;
     use crate::lyrics::read_lyrics_text;
-    use crate::lyrics_store::{save_lyrics, save_translations};
+    use crate::lyrics_store::{
+        current_version, read_lyrics, read_lyrics_history, save_lyrics, save_translations,
+        shift_saved_lyrics, ShiftLyricsResult,
+    };
     use crate::models::LyricsSource;
 
     #[test]
@@ -248,6 +269,7 @@ mod tests {
                 None,
                 true,
                 lyrics.lines,
+                0,
             )
             .unwrap();
         }
@@ -261,6 +283,78 @@ mod tests {
         assert_eq!(json["lyrics"][0]["lines"][0]["translation"], "First line");
         assert!(json["history"].as_array().unwrap().is_empty());
         assert!(!String::from_utf8(bytes).unwrap().contains("cache-only"));
+    }
+
+    #[test]
+    fn unsafe_shift_or_invalid_legacy_row_cannot_destroy_a_restorable_backup() {
+        let db = Database::open_in_memory().unwrap();
+        let id = "MDE00000002";
+        let path = std::env::temp_dir().join(format!("melodesk-{}.json", rand::random::<u64>()));
+        for video_id in ["MDE00000001", id] {
+            let mut lyrics = parse_manual_lyrics("[00:01.00]line").unwrap();
+            lyrics.lines[0].end_ms = Some(9_007_199_254_740_991);
+            save_lyrics(&db, video_id, LyricsSource::Manual, None, true, lyrics.lines, 0).unwrap();
+        }
+        write_file(&db, &path, Export::Backup).unwrap();
+        let previous = fs::read(&path).unwrap();
+        let version = current_version(&db, id);
+        assert_eq!(
+            shift_saved_lyrics(&db, id, 100, version).unwrap(),
+            ShiftLyricsResult::Overflow
+        );
+        assert_eq!(current_version(&db, id), version);
+        assert!(read_lyrics_history(&db, id).unwrap().is_empty());
+
+        // Each invalid row comes after a valid streamed record. None may replace the old file.
+        for lines in [
+            r#"[{"startMs":1000,"endMs":9007199254740992,"text":"unsafe"}]"#,
+            r#"[{"startMs":2000,"endMs":1000,"text":"backwards"}]"#,
+            r#"[{"startMs":2000,"text":"later"},{"startMs":1000,"text":"earlier"}]"#,
+            r#"[{"startMs":0,"text":"bad\u0000text"}]"#,
+            r#"[{"text":"missing timestamp"}]"#,
+        ] {
+            db.with_conn(|conn| {
+                conn.execute("update lyrics set lines=?1 where video_id=?2", [lines, id])?;
+                Ok(())
+            }).unwrap();
+            assert!(matches!(write_file(&db, &path, Export::Backup), Err(AppError::User(_))));
+            assert_eq!(fs::read(&path).unwrap(), previous);
+        }
+
+        let restored = Database::open_in_memory().unwrap();
+        let pending = crate::lyrics_restore::Pending::default();
+        let preview = crate::lyrics_restore::preview(&restored, &pending, path.clone()).unwrap();
+        fs::remove_file(path).unwrap();
+        let json = serde_json::to_value(preview).unwrap();
+        crate::lyrics_restore::take(&pending, json["token"].as_str().unwrap())
+            .unwrap()
+            .apply(&restored, Default::default())
+            .unwrap();
+        assert_eq!(
+            read_lyrics(&restored, id).unwrap().lyrics.unwrap().lines[0].end_ms,
+            Some(9_007_199_254_740_991),
+        );
+    }
+
+    #[test]
+    fn unreadable_song_export_leaves_existing_file_untouched() {
+        let db = Database::open_in_memory().unwrap();
+        let path = std::env::temp_dir().join(format!("melodesk-{}.lrc", rand::random::<u64>()));
+        let mut text = (0..2500)
+            .map(|i| format!("[00:{i}]A\r\n[00:{i}]가\r\n"))
+            .collect::<String>();
+        let song = |text| Export::Song { name: "test".into(), synced: true, text };
+        write_file(&db, &path, song(text.clone())).unwrap();
+        text.push_str("[42:00.001]B\r\n[42:00.001]나\r\n");
+        for invalid in [text, "[1440:00.001]A".into(), "plain".into(), "A".repeat(200_001)] {
+            assert!(matches!(
+                write_file(&db, &path, song(invalid)),
+                Err(AppError::User(message)) if message.contains("JSON")
+            ));
+        }
+        let kept = fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_manual_lyrics(&kept).unwrap().lines.len(), 2500);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
