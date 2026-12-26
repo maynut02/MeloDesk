@@ -3,81 +3,21 @@ import button from "@/components/Button.module.css";
 import group from "@/components/ButtonGroup.module.css";
 import { DialogList } from "@/components/Dialog";
 import { PauseIcon, PlayIcon } from "@/components/icons";
-import { formatStamp } from "@/lib/lyrics";
+import { formatStamp, MAX_LYRIC_MS, type SyncDraft, type SyncLine } from "@/lib/lyrics";
 import { prefersReducedMotion } from "@/lib/motion";
-import type { LyricLine, Lyrics, Song } from "@/lib/song";
+import type { Song } from "@/lib/song";
 import { useNowPlaying } from "./nowPlayingContext";
 import type { Clock } from "./usePlaybackClock";
 import type { Player } from "./usePlayer";
 import dialog from "./LyricsDialog.module.css";
 import styles from "./LyricsSync.module.css";
 
-/** 시각의 단위(ms). LRC는 100분의 1초까지 적는다. 줄마다 시작 시각이 이만큼은 달라야 한다(lib/lyrics의 formatLrc). */
-const STEP_MS = 10;
+/** 같은 시각의 LRC 줄은 번역이 되므로 시작 시각은 최소 1ms 차이를 둔다. */
+const STEP_MS = 1;
 /** 찍은 시각을 한 번에 당기거나 미루는 양 */
 const NUDGE_MS = 100;
 /** ←·→ 키로 재생 위치를 옮기는 양 */
 const SEEK_MS = 3000;
-
-export type SyncLine = {
-  text: string;
-  /** 저장된 가사에서 물려받은 번역 */
-  translation?: string;
-  /** 줄이 시작되는 시각. 아직 찍지 않았으면 null */
-  startMs: number | null;
-  /** 줄이 끝나고 간주가 시작되는 시각. 표시하지 않았으면 null */
-  endMs: number | null;
-};
-
-/** 직접 입력 탭의 싱크 맞추기 상태에서 쥐고 있는 줄·커서 상태. */
-export type SyncDraft = {
-  lines: SyncLine[];
-  /** 다음에 시각을 찍을 줄. 끝까지 찍었으면 줄 수와 같다. */
-  cursor: number;
-};
-
-export const EMPTY_SYNC_DRAFT: SyncDraft = { lines: [], cursor: 0 };
-
-/**
- * 직접 입력 텍스트에서 싱크 맞추기 초안을 만든다.
- * - 입력이 이미 LRC(시각 포함)면 기존 시각·간주를 그대로 살려 필요한 줄만 다시 찍거나 미세 조정할 수 있다.
- * - 시간 없는 텍스트인데 이전 초안과 줄 수가 같으면(오타만 고친 경우) 기존에 찍어 둔 시각을 그대로 유지한다.
- */
-export function buildSyncDraft(parsed: Lyrics, previous?: SyncDraft): SyncDraft {
-  if (parsed.synced && parsed.lines.length > 0) {
-    const lines: SyncLine[] = parsed.lines.map((line) => ({
-      text: line.text,
-      startMs: line.startMs,
-      endMs: line.endMs ?? null,
-      ...(line.translation ? { translation: line.translation } : null),
-    }));
-    return { lines, cursor: 0 };
-  }
-
-  if (parsed.lines.length === 0) return EMPTY_SYNC_DRAFT;
-  const keep = previous !== undefined && parsed.lines.length === previous.lines.length;
-  const lines = parsed.lines.map(({ text, translation }, index): SyncLine => {
-    const { startMs, endMs } = keep ? previous.lines[index] : { startMs: null, endMs: null };
-    return { text, startMs, endMs, ...(translation ? { translation } : null) };
-  });
-  const next = lines.findIndex((line) => line.startMs === null);
-  return { lines, cursor: next < 0 ? lines.length : next };
-}
-
-/** 모든 줄에 시각을 찍었으면 그 가사, 아니면 null */
-export function syncedLines(draft: SyncDraft): LyricLine[] | null {
-  if (draft.lines.length === 0) return null;
-  const lines: LyricLine[] = [];
-  for (const { text, translation, startMs, endMs } of draft.lines) {
-    if (startMs === null) return null;
-    lines.push({ startMs, text, ...(translation ? { translation } : null), ...(endMs === null ? null : { endMs }) });
-  }
-  return lines;
-}
-
-function snap(ms: number): number {
-  return Math.max(0, Math.round(ms / STEP_MS) * STEP_MS);
-}
 
 /** index 줄보다 앞(step -1)·뒤(step 1)에서 가장 가까운 찍힌 시작 시각 */
 function nearestStart(lines: readonly SyncLine[], index: number, step: 1 | -1): number | null {
@@ -93,7 +33,7 @@ function stamped(draft: SyncDraft, ms: number): SyncDraft {
   const { lines, cursor } = draft;
   if (cursor >= lines.length) return draft;
   const before = nearestStart(lines, cursor, -1);
-  const at = Math.max(snap(ms), before === null ? 0 : before + STEP_MS);
+  const at = Math.max(Math.round(ms), before === null ? 0 : before + STEP_MS);
   return {
     ...draft,
     cursor: cursor + 1,
@@ -111,7 +51,7 @@ function ended(draft: SyncDraft, ms: number): SyncDraft {
   const { lines, cursor } = draft;
   const start = lines[cursor - 1]?.startMs ?? null;
   if (start === null) return draft;
-  const at = Math.max(snap(ms), start + STEP_MS);
+  const at = Math.max(Math.round(ms), start + STEP_MS);
   const after = nearestStart(lines, cursor - 1, 1);
   if (after !== null && at > after) return draft;
   return { ...draft, lines: lines.map((line, index) => (index === cursor - 1 ? { ...line, endMs: at } : line)) };
@@ -152,8 +92,9 @@ function nudged(draft: SyncDraft, delta: number): SyncDraft {
   const before = nearestStart(lines, target, -1);
   const after = nearestStart(lines, target, 1);
   const low = Math.max(before === null ? 0 : before + STEP_MS, lines[target - 1]?.endMs ?? 0);
-  const high = Math.min(after === null ? Infinity : after - STEP_MS, (lines[target].endMs ?? Infinity) - STEP_MS);
+  const high = Math.min(after === null ? MAX_LYRIC_MS : after - STEP_MS, (lines[target].endMs ?? Infinity) - STEP_MS);
   const at = Math.max(low, Math.min(start + delta, high));
+  if (low > high || at === start) return draft;
   return { ...draft, lines: lines.map((line, index) => (index === target ? { ...line, startMs: at } : line)) };
 }
 

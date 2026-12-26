@@ -6,9 +6,20 @@ import { MarqueeText, useRowFlow } from "@/components/MarqueeText";
 import { SegmentedTabs, type TabOption } from "@/components/SegmentedTabs";
 import skeleton from "@/components/Skeleton.module.css";
 import { api } from "@/lib/api";
-import { readLyricsFile } from "@/lib/lyricsFile";
+import { manualLyricsMode, readLyricsFile } from "@/lib/lyricsFile";
 import type { LyricsSearch } from "@/lib/bridge";
-import { carryTranslations, formatLrc, formatPlainFile, formatTime, parseManualLyrics } from "@/lib/lyrics";
+import {
+  buildSyncDraft,
+  carryTranslations,
+  EMPTY_SYNC_DRAFT,
+  formatLrc,
+  formatPlainFile,
+  formatTime,
+  parseManualLyrics,
+  syncedLines,
+  syncEditText,
+  type SyncDraft,
+} from "@/lib/lyrics";
 import {
   shownLyricLines,
   type LyricLine,
@@ -20,7 +31,7 @@ import {
   type Song,
 } from "@/lib/song";
 import { showToast } from "@/lib/toast";
-import { buildSyncDraft, EMPTY_SYNC_DRAFT, LyricsSync, syncedLines, type SyncDraft } from "./LyricsSync";
+import { LyricsSync } from "./LyricsSync";
 import type { Clock } from "./usePlaybackClock";
 import type { Player } from "./usePlayer";
 import { useDialogMounted, useLyricsMutation, useSongWhileOpen } from "./useSongWhileOpen";
@@ -155,18 +166,21 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
   const [selectedCandidate, setSelectedCandidate] = useState<LyricsCandidate | null>(null);
   const [selectedHistory, setSelectedHistory] = useState<number | null>(null);
 
-  const initialManualText = useMemo(
-    () => (startInSync && shown.length > 0 ? formatPlainFile(shown) : ""),
-    [startInSync, shown],
+  const shownSynced = hasLyrics ? song.lyricsSynced : !!song.musicLyrics?.synced;
+  const [initialManualText] = useState(() =>
+    startInSync && shown.length ? (shownSynced ? formatLrc(shown) : formatPlainFile(shown)) : "",
   );
   const [text, setText] = useState(initialManualText);
   const fileInput = useRef<HTMLInputElement>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [replacement, setReplacement] = useState<string | null>(null);
   const [reading, setReading] = useState(false);
-  const [syncDraft, setSyncDraft] = useState<SyncDraft>(() =>
-    startInSync && shown.length ? buildSyncDraft({ synced: false, lines: shown }) : EMPTY_SYNC_DRAFT,
+  const [initialDraft] = useState(() =>
+    startInSync && shown.length ? buildSyncDraft({ synced: shownSynced, lines: shown }) : EMPTY_SYNC_DRAFT,
   );
+  const [syncDraft, setSyncDraft] = useState<SyncDraft>(initialDraft);
+  const [draftText, setDraftText] = useState<string | null>(null);
+  const enteredDraft = useRef(initialDraft);
   const [syncMode, setSyncMode] = useState(() => startInSync && shown.length > 0);
   const synced = useMemo(() => (tab === "manual" && syncMode ? syncedLines(syncDraft) : null), [tab, syncMode, syncDraft]);
   const manualText = useMemo(() => syncMode ? (synced ? formatLrc(synced) : "") : text, [syncMode, synced, text]);
@@ -179,7 +193,7 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
       return { manual: null, carried: null, parseError: error instanceof Error ? error.message : "가사를 읽을 수 없습니다." };
     }
   }, [manualText, song.lines, syncMode]);
-  const plainCount = manual?.lines.length ?? 0;
+  const inputMode = manualLyricsMode(saving || reading, text, draftText, manual !== null);
 
   const request: SaveLyricsRequest | null =
     tab === "search"
@@ -194,27 +208,28 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
   const ready = restoring ? selectedHistory !== null : request !== null;
 
   const enterSyncMode = () => {
-    if (!manual) return;
-    const nextDraft = buildSyncDraft({ ...manual, lines: carried?.lines ?? manual.lines }, syncDraft);
-    if (nextDraft.lines.length === 0) return;
+    const nextDraft = inputMode === "resume" ? syncDraft
+      : inputMode === "sync" && manual ? buildSyncDraft({ ...manual, lines: carried?.lines ?? manual.lines }, syncDraft)
+      : null;
+    if (!nextDraft) return;
+    enteredDraft.current = nextDraft;
     setSyncDraft(nextDraft);
     setSyncMode(true);
   };
 
   const exitSyncMode = () => {
-    if (syncDraft.lines.length > 0) {
-      const allStamped = syncedLines(syncDraft);
-      setText(allStamped ? formatLrc(allStamped) : formatPlainFile(syncDraft.lines.map(({ text, translation }) => ({ text, translation, startMs: 0 }))));
-    }
+    const edited = syncEditText(text, enteredDraft.current, syncDraft);
+    setDraftText(edited);
+    setText(edited);
     setSyncMode(false);
   };
 
   const send = async (): Promise<number> => {
     if (restoring) {
-      if (selectedHistory !== null) await api.restoreLyrics(song.videoId, selectedHistory);
+      if (selectedHistory !== null) await api.restoreLyrics(song.videoId, selectedHistory, song.lyricsVersion);
       return 0;
     }
-    return request ? (await api.saveLyrics(song.videoId, request)).carried : 0;
+    return request ? (await api.saveLyrics(song.videoId, request, song.lyricsVersion)).carried : 0;
   };
 
   const save = async () => {
@@ -253,9 +268,10 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
       : { label: "가사 변경", message: replaceMessage(song.lines.length, translated, kept, own) };
 
   const hasStamped = syncDraft.lines.some((line) => line.startMs !== null);
-  const manualDirty = text !== initialManualText || hasStamped;
+  const manualDirty = text !== initialManualText || (syncDraft.lines !== initialDraft.lines && (hasStamped || (startInSync && shownSynced)));
   const applyFileText = (value: string) => {
     setText(value);
+    setDraftText(null);
     setSyncDraft(EMPTY_SYNC_DRAFT);
     setReplacement(null);
   };
@@ -372,7 +388,7 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
                   <button
                     type="button"
                     className={`${button.pill} ${sync.button}`}
-                    disabled={saving || reading}
+                    disabled={inputMode === "busy"}
                     onClick={() => fileInput.current?.click()}
                   >
                     파일 열기
@@ -381,7 +397,8 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
                     <button
                       type="button"
                       className={`${button.pill} ${sync.button}`}
-                      onClick={() => setText(hasLyrics && song.lyricsSynced ? formatLrc(shown) : formatPlainFile(shown))}
+                      disabled={inputMode === "busy"}
+                      onClick={() => applyFileText(shownSynced ? formatLrc(shown) : formatPlainFile(shown))}
                     >
                       현재 가사
                     </button>
@@ -389,10 +406,10 @@ function LyricsEditor({ song, durationSec, live, player, clock, initialTab, onSa
                   <button
                     type="button"
                     className={`${button.pill} ${sync.button}`}
-                    disabled={plainCount === 0}
+                    disabled={inputMode === "busy" || inputMode === "replace"}
                     onClick={enterSyncMode}
                   >
-                    {hasStamped && plainCount === syncDraft.lines.length ? "이어서 맞추기" : "싱크 맞추기"}
+                    {inputMode === "resume" || (hasStamped && manual?.lines.length === syncDraft.lines.length) ? "이어서 맞추기" : "싱크 맞추기"}
                   </button>
                 </div>
               </div>
