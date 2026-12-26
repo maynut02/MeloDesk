@@ -1,4 +1,4 @@
-use crate::account::{extract_sapisid_str, AccountManager};
+use crate::account::{account_changed, extract_sapisid_str, AccountManager, AccountRead};
 use crate::cache::{LookupCache, SessionCache};
 use crate::error::{AppError, AppResult, NEED_ACCOUNT};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -9,7 +9,7 @@ use sha2::Sha256;
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
@@ -36,16 +36,51 @@ pub(crate) enum ClientKind {
     Web,
 }
 
-#[derive(Debug, Clone)]
-struct SessionContext {
-    sapisid: String,
+pub(crate) struct SessionContext {
+    account_generation: u64,
     cache_key: String,
-    session_id: u64,
+    // The RAM cache follows the configuration, not the identity of an edit.
+    pub(crate) session_id: u64,
     ytmusic_version: String,
     visitor_data: Option<String>,
     session_index: String,
     delegated_session_id: Option<String>,
     from_disk_cache: bool,
+}
+
+impl SessionContext {
+    fn same_account(&self, other: &Self) -> bool {
+        self.account_generation == other.account_generation
+            && self.session_index == other.session_index
+            && self.delegated_session_id == other.delegated_session_id
+    }
+}
+
+#[derive(Clone)]
+struct SessionSlot {
+    context: Arc<SessionContext>,
+    // A rejected refresh leaves an identity to validate against, never credentials
+    // that can be used to send another request without a successful bootstrap.
+    needs_refresh: bool,
+}
+
+impl SessionSlot {
+    fn ready(context: &Arc<SessionContext>) -> Self {
+        Self { context: Arc::clone(context), needs_refresh: false }
+    }
+}
+
+/// Holds both the cookie generation and the selected Google/brand account stable
+/// during a synchronous commit. Network requests use an immutable snapshot instead.
+pub(crate) struct SessionRead<'a> {
+    account: AccountRead<'a>,
+    state: RwLockReadGuard<'a, Option<SessionSlot>>,
+}
+
+impl SessionRead<'_> {
+    fn context(&self) -> &Arc<SessionContext> {
+        &self.state.as_ref().expect("session was checked under this read lock").context
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -88,7 +123,7 @@ pub struct InnerTube {
     http: reqwest::Client,
     account: AccountManager,
     cache: Option<Arc<LookupCache>>,
-    state: RwLock<Option<Arc<SessionContext>>>,
+    state: RwLock<Option<SessionSlot>>,
     bootstrap_lock: Mutex<()>,
     bootstrap_epoch: AtomicU64,
     next_session_id: AtomicU64,
@@ -138,10 +173,10 @@ impl InnerTube {
     }
 
     pub(crate) async fn reset(&self) {
-        self.bootstrap_epoch.fetch_add(1, Ordering::SeqCst);
         let prev_cache_key = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            guard.take().map(|ctx| ctx.cache_key.clone())
+            self.bootstrap_epoch.fetch_add(1, Ordering::SeqCst);
+            guard.take().map(|slot| slot.context.cache_key.clone())
         };
         if let Some(cache) = &self.cache {
             if let Some(ref key) = prev_cache_key {
@@ -172,14 +207,28 @@ impl InnerTube {
         Ok(())
     }
 
-    async fn get_context(&self) -> Arc<SessionContext> {
-        let cookie = self.account.read_cookie_arc();
-        self.get_context_for_cookie(&cookie).await
+    pub(crate) async fn authenticated(&self) -> AppResult<Arc<SessionContext>> {
+        let generation = self.account.session_generation();
+        self.require_account()?;
+        self.context_for_generation(generation).await
+    }
+
+    pub(crate) async fn get_context(&self) -> AppResult<Arc<SessionContext>> {
+        self.context_for_generation(self.account.session_generation()).await
+    }
+
+    pub(crate) fn guard(&self, expected: &SessionContext) -> AppResult<SessionRead<'_>> {
+        let account = self.account.read_session(expected.account_generation)?;
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if !state.as_ref().is_some_and(|slot| !slot.needs_refresh && slot.context.same_account(expected)) {
+            return Err(account_changed());
+        }
+        Ok(SessionRead { account, state })
     }
 
     fn build_cached_context(
         &self,
-        sapisid: &str,
+        account_generation: u64,
         cache_key: String,
         persisted: PersistedYtCfg,
     ) -> Option<Arc<SessionContext>> {
@@ -190,7 +239,7 @@ impl InnerTube {
         let delegated_session_id = clean_ytcfg_field(persisted.delegated_session_id);
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         Some(Arc::new(SessionContext {
-            sapisid: sapisid.to_string(),
+            account_generation,
             cache_key,
             session_id,
             ytmusic_version,
@@ -203,22 +252,24 @@ impl InnerTube {
 
     async fn bootstrap_live_locked(
         &self,
+        generation: u64,
+        epoch: u64,
         cookie: &str,
-        sapisid: &str,
         cache_key: String,
-    ) -> Arc<SessionContext> {
-        let epoch = self.bootstrap_epoch.load(Ordering::SeqCst);
-        let bootstrapped = self.bootstrap_ytcfg(cookie).await;
+    ) -> AppResult<Arc<SessionContext>> {
+        let bootstrapped = self.bootstrap_ytcfg(generation, cookie).await;
+        let _account = self.account.read_session(generation)?;
         // Sanitize all HTML-scraped ytcfg fields against header/control-char injection (BE-08).
         let ytmusic_version = clean_ytcfg_field(bootstrapped.ytmusic_version);
         let visitor_data = clean_ytcfg_field(bootstrapped.visitor_data);
         let session_index = clean_ytcfg_field(bootstrapped.session_index);
         let delegated_session_id = clean_ytcfg_field(bootstrapped.delegated_session_id);
-        let has_bootstrap_data = ytmusic_version.is_some() || visitor_data.is_some();
+        let has_client_version = ytmusic_version.is_some();
+        let has_bootstrap_data = has_client_version || visitor_data.is_some();
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         let ctx = Arc::new(SessionContext {
-            sapisid: sapisid.to_string(),
-            cache_key: cache_key.clone(),
+            account_generation: generation,
+            cache_key,
             session_id,
             ytmusic_version: ytmusic_version
                 .unwrap_or_else(|| DEFAULT_YTMUSIC_VERSION.to_string()),
@@ -228,127 +279,134 @@ impl InnerTube {
             from_disk_cache: false,
         });
 
-        if self.bootstrap_epoch.load(Ordering::SeqCst) == epoch {
-            if has_bootstrap_data {
-                if let Some(cache) = &self.cache {
-                    let persisted = PersistedYtCfg {
-                        ytmusic_version: Some(ctx.ytmusic_version.clone()),
-                        visitor_data: ctx.visitor_data.clone(),
-                        session_index: Some(ctx.session_index.clone()),
-                        delegated_session_id: ctx.delegated_session_id.clone(),
-                    };
-                    cache.set_json(&cache_key, &persisted, YTCFG_CACHE_TTL_MS);
-                }
-            }
-            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(Arc::clone(&ctx));
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if self.bootstrap_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(account_changed());
         }
-        ctx
+        if let Some(previous) = state.as_mut().filter(|slot| slot.context.account_generation == generation) {
+            // Validate before *either* cache sees this response. Missing HTML/ytcfg
+            // is not evidence that a delegated account reverted to the default user.
+            if !has_client_version || !previous.context.same_account(&ctx) {
+                previous.needs_refresh = true;
+                return Err(if has_client_version {
+                    account_changed()
+                } else {
+                    AppError::user("계정 정보를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+                });
+            }
+        }
+        if has_bootstrap_data {
+            if let Some(cache) = &self.cache {
+                let persisted = PersistedYtCfg {
+                    ytmusic_version: Some(ctx.ytmusic_version.clone()),
+                    visitor_data: ctx.visitor_data.clone(),
+                    session_index: Some(ctx.session_index.clone()),
+                    delegated_session_id: ctx.delegated_session_id.clone(),
+                };
+                cache.set_json(&ctx.cache_key, &persisted, YTCFG_CACHE_TTL_MS);
+            }
+        }
+        *state = Some(SessionSlot::ready(&ctx));
+        Ok(ctx)
     }
 
-    async fn get_context_for_cookie(&self, cookie: &str) -> Arc<SessionContext> {
-        let current_sapisid = extract_sapisid_str(cookie).unwrap_or("");
-        {
-            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(ctx) = guard.as_ref() {
-                if ctx.sapisid == current_sapisid {
-                    return Arc::clone(ctx);
-                }
-            }
+    fn current_slot(&self, generation: u64) -> AppResult<Option<SessionSlot>> {
+        let _account = self.account.read_session(generation)?;
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Ok(state.as_ref().filter(|slot| slot.context.account_generation == generation).cloned())
+    }
+
+    async fn context_for_generation(&self, generation: u64) -> AppResult<Arc<SessionContext>> {
+        if let Some(slot) = self.current_slot(generation)?.filter(|slot| !slot.needs_refresh) {
+            return Ok(slot.context);
         }
 
-        // Serialize cold-start / session-change ytcfg bootstrap so concurrent startup calls
-        // share a single disk lookup or GET https://music.youtube.com/ instead of thundering-herd fetching.
-        let _bootstrap_guard = self.bootstrap_lock.lock().await;
-        let fresh_cookie = self.account.read_cookie_arc();
-        let fresh_sapisid = extract_sapisid_str(&fresh_cookie).unwrap_or("");
-        {
-            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(ctx) = guard.as_ref() {
-                if ctx.sapisid == fresh_sapisid {
-                    return Arc::clone(ctx);
-                }
-            }
-        }
-
+        // Serialize cold starts without switching to another login while queued.
+        let _bootstrap = self.bootstrap_lock.lock().await;
+        // A reset must not remove the identity we validated against between
+        // selecting the old slot and publishing the result of the GET.
         let epoch = self.bootstrap_epoch.load(Ordering::SeqCst);
-        let cache_key = ytcfg_cache_key(fresh_sapisid);
+        if let Some(slot) = self.current_slot(generation)? {
+            if !slot.needs_refresh {
+                return Ok(slot.context);
+            }
+            // A queued edit must revalidate the original identity with a GET
+            // before any POST, even if a stale disk entry is still present.
+            let cookie = self.account.read_session(generation)?.cookie();
+            return self.bootstrap_live_locked(generation, epoch, &cookie, slot.context.cache_key.clone()).await;
+        }
+        let cookie = self.account.read_session(generation)?.cookie();
+        let cache_key = ytcfg_cache_key(extract_sapisid_str(&cookie).unwrap_or(""));
         if let Some(cache) = &self.cache {
             if let Some(persisted) = cache.get_json::<PersistedYtCfg>(&cache_key) {
-                if let Some(ctx) =
-                    self.build_cached_context(fresh_sapisid, cache_key.clone(), persisted)
-                {
-                    if self.bootstrap_epoch.load(Ordering::SeqCst) == epoch {
-                        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-                        *guard = Some(Arc::clone(&ctx));
+                if let Some(ctx) = self.build_cached_context(generation, cache_key.clone(), persisted) {
+                    let _account = self.account.read_session(generation)?;
+                    let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    if self.bootstrap_epoch.load(Ordering::SeqCst) != epoch {
+                        return Err(account_changed());
                     }
-                    return ctx;
+                    *state = Some(SessionSlot::ready(&ctx));
+                    return Ok(ctx);
                 }
             }
         }
-
-        self.bootstrap_live_locked(&fresh_cookie, fresh_sapisid, cache_key)
-            .await
+        self.bootstrap_live_locked(generation, epoch, &cookie, cache_key).await
     }
 
-    async fn refresh_stale_context(&self, stale: &SessionContext) -> Arc<SessionContext> {
-        let _bootstrap_guard = self.bootstrap_lock.lock().await;
-        let fresh_cookie = self.account.read_cookie_arc();
-        let fresh_sapisid = extract_sapisid_str(&fresh_cookie).unwrap_or("");
-        {
-            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(ctx) = guard.as_ref() {
-                if ctx.sapisid == fresh_sapisid
-                    && ctx.session_id != stale.session_id
-                    && (!ctx.from_disk_cache || fresh_sapisid != stale.sapisid)
-                {
-                    return Arc::clone(ctx);
-                }
+    async fn refresh_stale_context(&self, stale: &SessionContext) -> AppResult<()> {
+        let _bootstrap = self.bootstrap_lock.lock().await;
+        let epoch = self.bootstrap_epoch.load(Ordering::SeqCst);
+        let cookie = {
+            let current = self.guard(stale)?;
+            if current.context().session_id != stale.session_id {
+                // Another request already refreshed this configuration.
+                return Ok(());
             }
-        }
-
-        {
-            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .as_ref()
-                .is_some_and(|ctx| ctx.session_id == stale.session_id)
-            {
-                *guard = None;
+            if let Some(cache) = &self.cache {
+                cache.remove(&stale.cache_key);
             }
-        }
-        if let Some(cache) = &self.cache {
-            cache.remove(&stale.cache_key);
-        }
-
-        let cache_key = ytcfg_cache_key(fresh_sapisid);
-        self.bootstrap_live_locked(&fresh_cookie, fresh_sapisid, cache_key)
-            .await
+            current.account.cookie()
+        };
+        // Keep the old context available until the replacement is ready. Concurrent
+        // requests wait on the same bootstrap lock if they hit the same HTTP error.
+        self.bootstrap_live_locked(stale.account_generation, epoch, &cookie, stale.cache_key.clone()).await?;
+        Ok(())
     }
 
-    pub(crate) async fn session_id(&self) -> u64 {
-        #[cfg(all(debug_assertions, feature = "e2e"))]
-        if crate::e2e::enabled() {
-            return 1;
-        }
-        self.get_context().await.session_id
+    pub(crate) async fn session_id(&self) -> AppResult<u64> {
+        Ok(self.get_context().await?.session_id)
     }
 
     /// Executes `POST /youtubei/v1/next` (`YtMusic`) for `{ "videoId": video_id }` with
     /// single-flight coalescing and a short session-scoped TTL so simultaneous track-load
     /// callers (`track_info`, `music_lyrics`, `up_next`, `related`, `track_menu`) share one call.
     pub(crate) async fn execute_next_video(&self, video_id: &str) -> AppResult<Arc<Value>> {
-        let sid = self.session_id().await;
-        self.next_cache
-            .get_or_load(sid, video_id, || async {
+        let session = self.get_context().await?;
+        self.execute_next_video_for(&session, video_id).await
+    }
+
+    pub(crate) async fn execute_next_video_for(
+        &self,
+        session: &SessionContext,
+        video_id: &str,
+    ) -> AppResult<Arc<Value>> {
+        let data = self.next_cache
+            .get_or_load(session.session_id, video_id, || async {
                 let data = self
-                    .execute(ClientKind::YtMusic, "/next", json!({ "videoId": video_id }))
+                    .execute_for(session, ClientKind::YtMusic, "/next", json!({ "videoId": video_id }))
                     .await?;
                 Ok((Arc::new(data), true))
             })
-            .await
+            .await?;
+        self.guard(session)?;
+        Ok(data)
     }
 
-    async fn bootstrap_ytcfg(&self, cookie: &str) -> BootstrappedCfg {
+    async fn bootstrap_ytcfg(&self, generation: u64, cookie: &str) -> BootstrappedCfg {
+        #[cfg(all(debug_assertions, feature = "e2e"))]
+        if crate::e2e::enabled() {
+            return BootstrappedCfg::default();
+        }
         #[cfg(test)]
         let url: Cow<'_, str> = match self.base_url_override.as_deref() {
             Some(base) => Cow::Owned(format!("{base}/")),
@@ -370,8 +428,12 @@ impl InnerTube {
         let Ok(resp) = req.send().await else {
             return BootstrappedCfg::default();
         };
+        if !resp.status().is_success() {
+            return BootstrappedCfg::default();
+        }
         if is_trusted_cookie_origin(resp.url()) {
             self.account.merge_set_cookies(
+                generation,
                 resp.headers()
                     .get_all(reqwest::header::SET_COOKIE)
                     .iter()
@@ -389,14 +451,23 @@ impl InnerTube {
         &self,
         client: ClientKind,
         endpoint: &str,
+        payload: Value,
+    ) -> AppResult<Vec<u8>> {
+        let session = self.get_context().await?;
+        self.execute_bytes_for(&session, client, endpoint, payload).await
+    }
+
+    pub(crate) async fn execute_bytes_for(
+        &self,
+        session: &SessionContext,
+        client: ClientKind,
+        endpoint: &str,
         mut payload: Value,
     ) -> AppResult<Vec<u8>> {
         #[cfg(all(debug_assertions, feature = "e2e"))]
         if crate::e2e::enabled() {
             return crate::e2e::response(endpoint, &payload);
         }
-        let mut cookie = self.account.read_cookie_arc();
-        let mut ctx = self.get_context_for_cookie(&cookie).await;
         let clean_ep: Cow<'_, str> = if endpoint.starts_with('/') {
             Cow::Borrowed(endpoint)
         } else {
@@ -405,6 +476,10 @@ impl InnerTube {
         let mut retried = false;
 
         loop {
+            let (cookie, ctx) = {
+                let current = self.guard(session)?;
+                (current.account.cookie(), Arc::clone(current.context()))
+            };
             let (origin, referer, base_url, client_name_id, client_name, client_version) =
                 match client {
                     ClientKind::YtMusic => (
@@ -488,9 +563,13 @@ impl InnerTube {
                 }
             }
 
-            let resp = req.json(&payload).send().await?;
+            let req = req.json(&payload);
+            self.guard(session)?;
+            let resp = req.send().await?;
+            self.guard(session)?;
             if is_trusted_cookie_origin(resp.url()) {
                 self.account.merge_set_cookies(
+                    session.account_generation,
                     resp.headers()
                         .get_all(reqwest::header::SET_COOKIE)
                         .iter()
@@ -509,24 +588,25 @@ impl InnerTube {
                         status.as_u16()
                     );
                     drop(resp);
-                    ctx = self.refresh_stale_context(&ctx).await;
-                    cookie = self.account.read_cookie_arc();
+                    self.refresh_stale_context(&ctx).await?;
                     retried = true;
                     continue;
+                }
+                // Authenticated error bodies can echo private account and request details.
+                let error = format!("InnerTube {clean_ep} HTTP {}", status.as_u16());
+                if !cookie.is_empty() {
+                    return Err(AppError::internal(error));
                 }
                 let bytes = crate::read_bounded_bytes(resp, MAX_INNERTUBE_BYTES)
                     .await
                     .map_err(AppError::internal)?;
                 let text = String::from_utf8_lossy(&bytes);
-                return Err(AppError::internal(format!(
-                    "InnerTube {clean_ep} HTTP {}: {}",
-                    status.as_u16(),
-                    truncate_utf8(&text, 300)
-                )));
+                return Err(AppError::internal(format!("{error}: {}", truncate_utf8(&text, 300))));
             }
             let bytes = crate::read_bounded_bytes(resp, MAX_INNERTUBE_BYTES)
                 .await
                 .map_err(AppError::internal)?;
+            self.guard(session)?;
             return Ok(bytes);
         }
     }
@@ -541,15 +621,28 @@ impl InnerTube {
         Ok(deserialize_pruned_value(&bytes)?)
     }
 
-    pub(crate) async fn execute_status(
+    pub(crate) async fn execute_for(
         &self,
+        session: &SessionContext,
         client: ClientKind,
         endpoint: &str,
         payload: Value,
-    ) -> (bool, Value) {
-        match self.execute(client, endpoint, payload).await {
-            Ok(data) => (true, data),
-            Err(_) => (false, Value::Null),
+    ) -> AppResult<Value> {
+        let bytes = self.execute_bytes_for(session, client, endpoint, payload).await?;
+        Ok(deserialize_pruned_value(&bytes)?)
+    }
+
+    pub(crate) async fn execute_status(
+        &self,
+        session: &SessionContext,
+        client: ClientKind,
+        endpoint: &str,
+        payload: Value,
+    ) -> AppResult<(bool, Value)> {
+        match self.execute_for(session, client, endpoint, payload).await {
+            Ok(data) => Ok((true, data)),
+            Err(err @ AppError::User(_)) => Err(err),
+            Err(AppError::Internal(_)) => Ok((false, Value::Null)),
         }
     }
 
@@ -1043,6 +1136,7 @@ pub(crate) mod prop_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
 
     #[test]
     fn sapisid_hash_matches_spec() {
@@ -1296,6 +1390,303 @@ mod tests {
         }
     }
 
+    async fn cached_music() -> (
+        crate::music::MusicService,
+        AccountManager,
+        TempDirGuard,
+        tokio::net::TcpListener,
+    ) {
+        let (account, dir) = make_test_account("edit", "account-a");
+        let db = Arc::new(crate::db::Database::open_in_memory().unwrap());
+        let cache = Arc::new(LookupCache::new(db));
+        cache.set_json(
+            &ytcfg_cache_key("account-a"),
+            &PersistedYtCfg {
+                ytmusic_version: Some("1.stale".into()),
+                ..Default::default()
+            },
+            YTCFG_CACHE_TTL_MS,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let mut yt = InnerTube::with_cache(http, account.clone(), cache);
+        yt.base_url_override = Some(format!("http://{}", listener.local_addr().unwrap()));
+        (crate::music::MusicService::new(Arc::new(yt)), account, dir, listener)
+    }
+
+    // Run the operation and the loopback server in one task. Each login change
+    // happens after the request was actually sent but before its reply, without sleeps.
+    async fn respond_while<T>(
+        listener: tokio::net::TcpListener,
+        operation: impl Future<Output = T>,
+        mut respond: impl FnMut(usize, &str, &Value) -> (&'static str, String),
+    ) -> T {
+        let serve = async {
+            for step in 0.. {
+                let (stream, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&stream).await;
+                let path = request.split_whitespace().nth(1).unwrap().split('?').next().unwrap();
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                let payload = if body.is_empty() { Value::Null } else { serde_json::from_str(body).unwrap() };
+                let (status, response) = respond(step, path, &payload);
+                let kind = if path == "/" { "text/html" } else { "application/json" };
+                write_http_response(&stream, status, kind, &response).await;
+            }
+        };
+        tokio::select! {
+            result = operation => result,
+            _ = serve => unreachable!(),
+        }
+    }
+
+    fn switch_account(account: &AccountManager) {
+        crate::account::prop_bridge::replace_cookies(
+            account,
+            std::collections::BTreeMap::from([("SAPISID".into(), "account-b".into())]),
+        );
+    }
+
+    #[tokio::test]
+    async fn account_switch_during_fallback_stops_paging_and_prevents_edit() {
+        for switch_on in [0, 1] {
+            let (music, account, _dir, listener) = cached_music().await;
+            let request = crate::library::remove_from_playlist(&music, "PLtest", "a", None);
+            let mut requests = 0;
+            let result = respond_while(listener, request, |step, path, body| {
+                assert_eq!(path, "/youtubei/v1/browse", "must not submit an edit");
+                requests += 1;
+                if step == switch_on {
+                    switch_account(&account);
+                }
+                let data = match step {
+                    0 => {
+                        assert_eq!(body["browseId"], "VLPLtest");
+                        json!({"contents":{"playlistVideoListRenderer":{"targetId":"list","contents":[
+                            {"playlistVideoRenderer":{"videoId":"a","setVideoId":"first"}},
+                            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"p2"}}}}
+                        ]}}})
+                    }
+                    1 => {
+                        assert_eq!(body["continuation"], "p2");
+                        json!({"onResponseReceivedActions":[{"appendContinuationItemsAction":{
+                            "targetId":"list","continuationItems":[
+                                {"playlistVideoRenderer":{"videoId":"b","setVideoId":"other"}}
+                            ]
+                        }}]})
+                    }
+                    _ => panic!("unexpected continuation"),
+                };
+                ("200 OK", data.to_string())
+            }).await;
+            assert_eq!(requests, switch_on + 1);
+            assert_eq!(result.unwrap_err().user_message(), account_changed().user_message());
+        }
+    }
+
+    #[tokio::test]
+    async fn account_switch_during_save_target_lookup_never_sends_a_like() {
+        let (music, account, _dir, listener) = cached_music().await;
+        let request = crate::library::set_saved(&music, crate::models::CollectionKind::Playlist, "PLtest", true);
+        let result = respond_while(listener, request, |step, path, _| {
+            assert_eq!(step, 0);
+            assert_eq!(path, "/youtubei/v1/browse");
+            switch_account(&account);
+            ("200 OK", json!({"musicResponsiveHeaderRenderer":{
+                "title":{"simpleText":"Test"},
+                "buttons":[{"toggleButtonRenderer":{"defaultServiceEndpoint":{
+                    "likeEndpoint":{"target":{"playlistId":"PLtest"}}
+                }}}]
+            }}).to_string())
+        }).await;
+        assert_eq!(result.unwrap_err().user_message(), account_changed().user_message());
+    }
+
+    #[tokio::test]
+    async fn playlist_retry_rejects_changed_login_google_user_or_delegated_channel() {
+        for change in ["login", "user", "channel"] {
+            let (music, account, _dir, listener) = cached_music().await;
+            let request = crate::library::delete_playlist(&music, "PLtest");
+            let mut requests = 0;
+            let result = respond_while(listener, request, |step, path, _| {
+                requests += 1;
+                match (step, path) {
+                    (0, "/youtubei/v1/playlist/delete") => ("403 Forbidden", "{}".into()),
+                    (1, "/") => {
+                        let mut cfg = json!({"INNERTUBE_CLIENT_VERSION":"1.fresh"});
+                        match change {
+                            "user" => cfg["SESSION_INDEX"] = json!("1"),
+                            "channel" => cfg["DELEGATED_SESSION_ID"] = json!("brand"),
+                            _ => switch_account(&account),
+                        }
+                        ("200 OK", cfg.to_string())
+                    }
+                    _ => panic!("an edit must not be retried under a different account"),
+                }
+            }).await;
+            assert_eq!(requests, 2);
+            assert_eq!(result.unwrap_err().user_message(), account_changed().user_message());
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_edits_revalidate_rejected_refresh_before_sending_any_more_posts() {
+        for invalid in [
+            json!({"INNERTUBE_CLIENT_VERSION":"1.changed","SESSION_INDEX":"2","DELEGATED_SESSION_ID":"original"}),
+            json!({"INNERTUBE_CLIENT_VERSION":"1.changed","SESSION_INDEX":"1","DELEGATED_SESSION_ID":"other"}),
+            json!({"INNERTUBE_CLIENT_VERSION":"1.changed"}),
+            json!({"SESSION_INDEX":"1","DELEGATED_SESSION_ID":"original"}),
+            json!({}),
+        ] {
+            let (music, _account, _dir, listener) = cached_music().await;
+            let cache = music.yt().cache.as_ref().unwrap();
+            let key = ytcfg_cache_key("account-a");
+            cache.set_json(&key, &PersistedYtCfg {
+                ytmusic_version: Some("1.stale".into()),
+                session_index: Some("1".into()),
+                delegated_session_id: Some("original".into()),
+                ..Default::default()
+            }, YTCFG_CACHE_TTL_MS);
+            let original = music.yt().authenticated().await.unwrap();
+            let edits = async {
+                for _ in 0..2 {
+                    let err = crate::library::delete_playlist(&music, "PLtest").await.unwrap_err();
+                    assert!(matches!(err, AppError::User(_)));
+                    assert!(cache.get_json::<PersistedYtCfg>(&key).is_none());
+                    assert!(music.yt().guard(&original).is_err());
+                }
+                // A later, valid bootstrap for the original user restores access.
+                crate::library::delete_playlist(&music, "PLtest").await.unwrap();
+                assert!(music.yt().guard(&original).is_ok());
+                assert_eq!(cache.get_json::<PersistedYtCfg>(&key).unwrap().ytmusic_version.as_deref(), Some("1.valid"));
+            };
+            respond_while(listener, edits, |step, path, _| match (step, path) {
+                (0, "/youtubei/v1/playlist/delete") => ("403 Forbidden", "{}".into()),
+                (1 | 2, "/") => ("200 OK", invalid.to_string()),
+                (3, "/") => ("200 OK", json!({
+                    "INNERTUBE_CLIENT_VERSION":"1.valid","SESSION_INDEX":"1","DELEGATED_SESSION_ID":"original"
+                }).to_string()),
+                (4, "/youtubei/v1/playlist/delete") => ("200 OK", "{}".into()),
+                _ => panic!("queued mutation escaped before the original account was verified"),
+            }).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn switched_account_does_not_receive_old_success_or_failure_cache_edits() {
+        use crate::music::prop_bridge::{service_cache_contains, service_cache_insert};
+        for status in ["STATUS_SUCCEEDED", "STATUS_FAILED"] {
+            let (music, account, _dir, listener) = cached_music().await;
+            let request = crate::library::add_to_playlist(&music, "PLtest", "a", false);
+            let result = respond_while(listener, request, |step, path, _| {
+                assert_eq!(step, 0);
+                assert_eq!(path, "/youtubei/v1/browse/edit_playlist");
+                switch_account(&account);
+                service_cache_insert(&music, "playlist:PLtest".into(), Arc::new("new playlist"));
+                service_cache_insert(&music, "library".into(), Arc::new("new library"));
+                ("200 OK", json!({"status": status}).to_string())
+            }).await;
+            assert_eq!(result.unwrap_err().user_message(), account_changed().user_message());
+            assert!(service_cache_contains(&music, "playlist:PLtest"));
+            assert!(service_cache_contains(&music, "library"));
+        }
+    }
+
+    #[tokio::test]
+    async fn same_account_cached_config_refresh_allows_fallback_and_edit() {
+        for status in ["400 Bad Request", "401 Unauthorized", "403 Forbidden"] {
+            let (music, _account, _dir, listener) = cached_music().await;
+            let before = music.yt().session_id().await.unwrap();
+            let request = crate::library::remove_from_playlist(&music, "PLtest", "a", None);
+            let mut requests = 0;
+            respond_while(listener, request, |step, path, body| {
+                requests += 1;
+                match (step, path) {
+                    (0, "/youtubei/v1/browse") => (status, "{}".into()),
+                    (1, "/") => ("200 OK", json!({"INNERTUBE_CLIENT_VERSION":"1.fresh"}).to_string()),
+                    (2, "/youtubei/v1/browse") => ("200 OK", json!({
+                        "contents":{"playlistVideoListRenderer":{"contents":[
+                            {"playlistVideoRenderer":{"videoId":"a","setVideoId":"row"}}
+                        ]}}
+                    }).to_string()),
+                    (3, "/youtubei/v1/browse/edit_playlist") => {
+                        assert_eq!(body["actions"][0]["setVideoId"], "row");
+                        ("200 OK", json!({"status":"STATUS_SUCCEEDED"}).to_string())
+                    }
+                    _ => panic!("unexpected request after config refresh"),
+                }
+            }).await.unwrap();
+            assert_eq!(requests, 4);
+            assert_ne!(before, music.yt().session_id().await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn same_account_edit_retries_once_but_a_prior_login_cannot_submit_again() {
+        let (music, account, _dir, listener) = cached_music().await;
+        let session = music.yt().authenticated().await.unwrap();
+        let edit = crate::library::delete_playlist(&music, "PLtest");
+        let mut requests = 0;
+        respond_while(listener, edit, |step, path, body| {
+            requests += 1;
+            match (step, path) {
+                (0, "/youtubei/v1/playlist/delete") => ("401 Unauthorized", "{}".into()),
+                (1, "/") => ("200 OK", json!({"INNERTUBE_CLIENT_VERSION":"1.fresh"}).to_string()),
+                (2, "/youtubei/v1/playlist/delete") => {
+                    assert_eq!(body["playlistId"], "PLtest");
+                    ("200 OK", "{}".into())
+                }
+                _ => panic!("unexpected edit request"),
+            }
+        }).await.unwrap();
+        assert_eq!(requests, 3);
+        assert!(music.yt().guard(&session).is_ok());
+        switch_account(&account);
+        let result = music.yt().execute_for(
+            &session, ClientKind::Web, "/playlist/delete", json!({"playlistId":"PLtest"}),
+        ).await;
+        assert_eq!(result.unwrap_err().user_message(), account_changed().user_message());
+    }
+
+    #[tokio::test]
+    async fn completed_chart_reorders_only_after_same_account_continuation_refresh() {
+        use crate::music::PlaylistLoad;
+        let (music, _account, _dir, listener) = cached_music().await;
+        let row = |video: &str, rank: &str| json!({"musicResponsiveListItemRenderer":{
+            "playlistItemData":{"videoId":video},
+            "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"simpleText":"Song"}}}],
+            "customIndexColumn":{"musicCustomIndexColumnRenderer":{"text":{"simpleText":rank}}}
+        }});
+        let id = "VLPL4fGSI1pDJn_chart";
+        let pages = async {
+            let first = music.playlist_page(id, PlaylistLoad::First).await.unwrap();
+            assert!(first.playlist_progress.is_some());
+            assert_eq!(first.tracks.iter().map(|t| t.rank).collect::<Vec<_>>(), [Some(3), Some(1)]);
+            let all = music.fetch_playlist(id).await.unwrap();
+            assert_eq!(all.tracks.iter().map(|t| t.rank).collect::<Vec<_>>(), [Some(1), Some(2), Some(3)]);
+        };
+        respond_while(listener, pages, |step, path, payload| {
+            match (step, path) {
+                (0, "/youtubei/v1/browse") => ("200 OK", json!({
+                    "musicResponsiveHeaderRenderer":{"title":{"simpleText":"Chart"}},
+                    "musicPlaylistShelfRenderer":{
+                        "contents":[row("aaaaaaaaaaa","3"), row("bbbbbbbbbbb","1")],
+                        "continuations":[{"nextContinuationData":{"continuation":"page2"}}]
+                    }
+                }).to_string()),
+                (1, "/youtubei/v1/browse") => ("401 Unauthorized", "{}".into()),
+                (2, "/") => ("200 OK", json!({"INNERTUBE_CLIENT_VERSION":"1.fresh"}).to_string()),
+                (3, "/youtubei/v1/browse") => {
+                    assert_eq!(payload["continuation"], "page2");
+                    assert_eq!(payload["context"]["client"]["clientVersion"], "1.fresh");
+                    ("200 OK", json!({"continuationContents":{"musicPlaylistShelfContinuation":{
+                        "contents":[row("ccccccccccc","2")]
+                    }}}).to_string())
+                }
+                _ => panic!("unexpected playlist request"),
+            }
+        }).await;
+    }
+
     #[test]
     fn ytcfg_cache_key_hashes_sapisid_and_never_exposes_raw_secret() {
         assert_eq!(ytcfg_cache_key(""), "ytcfg:v1:anon");
@@ -1362,7 +1753,7 @@ mod tests {
         let mut yt = InnerTube::with_cache(reqwest::Client::new(), account, Arc::clone(&cache));
         yt.base_url_override = Some(format!("http://{addr}"));
 
-        let ctx = yt.get_context().await;
+        let ctx = yt.get_context().await.unwrap();
         assert!(ctx.from_disk_cache);
         assert_eq!(ctx.ytmusic_version, "1.20269999.01.00");
         assert_eq!(ctx.visitor_data.as_deref(), Some("Cg_cached_visitor"));
@@ -1418,7 +1809,7 @@ mod tests {
                 let first_line = req.lines().next().unwrap_or("");
                 if first_line.starts_with("GET / ") {
                     bh.fetch_add(1, Ordering::SeqCst);
-                    let html = r#"<script>ytcfg.set({"INNERTUBE_CLIENT_VERSION":"1.fresh.00","VISITOR_DATA":"Cg_fresh_vd","SESSION_INDEX":"1"});</script>"#;
+                    let html = r#"<script>ytcfg.set({"INNERTUBE_CLIENT_VERSION":"1.fresh.00","VISITOR_DATA":"Cg_fresh_vd","SESSION_INDEX":"0"});</script>"#;
                     write_http_response(&stream, "200 OK", "text/html", html).await;
                 } else if first_line.starts_with("POST /youtubei/v1/browse") {
                     let n = ah.fetch_add(1, Ordering::SeqCst);
@@ -1454,7 +1845,7 @@ mod tests {
         assert_eq!(bootstrap_hits.load(Ordering::SeqCst), 1);
         assert_eq!(api_hits.load(Ordering::SeqCst), 2);
 
-        let ctx = yt.get_context().await;
+        let ctx = yt.get_context().await.unwrap();
         assert!(!ctx.from_disk_cache);
         assert_eq!(ctx.ytmusic_version, "1.fresh.00");
         assert_eq!(ctx.visitor_data.as_deref(), Some("Cg_fresh_vd"));

@@ -71,7 +71,7 @@ impl SearchService {
         offset: usize,
         limit: usize,
     ) -> AppResult<SearchPage> {
-        let sid = self.yt.session_id().await;
+        let sid = self.yt.session_id().await?;
 
         let existing = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());

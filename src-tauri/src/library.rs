@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::innertube::{
-    continuation_token_from_items, find_first, ClientKind, InnerTube,
+    continuation_token_from_items, find_first, ClientKind, InnerTube, SessionContext,
 };
 use crate::models::{
     is_continuation_token, is_music_id, CollectionKind, EditablePlaylist, LibraryPlaylist, MoveTarget, MusicCollection,
@@ -10,6 +10,7 @@ use crate::models::{
 use crate::music::{normalize_artist_browse_id, normalize_playlist_id, MusicService};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const DEFAULT_NAME: &str = "새 플레이리스트";
 const EDIT_FAILED: &str = "플레이리스트를 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.";
@@ -36,13 +37,13 @@ fn without_track(playlist: &mut MusicCollection, video_id: &str) {
 }
 
 pub async fn fetch_liked_ids(music: &MusicService) -> AppResult<Vec<String>> {
-    music.yt().require_account()?;
-    let playlist = music.fetch_playlist(LIKED_PLAYLIST_ID).await?;
+    let session = music.yt().authenticated().await?;
+    let playlist = music.fetch_playlist_for(&session, LIKED_PLAYLIST_ID).await?;
     Ok(playlist.tracks.iter().map(|t| t.video_id.clone()).collect())
 }
 
 pub async fn set_liked(music: &MusicService, video_id: &str, liked: bool) -> AppResult<()> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let endpoint = if liked {
         "/like/like"
     } else {
@@ -51,11 +52,13 @@ pub async fn set_liked(music: &MusicService, video_id: &str, liked: bool) -> App
     let (ok, _) = music
         .yt()
         .execute_status(
+            &session,
             ClientKind::YtMusic,
             endpoint,
             json!({ "target": { "videoId": video_id } }),
         )
-        .await;
+        .await?;
+    let _current = music.yt().guard(&session)?;
     if !ok {
         return Err(AppError::user(
             "좋아요를 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.",
@@ -71,7 +74,7 @@ pub async fn set_liked(music: &MusicService, video_id: &str, liked: bool) -> App
 }
 
 pub async fn set_disliked(music: &MusicService, video_id: &str, disliked: bool) -> AppResult<()> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let endpoint = if disliked {
         "/like/dislike"
     } else {
@@ -80,11 +83,13 @@ pub async fn set_disliked(music: &MusicService, video_id: &str, disliked: bool) 
     let (ok, _) = music
         .yt()
         .execute_status(
+            &session,
             ClientKind::YtMusic,
             endpoint,
             json!({ "target": { "videoId": video_id } }),
         )
-        .await;
+        .await?;
+    let _current = music.yt().guard(&session)?;
     if !ok {
         return Err(AppError::user(
             "싫어요를 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.",
@@ -103,12 +108,12 @@ pub async fn set_saved(
     id: &str,
     saved: bool,
 ) -> AppResult<()> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let id = match kind {
         CollectionKind::Playlist => normalize_playlist_id(id),
         CollectionKind::Album => id,
     };
-    let stored = music.fetch_save_target(kind, id).await?;
+    let stored = music.fetch_save_target(&session, kind, id).await?;
     let Some(ref save_id) = stored.save_id else {
         return Err(AppError::user("보관함에 저장할 수 없는 항목입니다."));
     };
@@ -120,11 +125,13 @@ pub async fn set_saved(
     let (ok, _) = music
         .yt()
         .execute_status(
+            &session,
             ClientKind::YtMusic,
             endpoint,
             json!({ "target": { "playlistId": save_id } }),
         )
-        .await;
+        .await?;
+    let _current = music.yt().guard(&session)?;
     if !ok {
         music.forget_library();
         return Err(AppError::user(
@@ -189,20 +196,22 @@ pub async fn set_saved(
         }
     });
 
-    music.refresh_library();
+    music.refresh_library(&session);
     Ok(())
 }
 
 pub async fn send_feedback(music: &MusicService, token: &str) -> AppResult<()> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let (ok, data) = music
         .yt()
         .execute_status(
+            &session,
             ClientKind::YtMusic,
             "/feedback",
             json!({ "feedbackTokens": [token] }),
         )
-        .await;
+        .await?;
+    let _current = music.yt().guard(&session)?;
     let processed = data
         .get("feedbackResponses")
         .and_then(Value::as_array)
@@ -217,7 +226,7 @@ pub async fn send_feedback(music: &MusicService, token: &str) -> AppResult<()> {
     }
     music.mark_edited();
     music.forget_shelves();
-    music.refresh_library();
+    music.refresh_library(&session);
     Ok(())
 }
 
@@ -226,10 +235,11 @@ pub async fn set_subscribed(
     channel_id: &str,
     subscribed: bool,
 ) -> AppResult<()> {
-    music.yt().require_account()?;
     let Some(channel_id) = normalize_artist_browse_id(channel_id) else {
+        music.yt().require_account()?;
         return Err(AppError::user(crate::error::BAD_REQUEST));
     };
+    let session = music.yt().authenticated().await?;
     let endpoint = if subscribed {
         "/subscription/subscribe"
     } else {
@@ -238,11 +248,13 @@ pub async fn set_subscribed(
     let (ok, _) = music
         .yt()
         .execute_status(
+            &session,
             ClientKind::YtMusic,
             endpoint,
             json!({ "channelIds": [channel_id] }),
         )
-        .await;
+        .await?;
+    let _current = music.yt().guard(&session)?;
     if !ok {
         return Err(AppError::user(
             "구독 상태를 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.",
@@ -256,7 +268,7 @@ pub async fn set_subscribed(
             lib.artists.retain(|a| a.id != channel_id);
         });
     }
-    music.refresh_library();
+    music.refresh_library(&session);
     Ok(())
 }
 
@@ -264,10 +276,11 @@ pub async fn fetch_editable_playlists(
     music: &MusicService,
     video_id: &str,
 ) -> AppResult<Vec<EditablePlaylist>> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let data = music
         .yt()
-        .execute(
+        .execute_for(
+            &session,
             ClientKind::YtMusic,
             "/playlist/get_add_to_playlist",
             json!({ "videoIds": [video_id] }),
@@ -314,29 +327,33 @@ pub async fn fetch_editable_playlists(
             }
         }
     }
+    music.yt().guard(&session)?;
     Ok(playlists)
 }
 
 async fn edit_playlist(
     music: &MusicService,
+    session: &SessionContext,
     playlist_id: &str,
     actions: Value,
-) -> bool {
+) -> AppResult<bool> {
     let playlist_id = normalize_playlist_id(playlist_id);
     let (ok, data) = music
         .yt()
         .execute_status(
+            session,
             ClientKind::Web,
             "/browse/edit_playlist",
             json!({ "playlistId": playlist_id, "actions": actions }),
         )
-        .await;
+        .await?;
     let done = ok && data.get("status").and_then(Value::as_str) == Some("STATUS_SUCCEEDED");
     if !done {
+        let _current = music.yt().guard(session)?;
         music.forget_playlist(playlist_id);
         music.forget_library();
     }
-    done
+    Ok(done)
 }
 
 #[derive(Default)]
@@ -407,6 +424,7 @@ fn find_playlist_video_continuation(data: &Value) -> Option<String> {
 
 async fn find_rows(
     yt: &InnerTube,
+    session: &SessionContext,
     playlist_id: &str,
     video_ids: &[&str],
 ) -> AppResult<HashMap<String, String>> {
@@ -416,7 +434,7 @@ async fn find_rows(
     }
     let browse_id = format!("VL{}", normalize_playlist_id(playlist_id));
     let mut data = yt
-        .execute(ClientKind::Web, "/browse", json!({ "browseId": browse_id }))
+        .execute_for(session, ClientKind::Web, "/browse", json!({ "browseId": browse_id }))
         .await?;
 
     let mut visited = HashSet::new();
@@ -425,7 +443,7 @@ async fn find_rows(
             return Err(AppError::user(ROW_UNKNOWN));
         }
         data = yt
-            .execute(ClientKind::Web, "/browse", json!({ "continuation": token }))
+            .execute_for(session, ClientKind::Web, "/browse", json!({ "continuation": token }))
             .await?;
     }
     if video_ids.iter().any(|id| !rows.entries.contains_key(*id)) {
@@ -441,7 +459,7 @@ pub async fn create_playlist<S: serde::Serialize>(
     privacy: PlaylistPrivacy,
     description: &str,
 ) -> AppResult<EditablePlaylist> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let title = clean_name(name);
     let desc = clean_description(description);
     let mut payload = json!({
@@ -454,8 +472,9 @@ pub async fn create_playlist<S: serde::Serialize>(
     }
     let (ok, data) = music
         .yt()
-        .execute_status(ClientKind::Web, "/playlist/create", payload)
-        .await;
+        .execute_status(&session, ClientKind::Web, "/playlist/create", payload)
+        .await?;
+    let _current = music.yt().guard(&session)?;
     let id = if ok {
         data.get("playlistId")
             .and_then(Value::as_str)
@@ -473,7 +492,7 @@ pub async fn create_playlist<S: serde::Serialize>(
     };
 
     music.add_library_playlist(id.clone(), title.clone());
-    music.refresh_library();
+    music.refresh_library(&session);
     Ok(EditablePlaylist { id, title })
 }
 
@@ -484,7 +503,10 @@ pub async fn update_playlist(
     description: Option<&str>,
     privacy: Option<PlaylistPrivacy>,
 ) -> AppResult<()> {
-    music.yt().require_account()?;
+    if name.is_none() && description.is_none() && privacy.is_none() {
+        return music.yt().require_account();
+    }
+    let session = music.yt().authenticated().await?;
     let playlist_id = normalize_playlist_id(playlist_id);
     let mut actions: Vec<Value> = Vec::new();
     let cleaned_title = name.map(clean_name);
@@ -508,11 +530,9 @@ pub async fn update_playlist(
             "playlistPrivacy": priv_val.as_innertube()
         }));
     }
-    if actions.is_empty() {
-        return Ok(());
-    }
 
-    let done = edit_playlist(music, playlist_id, Value::Array(actions)).await;
+    let done = edit_playlist(music, &session, playlist_id, Value::Array(actions)).await?;
+    let _current = music.yt().guard(&session)?;
     if !done {
         return Err(AppError::user(EDIT_FAILED));
     }
@@ -543,16 +563,18 @@ pub async fn update_playlist(
 }
 
 pub async fn delete_playlist(music: &MusicService, playlist_id: &str) -> AppResult<()> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let playlist_id = normalize_playlist_id(playlist_id);
     let (ok, _) = music
         .yt()
         .execute_status(
+            &session,
             ClientKind::Web,
             "/playlist/delete",
             json!({ "playlistId": playlist_id }),
         )
-        .await;
+        .await?;
+    let _current = music.yt().guard(&session)?;
     if !ok {
         return Err(AppError::user(
             "플레이리스트를 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.",
@@ -572,7 +594,7 @@ pub async fn add_to_playlist(
     video_id: &str,
     allow_duplicate: bool,
 ) -> AppResult<()> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let dedupe = if allow_duplicate {
         "DEDUPE_OPTION_SKIP"
     } else {
@@ -580,6 +602,7 @@ pub async fn add_to_playlist(
     };
     let done = edit_playlist(
         music,
+        &session,
         playlist_id,
         json!([{
             "action": "ACTION_ADD_VIDEO",
@@ -587,14 +610,15 @@ pub async fn add_to_playlist(
             "dedupeOption": dedupe
         }]),
     )
-    .await;
+    .await?;
+    let _current = music.yt().guard(&session)?;
     if !done {
         return Err(AppError::user(
             "곡을 담지 못했습니다. 이미 담긴 곡일 수 있습니다.",
         ));
     }
     music.forget_playlist(playlist_id);
-    music.refresh_library();
+    music.refresh_library(&session);
     Ok(())
 }
 
@@ -607,7 +631,12 @@ fn entry_position(tracks: &[Track], video: &str, entry: Option<&str>) -> Option<
 }
 
 // A continuation token belongs to the old order. Do not resume from it after an edit.
-fn patch_tracks(music: &MusicService, playlist_id: &str, edit: impl FnOnce(&mut Vec<Track>) -> Option<()>) {
+fn patch_tracks(
+    music: &MusicService,
+    session: &Arc<SessionContext>,
+    playlist_id: &str,
+    edit: impl FnOnce(&mut Vec<Track>) -> Option<()>,
+) {
     let mut invalidate = false;
     music.patch_playlist(playlist_id, |pl| {
         invalidate = pl.playlist_progress.is_some() || edit(&mut pl.tracks).is_none();
@@ -615,7 +644,7 @@ fn patch_tracks(music: &MusicService, playlist_id: &str, edit: impl FnOnce(&mut 
     if invalidate {
         music.forget_playlist(playlist_id);
     }
-    music.refresh_library();
+    music.refresh_library(session);
 }
 
 pub async fn remove_from_playlist(
@@ -624,14 +653,15 @@ pub async fn remove_from_playlist(
     video_id: &str,
     entry: Option<&str>,
 ) -> AppResult<()> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let set_id = match entry {
         Some(id) => id.to_owned(),
-        None => find_rows(music.yt(), playlist_id, &[video_id]).await?
+        None => find_rows(music.yt(), &session, playlist_id, &[video_id]).await?
             .remove(video_id).ok_or_else(|| AppError::user(ROW_UNKNOWN))?,
     };
     let done = edit_playlist(
         music,
+        &session,
         playlist_id,
         json!([{
             "action": "ACTION_REMOVE_VIDEO",
@@ -639,11 +669,12 @@ pub async fn remove_from_playlist(
             "removedVideoId": video_id
         }]),
     )
-    .await;
+    .await?;
+    let _current = music.yt().guard(&session)?;
     if !done {
         return Err(AppError::user(EDIT_FAILED));
     }
-    patch_tracks(music, playlist_id, |tracks| {
+    patch_tracks(music, &session, playlist_id, |tracks| {
         let position = entry_position(tracks, video_id, entry)?;
         tracks.remove(position);
         Some(())
@@ -692,7 +723,7 @@ pub async fn move_playlist_track(
     entry: Option<&str>,
     anchor_entry: Option<&str>,
 ) -> AppResult<()> {
-    music.yt().require_account()?;
+    let session = music.yt().authenticated().await?;
     let neighbor = match target {
         MoveTarget::After { after } => after.as_str(),
         MoveTarget::Before { before } => before.as_str(),
@@ -704,7 +735,7 @@ pub async fn move_playlist_track(
     if anchor_entry.is_none() {
         missing.push(neighbor);
     }
-    let rows = find_rows(music.yt(), playlist_id, &missing).await?;
+    let rows = find_rows(music.yt(), &session, playlist_id, &missing).await?;
     let moved = entry.or_else(|| rows.get(video_id).map(String::as_str))
         .ok_or_else(|| AppError::user(ROW_UNKNOWN))?;
     let anchor = anchor_entry.or_else(|| rows.get(neighbor).map(String::as_str))
@@ -726,12 +757,13 @@ pub async fn move_playlist_track(
         }),
     };
 
-    let done = edit_playlist(music, playlist_id, json!([action])).await;
+    let done = edit_playlist(music, &session, playlist_id, json!([action])).await?;
+    let _current = music.yt().guard(&session)?;
     if !done {
         return Err(AppError::user(EDIT_FAILED));
     }
 
-    patch_tracks(music, playlist_id, |tracks| {
+    patch_tracks(music, &session, playlist_id, |tracks| {
         move_tracks_in_place(tracks, video_id, target, entry, anchor_entry)
     });
     Ok(())
@@ -1001,50 +1033,44 @@ mod tests {
     #[tokio::test]
     #[ignore = "live network check against user account playlist"]
     async fn live_find_rows_extracts_set_video_ids() {
-        let appdata = std::env::var("APPDATA").expect("APPDATA");
-        let data_dir = std::path::PathBuf::from(appdata).join("MeloDesk");
-        let account = crate::account::AccountManager::new(data_dir);
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap();
-        let yt = std::sync::Arc::new(crate::innertube::InnerTube::new(http, account));
-        let music = crate::music::MusicService::new(yt.clone());
+        let music = crate::music::live_read_only_service();
+        let yt = music.yt();
         let lib = music.fetch_library().await.expect("fetch_library");
-        let editable = lib
-            .playlists
-            .iter()
-            .find(|p| p.editable)
-            .expect("at least one editable playlist");
-        let pl = music.fetch_playlist(&editable.id).await.expect("fetch_playlist");
-        assert!(pl.editable, "playlist should be editable");
-        assert!(pl.tracks.len() >= 2, "need at least 2 tracks");
-        let v0 = pl.tracks[0].video_id.as_str();
-        let v1 = pl.tracks[1].video_id.as_str();
-        let rows = find_rows(&yt, &editable.id, &[v0, v1]).await.expect("find_rows");
-        assert!(rows.contains_key(v0), "missing setVideoId for {v0}: {rows:?}");
-        assert!(rows.contains_key(v1), "missing setVideoId for {v1}: {rows:?}");
-
-        // Also check a >100-track editable playlist if the account has one (continuation pages 2 & 3).
+        let session = yt.authenticated().await.expect("authenticated");
+        let mut largest = None;
         for candidate in lib.playlists.iter().filter(|p| p.editable) {
-            if let Ok(big) = music.fetch_playlist(&candidate.id).await {
-                if big.tracks.len() > 210 {
-                    let first = big.tracks[0].video_id.as_str();
-                    let page2 = big.tracks[110].video_id.as_str();
-                    let page3 = big.tracks[210].video_id.as_str();
-                    let deep_rows = find_rows(&yt, &candidate.id, &[first, page2, page3])
-                        .await
-                        .expect("find_rows >200 tracks");
-                    assert!(
-                        deep_rows.contains_key(first)
-                            && deep_rows.contains_key(page2)
-                            && deep_rows.contains_key(page3),
-                        "expected continuation setVideoIds for {first}, {page2}, {page3} in {}, got {deep_rows:?}",
-                        candidate.id
-                    );
-                    break;
-                }
+            let first = music.playlist_page(&candidate.id, crate::music::PlaylistLoad::First)
+                .await.expect("first playlist page");
+            let next = music.playlist_page(&candidate.id, crate::music::PlaylistLoad::Next(first.tracks.len()))
+                .await.expect("next playlist page");
+            let all = music.fetch_playlist(&candidate.id).await.expect("all playlist pages");
+            assert!(all.editable);
+            assert!(next.tracks.starts_with(&first.tracks));
+            assert!(all.tracks.starts_with(&next.tracks));
+            if all.tracks.len() > first.tracks.len() {
+                assert!(next.tracks.len() > first.tracks.len(), "next page did not advance");
+            }
+            if largest.as_ref().is_none_or(|p: &Arc<MusicCollection>| p.tracks.len() < all.tracks.len()) {
+                largest = Some(all);
             }
         }
+        let playlist = largest.expect("at least one editable playlist");
+        eprintln!("Largest editable playlist: {} tracks", playlist.tracks.len());
+        let mut counts = HashMap::new();
+        for track in &playlist.tracks {
+            *counts.entry(track.video_id.as_str()).or_insert(0usize) += 1;
+        }
+        // The fallback intentionally refuses ambiguous videos, including on later pages.
+        let mut targets = Vec::new();
+        for start in [0, 110, 210] {
+            if let Some(track) = playlist.tracks.iter().skip(start).find(|t| {
+                counts[t.video_id.as_str()] == 1 && !targets.contains(&t.video_id.as_str())
+            }) {
+                targets.push(track.video_id.as_str());
+            }
+        }
+        assert!(!targets.is_empty(), "need a uniquely identifiable track");
+        let rows = find_rows(yt, &session, &playlist.id, &targets).await.expect("find_rows");
+        assert!(targets.iter().all(|id| rows.contains_key(*id)));
     }
 }
