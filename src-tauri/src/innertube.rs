@@ -1422,7 +1422,7 @@ mod tests {
         mut respond: impl FnMut(usize, &str, &Value) -> (&'static str, String),
     ) -> T {
         let serve = async {
-            for step in 0.. {
+            for step in 0..=usize::MAX {
                 let (stream, _) = listener.accept().await.unwrap();
                 let request = read_http_request(&stream).await;
                 let path = request.split_whitespace().nth(1).unwrap().split('?').next().unwrap();
