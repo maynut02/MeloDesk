@@ -1,7 +1,7 @@
 use crate::db::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::lyrics::{carry_translations, try_shift_lyrics_in_place, ShiftError, PREVIEW_LINES};
-use crate::models::{now_iso_string, LyricLine, LyricsHistoryEntry, LyricsSource};
+use crate::models::{now_iso_string, LyricLine, Lyrics, LyricsHistoryEntry, LyricsSource};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -67,7 +67,7 @@ fn archive_with_summary(
     Ok(())
 }
 
-fn archive_current(tx: &rusqlite::Transaction<'_>, video_id: &str) -> AppResult<()> {
+pub(crate) fn archive_current(tx: &rusqlite::Transaction<'_>, video_id: &str) -> AppResult<()> {
     let existing: Option<String> = {
         let mut stmt = tx.prepare_cached("select lines from lyrics where video_id = ?1")?;
         stmt.query_row(params![video_id], |r| r.get(0)).optional()?
@@ -154,17 +154,23 @@ pub fn find_videos_with_lyrics<S: AsRef<str> + Serialize>(
     })
 }
 
+#[cfg(test)]
 pub fn list_videos_with_lyrics(db: &Database, limit: usize) -> AppResult<Vec<String>> {
+    Ok(lyrics_page(db, 0, limit)?.0)
+}
+
+pub fn lyrics_page(db: &Database, offset: usize, limit: usize) -> AppResult<(Vec<String>, usize)> {
     db.with_conn(|conn| {
+        let total = conn.query_row("select count(*) from lyrics", [], |row| row.get(0))?;
         let mut stmt = conn.prepare_cached(
-            "select video_id from lyrics order by updated_at desc, video_id limit ?1",
+            "select video_id from lyrics order by updated_at desc, video_id limit ?1 offset ?2",
         )?;
-        let mut rows = stmt.query(params![limit.min(i64::MAX as usize) as i64])?;
+        let mut rows = stmt.query(params![limit.min(i64::MAX as usize), offset.min(i64::MAX as usize)])?;
         let mut ids = Vec::with_capacity(limit.min(200));
         while let Some(row) = rows.next()? {
             ids.push(row.get::<_, String>(0)?);
         }
-        Ok(ids)
+        Ok((ids, total))
     })
 }
 
@@ -195,7 +201,7 @@ pub fn save_lyrics(
         };
 
         let before = parse_lines(&cur_lines_json)?;
-        let (carried_lines, carried) = carry_translations(&before, lines);
+        let (carried_lines, carried) = carry_translations(&before, lines).map_err(AppError::user)?;
         let same = cur_source == source.as_str()
             && cur_lrclib_id == lrclib_id
             && cur_synced == synced_int
@@ -216,7 +222,11 @@ pub fn save_translations<S: AsRef<str>>(
     video_id: &str,
     translations: &[S],
 ) -> AppResult<SaveTranslationsResult> {
-    save_translations_or_seed(db, video_id, translations, None)
+    let Some(stored) = read_lyrics(db, video_id)? else {
+        return Ok(SaveTranslationsResult::Missing);
+    };
+    let expected = Lyrics { synced: stored.synced, lines: stored.lines };
+    save_translations_or_seed(db, video_id, translations, None, &expected)
 }
 
 pub fn save_translations_or_seed<S: AsRef<str>>(
@@ -224,17 +234,18 @@ pub fn save_translations_or_seed<S: AsRef<str>>(
     video_id: &str,
     translations: &[S],
     seed: Option<(LyricsSource, bool, Vec<LyricLine>)>,
+    expected: &Lyrics,
 ) -> AppResult<SaveTranslationsResult> {
     db.with_tx(|tx| {
-        let row: Option<String> = {
-            let mut stmt = tx.prepare_cached("select lines from lyrics where video_id = ?1")?;
-            stmt.query_row(params![video_id], |r| r.get(0)).optional()?
+        let row: Option<(bool, String)> = {
+            let mut stmt = tx.prepare_cached("select synced, lines from lyrics where video_id = ?1")?;
+            stmt.query_row(params![video_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?
         };
-        let Some(lines_json) = row else {
+        let Some((synced, lines_json)) = row else {
             let Some((source, synced, mut lines)) = seed else {
                 return Ok(SaveTranslationsResult::Missing);
             };
-            if lines.is_empty() || lines.len() != translations.len() {
+            if lines.is_empty() || lines.len() != translations.len() || !expected.lines.is_empty() {
                 return Ok(SaveTranslationsResult::Mismatch);
             }
             for (line, raw) in lines.iter_mut().zip(translations.iter()) {
@@ -247,7 +258,8 @@ pub fn save_translations_or_seed<S: AsRef<str>>(
             return Ok(SaveTranslationsResult::Saved);
         };
         let mut current = parse_lines(&lines_json)?;
-        if current.len() != translations.len() {
+        // Compare the exact snapshot inside the write transaction, including translations.
+        if current.len() != translations.len() || synced != expected.synced || current != expected.lines {
             return Ok(SaveTranslationsResult::Mismatch);
         }
 
@@ -434,6 +446,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pages_include_every_saved_song_even_when_dates_match() {
+        let db = Database::open_in_memory().unwrap();
+        for n in 0..201 {
+            let id = format!("MDE{n:08}");
+            save_lyrics(&db, &id, LyricsSource::Manual, None, false, crate::lyrics::unsynced_lines("A")).unwrap();
+        }
+        db.with_conn(|conn| {
+            conn.execute("update lyrics set updated_at='2026-01-01T00:00:00.000Z'", [])?;
+            Ok(())
+        }).unwrap();
+        let (first, total) = lyrics_page(&db, 0, 200).unwrap();
+        assert_eq!(total, 201);
+        assert_eq!(first.len(), 200);
+        assert_eq!(first[199], "MDE00000199");
+        assert_eq!(lyrics_page(&db, 200, 200).unwrap(), (vec!["MDE00000200".into()], 201));
+    }
+
+    #[test]
     fn full_lyrics_lifecycle_with_history_restore_and_shift() {
         let db = Database::open_in_memory().unwrap();
         let vid = "dQw4w9WgXcQ";
@@ -505,6 +535,35 @@ mod tests {
     }
 
     #[test]
+    fn oversized_translation_carry_leaves_lyrics_and_history_untouched() {
+        let db = Database::open_in_memory().unwrap();
+        let id = "abcdefghijk";
+        let original = crate::lyrics::parse_manual_lyrics(&format!(
+            "[MeloDesk TXT v1]\nA\n↳ {}", "가".repeat(100_000)
+        )).unwrap();
+        save_lyrics(&db, id, LyricsSource::Manual, None, false, original.lines.clone()).unwrap();
+        let repeated = crate::lyrics::unsynced_lines(&"A\n".repeat(11));
+        assert!(save_lyrics(&db, id, LyricsSource::Manual, None, false, repeated).is_err());
+        assert_eq!(read_lyrics(&db, id).unwrap().unwrap().lines, original.lines);
+        assert!(read_lyrics_history(&db, id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_translation_must_not_replace_same_length_lyrics() {
+        let db = Database::open_in_memory().unwrap();
+        let vid = "abcdefghijk";
+        let current = crate::lyrics::unsynced_lines("Changed");
+        save_lyrics(&db, vid, LyricsSource::Manual, None, false, current.clone()).unwrap();
+        let old = crate::lyrics::unsynced_lines("Original");
+        assert_eq!(
+            save_translations_or_seed(&db, vid, &["이전 가사"], None, &Lyrics { synced: false, lines: old }).unwrap(),
+            SaveTranslationsResult::Mismatch
+        );
+        assert_eq!(read_lyrics(&db, vid).unwrap().unwrap().lines, current);
+        assert!(read_lyrics_history(&db, vid).unwrap().is_empty());
+    }
+
+    #[test]
     fn save_translations_or_seed_persists_default_ytmusic_lyrics_atomically() {
         let db = Database::open_in_memory().unwrap();
         let vid = "abcdefghijk";
@@ -526,12 +585,14 @@ mod tests {
         ];
 
         // Length mismatch rejects cleanly without creating partial row
+        let absent = Lyrics { synced: false, lines: vec![] };
         assert_eq!(
             save_translations_or_seed(
                 &db,
                 vid,
                 &["안녕 어둠아"],
                 Some((LyricsSource::Ytmusic, true, seed_lines.clone())),
+                &absent,
             )
             .unwrap(),
             SaveTranslationsResult::Mismatch
@@ -545,6 +606,7 @@ mod tests {
                 vid,
                 &["안녕 어둠아", "내 오랜 친구야"],
                 Some((LyricsSource::Ytmusic, true, seed_lines.clone())),
+                &absent,
             )
             .unwrap(),
             SaveTranslationsResult::Saved
@@ -556,13 +618,20 @@ mod tests {
         assert_eq!(stored.lines[0].translation.as_deref(), Some("안녕 어둠아"));
         assert_eq!(stored.lines[1].translation.as_deref(), Some("내 오랜 친구야"));
 
-        // Subsequent update archives previous version even if seed is also passed
+        // An in-flight seed may not overwrite a row that appeared after the request.
+        assert_eq!(
+            save_translations_or_seed(&db, vid, &["old", "old"],
+                Some((LyricsSource::Ytmusic, true, seed_lines.clone())), &absent).unwrap(),
+            SaveTranslationsResult::Mismatch
+        );
+        // Subsequent update archives previous version even if seed is also passed.
         assert_eq!(
             save_translations_or_seed(
                 &db,
                 vid,
                 &["안녕 어둠이여", "내 오랜 친구야"],
                 Some((LyricsSource::Ytmusic, true, seed_lines)),
+                &Lyrics { synced: stored.synced, lines: stored.lines },
             )
             .unwrap(),
             SaveTranslationsResult::Saved

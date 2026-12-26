@@ -148,29 +148,37 @@ const LRC_TIME_TAG = /^\s*\[(\d+):(\d+(?:[.:]\d+)?)\]/;
  * 실제 가사는 몇천 자다.
  */
 const MAX_EXPANDED_LENGTH = 1_000_000;
+const MAX_LYRIC_LINES = 5_000;
+const PLAIN_HEADER = "[MeloDesk TXT v1]";
+const TRANSLATION_PREFIX = "↳ ";
+const LIMIT_MESSAGE = "가사가 너무 깁니다. 일반 가사는 5,000줄, LRC는 번역과 간주를 포함해 시각 표기 5,000개까지 가능합니다.";
 
 /**
  * 시간이 붙은 LRC 가사를 줄 목록으로 바꾼다. 시각이 없는 줄([ar:…] 같은 머리말 포함)은 버린다.
  * - 글자 없이 시각만 있는 줄은 앞 줄이 끝난 시각으로 보고 앞 줄의 endMs로 쓴다(간주 표시가 여기서 생긴다).
  * - 같은 시각에 줄이 또 있으면 앞 줄의 번역으로 붙인다. LRCLIB 가사 중에는 원문 뒤에
  *   발음·번역을 같은 시각으로 한 번 더 적은 것이 있는데, 그대로 두면 한 줄이 둘로 나뉘어 번갈아 켜진다.
- * - 풀어 놓으면 터무니없이 커지는 글(MAX_EXPANDED_LENGTH)은 가사가 아닌 것으로 보고 빈 목록을 돌려준다.
+ * - 크기 초과는 시각 없는 가사와 구분한다. 원문을 일반 가사로 다시 읽으면 싱크가 사라진다.
  */
-function parseLrc(lrc: string): LyricLine[] {
+function parseLrc(lrc: string, strict: boolean): LyricLine[] {
   const entries: { ms: number; text: string }[] = [];
   let expanded = 0;
   for (const raw of lrc.split(/\r?\n/)) {
     const times: number[] = [];
     let rest = raw;
     for (let match = LRC_TIME_TAG.exec(rest); match; match = LRC_TIME_TAG.exec(rest)) {
-      const ms = Math.round(Number(match[1]) * 60_000 + Number(match[2].replace(":", ".")) * 1000);
+      if (entries.length + times.length >= MAX_LYRIC_LINES) throw new Error(LIMIT_MESSAGE);
+      const [seconds, fraction = ""] = match[2].split(/[.:]/);
+      const ms = Number(match[1]) * 60_000 + Number(seconds) * 1000
+        + Math.round(Number(fraction.slice(0, 4).padEnd(4, "0")) / 10);
+      if (strict && ms > 86_400_000) throw new Error("가사 시각은 24시간을 넘을 수 없습니다.");
       if (Number.isFinite(ms) && ms >= 0 && ms <= Number.MAX_SAFE_INTEGER) times.push(ms);
       rest = rest.slice(match[0].length);
     }
     const trimmed = rest.trim();
     const text = trimmed.startsWith("\u200B") && LRC_TIME_TAG.test(trimmed.slice(1)) ? trimmed.slice(1) : trimmed;
-    expanded += times.length * text.length;
-    if (expanded > MAX_EXPANDED_LENGTH) return [];
+    expanded += times.length * Math.max(1, [...text].length);
+    if (expanded > MAX_EXPANDED_LENGTH) throw new Error(LIMIT_MESSAGE);
     for (const ms of times) entries.push({ ms, text });
   }
   // 정렬은 안정적이라 같은 시각끼리는 적힌 순서(원문이 먼저)가 지켜진다.
@@ -201,13 +209,23 @@ const LRC_HEADER = /^\[(?:ti|ar|al|au|by|offset|re|ve|length|la):.*\]$/i;
 function unsyncedLines(text: string): LyricLine[] {
   const lines: LyricLine[] = [];
   let gap = false;
-  for (const raw of text.split(/\r?\n/)) {
+  const rows = text.split(/\r?\n/);
+  const marked = rows[0] === PLAIN_HEADER;
+  if (marked) rows.shift();
+  for (const raw of rows) {
     let rest = raw;
-    for (let match = LRC_TIME_TAG.exec(rest); match; match = LRC_TIME_TAG.exec(rest)) rest = rest.slice(match[0].length);
+    if (!marked) {
+      for (let match = LRC_TIME_TAG.exec(rest); match; match = LRC_TIME_TAG.exec(rest)) rest = rest.slice(match[0].length);
+    }
     rest = rest.trim();
     if (!rest) {
       gap = true;
-    } else if (!LRC_HEADER.test(rest)) {
+    } else if (marked && rest.startsWith(TRANSLATION_PREFIX)) {
+      const previous = lines.at(-1);
+      if (!previous || gap || previous.translation) throw new Error("번역은 원문 바로 아래에 한 줄만 입력해 주세요.");
+      previous.translation = rest.slice(TRANSLATION_PREFIX.length).trim();
+    } else if (marked || !LRC_HEADER.test(rest)) {
+      if (marked && rest.startsWith("\\")) rest = rest.slice(1);
       lines.push(gap && lines.length > 0 ? { startMs: 0, text: rest, stanza: true } : { startMs: 0, text: rest });
       gap = false;
     }
@@ -225,14 +243,56 @@ export function formatPlainLyrics(lines: readonly LyricLine[]): string {
   return lines.map((line, index) => (line.stanza && index > 0 ? `\n${line.text}` : line.text)).join("\n");
 }
 
+function escapePlainLine(text: string): string {
+  return text.startsWith("\\") || text.startsWith(TRANSLATION_PREFIX) ? `\\${text}` : text;
+}
+
+/** TXT 파일의 시각·메타데이터처럼 보이는 줄은 직접 입력란에서도 원문으로 읽히게 한다. */
+export function plainFileInput(text: string): string {
+  const rows = text.split("\n");
+  if (rows[0] === PLAIN_HEADER || !rows.some((row) => LRC_TIME_TAG.test(row) || LRC_HEADER.test(row.trim()))) {
+    return text;
+  }
+  return [PLAIN_HEADER, ...rows.map((row) => escapePlainLine(row.trim()))].join("\n");
+}
+
+/** 외부 TXT의 평범한 줄을 번역으로 오인하지 않도록 표시가 필요한 파일만 버전을 붙인다. */
+export function formatPlainFile(lines: readonly LyricLine[]): string {
+  if (!lines.some(({ text, translation }) => translation || text === PLAIN_HEADER || LRC_TIME_TAG.test(text) || LRC_HEADER.test(text))) {
+    return formatPlainLyrics(lines);
+  }
+  const rows = [PLAIN_HEADER];
+  for (const line of lines) {
+    if (line.stanza && rows.length > 1) rows.push("");
+    const text = line.text.replace(/[\r\n]+/g, " ").trim();
+    rows.push(escapePlainLine(text));
+    if (line.translation) rows.push(TRANSLATION_PREFIX + line.translation.replace(/[\r\n]+/g, " ").trim());
+  }
+  return rows.join("\n");
+}
+
+export function parseManualLyrics(text: string): Lyrics {
+  if (text.includes("\0")) throw new Error("올바른 가사 파일이 아닙니다.");
+  if ([...text].length > 200_000) throw new Error("가사가 너무 깁니다.");
+  const timed = text.split(/\r?\n/, 1)[0] === PLAIN_HEADER ? [] : parseLrc(text, true);
+  const lines = timed.length ? timed : unsyncedLines(text);
+  if (!lines.length) throw new Error("가사를 찾을 수 없습니다.");
+  if (lines.length > MAX_LYRIC_LINES) throw new Error(LIMIT_MESSAGE);
+  return { synced: timed.length > 0, lines };
+}
+
 /**
  * 직접 넣은 글이나 LRCLIB 기록을 가사로 읽는다. 시간이 붙은 가사(`lrc`)에 [분:초.xx]가 붙은 줄이 있으면 그것을 쓰고,
  * 하나도 없으면 시각 없는 가사(`plain`)를 줄마다 나눠 쓴다. 직접 넣은 글은 둘에 같은 글을 넣는다. 가사가 없으면 줄이 비어 있다.
  */
 export function readLyricsText(lrc: string, plain = lrc): Lyrics {
-  const timed = parseLrc(lrc);
-  if (timed.length > 0) return { synced: true, lines: timed };
-  return { synced: false, lines: unsyncedLines(plain) };
+  try {
+    const timed = lrc.split(/\r?\n/, 1)[0] === PLAIN_HEADER ? [] : parseLrc(lrc, false);
+    if (timed.length > 0) return { synced: true, lines: timed };
+    return { synced: false, lines: unsyncedLines(plain) };
+  } catch {
+    return { synced: false, lines: [] };
+  }
 }
 
 function sanitizeLrcLine(text: string): string {
@@ -348,6 +408,7 @@ export function carryTranslations(from: readonly LyricLine[], to: LyricLine[]): 
   /** 글마다 새 가사에서 지금까지 나온 횟수 */
   const seen = new Map<string, number>();
   let carried = 0;
+  let remaining = MAX_EXPANDED_LENGTH;
   const lines = to.map((line): LyricLine => {
     const key = matchKey(line.text);
     const found = known.get(key);
@@ -356,6 +417,10 @@ export function carryTranslations(from: readonly LyricLine[], to: LyricLine[]): 
     seen.set(key, at + 1);
     const translation = at < found.length ? found[at] : found.findLast((text) => text);
     if (!translation) return line;
+    // 한 줄을 여러 번 옮겨 붙일 때도 Rust 저장 경로와 같은 글자 수 제한을 적용한다.
+    for (let i = 0; i < translation.length; i += translation.codePointAt(i)! > 0xffff ? 2 : 1) {
+      if (--remaining < 0) throw new Error("기존 번역을 옮기면 번역이 100만 자를 넘습니다. 가사를 확인해 주세요.");
+    }
     carried += 1;
     return { ...line, translation };
   });

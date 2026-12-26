@@ -90,6 +90,24 @@ export function markLyricsSaved(videoId: string, has: boolean): void {
   for (const listener of revisionListeners) listener();
 }
 
+/** 복원된 곡은 한 번에 반영하고, 가사 목록도 한 번만 갱신한다. */
+export function markLyricsRestored(ids: readonly string[]): void {
+  if (!ids.length) return;
+  const next = new Map(current);
+  for (const id of ids) {
+    next.delete(id);
+    next.set(id, true);
+    if (next.size > MAX_PRESENCE_ENTRIES) next.delete(next.keys().next().value!);
+  }
+  const previous = current;
+  current = next;
+  for (const id of presenceListeners.keys()) {
+    if (previous.get(id) !== next.get(id)) notifyPresenceKey(id);
+  }
+  revision += 1;
+  for (const listener of revisionListeners) listener();
+}
+
 /** 앱을 켠 뒤로 가사를 저장한 횟수. 값이 달라지면 가사가 있는 곡의 목록을 새로 받는다(useLoaded의 revision). */
 export function useLyricsRevision(): number {
   return useSyncExternalStore(subscribeRevision, getRevision);

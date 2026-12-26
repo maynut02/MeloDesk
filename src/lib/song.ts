@@ -100,19 +100,19 @@ export type LyricsProviderFilter = "all" | "lrclib" | "netease" | "qqmusic";
 
 /**
  * 가사 저장 요청(lib/bridge의 lyrics:save).
- * 넣은 글에 [분:초.xx]가 붙은 줄이 있으면 시간이 붙은 가사(LRC)로, 하나도 없으면 시각 없는 가사로 저장한다(lib/lyrics의 readLyricsText).
+ * 직접 입력은 parseManualLyrics로 확인한 미리보기를 함께 보내 저장 전 다시 대조한다.
  */
 export type SaveLyricsRequest =
   | { source: "lrclib"; lrclibId: number }
   | { source: "netease"; songId: number }
   | { source: "qqmusic"; songMid: string }
-  | { source: "manual"; text: string }
+  | { source: "manual"; text: string; preview?: Lyrics }
   | { source: "ytmusic" };
 
 /** 가사를 저장한 결과. `carried`는 바꾸기 전 가사에서 옮겨 붙인 번역의 줄 수다(lib/lyrics의 carryTranslations). */
 export type SaveLyricsResult = { lineCount: number; carried: number };
 
-/** 가사 검색 탭에 보이는 통합 후보 하나 (YouTube Music · LRCLIB · NetEase · QQ Music) */
+/** 가사 검색 탭에 보이는 통합 후보 하나 (YouTube Music, LRCLIB, NetEase, QQ Music) */
 export type LyricsCandidate = {
   provider: LyricsSource;
   id: string;
@@ -145,7 +145,7 @@ export type SongPreview = Pick<Song, "videoId" | "title" | "artist" | "artTrack"
   hasLyrics: boolean;
 };
 
-/** 차트 순위 변동 방향(상승 · 하락 · 유지). YouTube Music 응답의 customIndexColumn에서 함께 받는다. */
+/** 차트 순위 변동 방향(상승, 하락, 유지). YouTube Music 응답의 customIndexColumn에서 함께 받는다. */
 export type RankTrend = "up" | "down" | "same";
 
 /**
@@ -154,6 +154,8 @@ export type RankTrend = "up" | "down" | "same";
  * 앨범아트를 처음부터 맞는 모양으로 보이는 데 쓴다.
  */
 export type Track = Pick<Song, "videoId" | "title" | "artist"> & {
+  /** 저장된 플레이리스트의 항목 ID. 같은 영상이 여러 번 있어도 서로 다르다. */
+  setVideoId?: string;
   durationSec: number | null;
   artTrack?: boolean;
   rank?: number;
@@ -171,30 +173,31 @@ export type SongSearchPage = { results: SongSearchResult[]; hasMore: boolean };
 /** 검색 결과 화면이 한 번에 불러오는 곡 수. 첫 묶음도 같은 크기다. */
 export const SEARCH_PAGE_SIZE = 20;
 
-/** 곡 줄(검색 결과, 아티스트 인기곡, 앨범·플레이리스트)의 둘째 줄: "아티스트 · 재생수 · 길이". 모르는 것은 빼고, 좁은 목록에서는 재생수를 생략한다. */
+/** 곡 줄(검색 결과, 아티스트 인기곡, 앨범·플레이리스트)의 둘째 줄: "아티스트, 재생수, 길이". 모르는 것은 빼고, 좁은 목록에서는 재생수를 생략한다. */
 export function trackMeta(
   track: Pick<Track, "artist" | "durationSec" | "plays">,
   options?: { showPlays?: boolean },
 ): string {
   const duration = track.durationSec ? formatTime(track.durationSec * 1000) : "";
   const plays = options?.showPlays !== false && track.plays ? track.plays : "";
-  return [track.artist, plays, duration].filter(Boolean).join(" · ");
+  return [track.artist, plays, duration].filter(Boolean).join("\u2002");
 }
 
-/** 곡 묶음(현재 재생목록, 플레이리스트)의 요약: "12곡 · 48분", "30곡 · 1시간 52분". 길이를 아는 곡만 더하고, 하나도 모르면 곡 수만 말한다. */
+/** 곡 묶음(현재 재생목록, 플레이리스트)의 요약: "12곡, 48분", "30곡, 1시간 52분". 길이를 아는 곡만 더하고, 하나도 모르면 곡 수만 말한다. */
 export function tracksSummary(tracks: readonly Pick<Track, "durationSec">[]): string {
   let totalSec = 0;
   for (let i = 0; i < tracks.length; i++) {
     totalSec += tracks[i].durationSec ?? 0;
   }
   const minutes = Math.round(totalSec / 60);
-  if (minutes === 0) return `${tracks.length}곡`;
+  const count = `${tracks.length.toLocaleString("ko-KR")}곡`;
+  if (minutes === 0) return count;
   const hours = Math.floor(minutes / 60);
   const length = hours === 0 ? `${minutes}분` : minutes % 60 === 0 ? `${hours}시간` : `${hours}시간 ${minutes % 60}분`;
-  return `${tracks.length}곡 · ${length}`;
+  return `${count}\u2002${length}`;
 }
 
 /** 재생 화면의 창 제목 */
 export function playPageTitle(song: Pick<Song, "title" | "artist">): string {
-  return `${song.title} · ${song.artist}`;
+  return `${song.title} - ${song.artist}`;
 }

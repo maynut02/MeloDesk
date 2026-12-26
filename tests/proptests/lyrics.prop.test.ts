@@ -11,13 +11,50 @@ import {
   interludeGap,
   locate,
   nextLyricCueMs,
+  parseManualLyrics,
   plainLyricLines,
   readLyricsText,
 } from "@/lib/lyrics";
 import type { LyricLine } from "@/lib/song";
+import { lyricsFileText } from "@/lib/lyricsExport";
+import { readLyricsFile } from "@/lib/lyricsFile";
 import { forall, gens, noShrink, shrinkArray, shrinkFloat, shrinkString } from "./harness";
 
 const ORACLE_STRIP = /[\s\p{P}\p{S}]+/gu;
+
+test("일반 가사 파일에 섞인 번역과 연 구분은 원문과 구별된다", () => {
+  const original = { synced: false, lines: [
+    { startMs: 0, text: "First", translation: "첫 줄" },
+    { startMs: 0, text: "↳ Second", stanza: true as const },
+    { startMs: 0, text: "[00:01]Literal", translation: "셋째" },
+  ] };
+  assert.deepEqual(readLyricsText(lyricsFileText(original)), original);
+  assert.deepEqual(parseManualLyrics(lyricsFileText(original)), original);
+});
+
+test("번역을 합치기 전 시각 태그가 5,000개를 넘는 LRC는 거절한다", async () => {
+  const file = new File([Array.from({ length: 2501 }, (_, i) => `[00:${i}]A\n[00:${i}]가`).join("\n")], "long.lrc");
+  await assert.rejects(readLyricsFile(file), /5,000/);
+});
+
+test("TXT 속 시각·머리말·번역처럼 보이는 글도 원문으로 남긴다", async () => {
+  const text = "First\n[00:10]Literal\n[ar:Words]\n\n↳ 원문\n\\끝";
+  const opened = await readLyricsFile(new File([text], "plain.TXT"));
+  const lyrics = parseManualLyrics(opened);
+  assert.equal(lyrics.synced, false);
+  assert.deepEqual(lyrics.lines.map((l) => l.text), text.split("\n").filter(Boolean));
+  assert.equal(lyrics.lines[3].stanza, true);
+  assert.equal(lyrics.lines.some((l) => l.translation), false);
+  const marked = lyricsFileText({ synced: false, lines: [{ startMs: 0, text: "A", translation: "가" }] });
+  assert.equal(parseManualLyrics(await readLyricsFile(new File([marked], "one.txt"))).lines[0].translation, "가");
+});
+
+test("기존 번역을 반복되는 가사에 옮길 때도 확장 한도를 지킨다", () => {
+  const from = [{ startMs: 0, text: "A", translation: "가".repeat(100_000) }];
+  const to = parseManualLyrics("A\n".repeat(11)).lines;
+  assert.throws(() => carryTranslations(from, to), /번역/);
+  assert.equal(to.some((l) => l.translation), false);
+});
 
 function oracleMatchKey(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(ORACLE_STRIP, "") || text.trim();

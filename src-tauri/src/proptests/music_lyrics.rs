@@ -623,6 +623,7 @@ fn prop_be09_id_normalization_idempotence_and_canonical_cache_keys() {
                         artist_runs: Vec::new(),
                         thumbnail: None,
                         tracks: Vec::new(),
+                        playlist_progress: None,
                         editable: true,
                         saved: None,
                         privacy: None,
@@ -845,8 +846,9 @@ fn prop_a5_typed_serde_parsers_match_value_oracle() {
             let (fast_pl, fast_cont, _) = music_pb::parse_collection_browse_playlist_parts(&pl_bytes)
                 .map_err(|e| format!("playlist browse failed: {e}"))?;
             let mut oracle_pl = Vec::new();
-            let mut oracle_pl_seen = HashSet::new();
-            music::collect_tracks(&mut oracle_pl, &mut oracle_pl_seen, &row_nodes, "");
+            for row in &row_nodes {
+                music::collect_tracks(&mut oracle_pl, &mut HashSet::new(), std::slice::from_ref(row), "");
+            }
             prop_eq!(fast_pl, oracle_pl);
             prop_eq!(fast_cont.as_deref(), Some(cont_tok.as_str()));
 
@@ -861,11 +863,9 @@ fn prop_a5_typed_serde_parsers_match_value_oracle() {
             });
             let cont_bytes = serde_json::to_vec(&cont_doc).unwrap();
             let mut cont_tracks = Vec::new();
-            let mut cont_seen = HashSet::new();
             let (had_items, next_c) = music_pb::parse_playlist_continuation_bytes(
                 &cont_bytes,
                 &mut cont_tracks,
-                &mut cont_seen,
             )
             .map_err(|e| format!("continuation failed: {e}"))?;
             prop_check!(had_items);
@@ -1858,6 +1858,7 @@ fn prop_b47_music_and_library_parser_invariants() {
                 .iter()
                 .map(|id| Track {
                     video_id: id.clone(),
+                    set_video_id: None,
                     title: id.clone(),
                     artist: "A".into(),
                     duration_sec: Some(120),
