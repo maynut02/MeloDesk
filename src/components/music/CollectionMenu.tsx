@@ -26,7 +26,7 @@ import { useMenu } from "@/components/topbar/useMenu";
 import controls from "@/components/tracks/controls.module.css";
 import { api } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
-import { deletePlaylist, loadCollection, renamePlaylist, setSaved } from "@/lib/library";
+import { deletePlaylist, renamePlaylist, setSaved } from "@/lib/library";
 import { LIKED_PLAYLIST_ID, MAX_PLAYLIST_NAME_LENGTH, type MusicCollection } from "@/lib/music";
 import { musicHref } from "@/lib/routes";
 import { showToast } from "@/lib/toast";
@@ -61,9 +61,9 @@ function useCollectionInfo(target: CollectionMenuTarget | null, session: number,
   useEffect(() => {
     if (!open || !kind || !id) return;
     let stale = false;
-    (kind === "album" ? api.album(id) : api.playlist(id)).then(
-      (collection) => {
-        if (!stale) setResult({ key, info: { saved: collection.saved, editable: collection.editable, artistRuns: collection.artistRuns } });
+    api.collectionInfo(kind, id).then(
+      (info) => {
+        if (!stale) setResult({ key, info });
       },
       // 받지 못하면 그 항목이 꺼진 채로 남는다.
       () => {},
@@ -176,7 +176,7 @@ export const CollectionMenu = memo(function CollectionMenu({
                 <ShuffleIcon className={topbar.itemIcon} />
                 <span className={topbar.itemLabel}>셔플 재생</span>
               </button>
-              <button {...item(3, () => queueLast([], async () => (await loadCollection(kind, id))?.tracks ?? []))}>
+              <button {...item(3, () => queueLast([], { kind, id }))}>
                 <PlusIcon className={topbar.itemIcon} />
                 <span className={topbar.itemLabel}>현재 재생목록에 추가</span>
               </button>

@@ -1,5 +1,5 @@
 import type { Track } from "./song";
-import { isVideoId } from "./youtube";
+import { isVideoId, MUSIC_ID } from "./youtube";
 
 /**
  * 현재 재생목록. tracks[index]가 지금 곡이고, 그 뒤가 이어서 재생할 곡이다. 비어 있으면 index는 -1이다.
@@ -30,6 +30,10 @@ export type Suggested = {
 
 /** 반복: 안 함, 목록 전체, 지금 곡 하나 */
 export type RepeatMode = "off" | "all" | "one";
+
+export type QueueSource = { kind: "playlist" | "album"; id: string; shuffle?: boolean };
+export type QueueContinuation = { source: QueueSource; initial: readonly Track[] };
+type RestoredQueue = Queue & { pending?: QueueContinuation[] };
 
 export const EMPTY_QUEUE: Queue = { tracks: [], index: -1, suggested: null };
 
@@ -190,18 +194,60 @@ function entryKey(track: Track): string | number {
   return track.setVideoId ? `${track.videoId}:${track.setVideoId}` : queueEntryId(track);
 }
 
+/** 같은 영상을 다시 골라도 서버 항목이나 큐 안의 줄이 다르면 처음부터 재생한다. */
+export function switchesOccurrence(before: Queue, after: Queue): boolean {
+  const from = before.tracks[before.index];
+  const to = after.tracks[after.index];
+  return !!from && !!to && from.videoId === to.videoId && entryKey(from) !== entryKey(to);
+}
+
+function removedEntries(current: readonly Track[], initial: readonly Track[]): readonly Track[] {
+  if (current === initial || !initial.length) return EMPTY_TRACKS;
+  const keys = new Set(current.map(entryKey));
+  return initial.filter((track) => !keys.has(entryKey(track)));
+}
+
 export function withAppended(queue: Queue, tracks: readonly Track[], playlist = false, initial?: readonly Track[]): Queue {
   if (tracks.length === 0) return queue;
   // initial은 요청 당시 큐의 줄들이다. 지운 항목도 이미 받은 것으로 세되, 결과에는 넣지 않는다.
-  let accounted = queue.tracks;
-  if (initial && initial !== queue.tracks) {
-    const current = new Set(queue.tracks.map(entryKey));
-    accounted = [...queue.tracks, ...initial.filter((track) => !current.has(entryKey(track)))];
-  }
+  const removed = initial && removedEntries(queue.tracks, initial);
+  const accounted = removed?.length ? [...queue.tracks, ...removed] : queue.tracks;
   const added = missingTracks(accounted, playlist ? tracks : uniqueTracks(tracks));
   return added.length === 0
     ? queue
     : { ...queue, tracks: [...queue.tracks, ...queueEntries(added)], index: queue.index === -1 ? 0 : queue.index };
+}
+
+/** 셔플·인기곡처럼 뒷부분뿐 아니라 순서가 바뀌는 목록도 처음 고른 줄을 유지한다. */
+export function mergePlaylist(
+  queue: Queue,
+  initial: readonly Track[],
+  loaded: readonly Track[],
+  startIndex?: number,
+  shuffle = false,
+): Queue {
+  const current = queue.tracks[queue.index];
+  if (current && queue.index === startIndex && loaded.length > 0 && queue.tracks.length === initial.length &&
+      queue.tracks.every((track, i) => queueEntryId(track) === queueEntryId(initial[i]))) {
+    const matches = (track?: Track) => track?.videoId === current.videoId &&
+      (!current.setVideoId || track.setVideoId === current.setVideoId);
+    if (shuffle) {
+      const index = loaded.findIndex(matches);
+      if (index !== -1) {
+        const rest = shuffled(loaded.toSpliced(index, 1));
+        return { tracks: [current, ...queueEntries(rest)], index: 0, suggested: null };
+      }
+    } else if (!initial.every((track, i) => track.videoId === loaded[i]?.videoId && track.setVideoId === loaded[i]?.setVideoId)) {
+      const index = matches(loaded[startIndex]) ? startIndex : loaded.findIndex(matches);
+      if (index !== -1) {
+        const tracks = queueEntries(loaded);
+        tracks[index] = current;
+        return { tracks, index, suggested: null };
+      }
+    }
+  }
+  // 사용자가 이동·정렬·삭제한 뒤에는 새 곡만 추가한다.
+  return withAppended(queue, shuffle ? shuffled(loaded) : loaded, true, initial);
 }
 
 /** 그 곡을 뺀다. 지금 곡은 빼지 않는다. 자동 재생 곡이면 거기서 빼고, 뺀 곡으로 적어 둔다. */
@@ -428,11 +474,11 @@ function parseSuggested(value: unknown): Suggested | null {
 }
 
 /** 저장해 둔 재생목록. 없거나 깨졌으면 null이다. 앞선 깨진 항목이 걸러져도 원래 선택했던 곡의 위치를 유지한다. */
-export function readStoredQueue(): Queue | null {
+export function readStoredQueue(): RestoredQueue | null {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(QUEUE_STORAGE_KEY) ?? "null");
     if (typeof parsed !== "object" || parsed === null) return null;
-    const { tracks: storedTracks, index, suggested } = parsed as Record<string, unknown>;
+    const { tracks: storedTracks, index, suggested, pending } = parsed as Record<string, unknown>;
     if (!Array.isArray(storedTracks) || typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= storedTracks.length) {
       return null;
     }
@@ -442,15 +488,35 @@ export function readStoredQueue(): Queue | null {
       if (!parseTracks([storedTracks[index]]).length) return null;
       mappedIndex = parseTracks(storedTracks.slice(0, index), true).length;
     }
-    return { tracks, index: mappedIndex, suggested: parseSuggested(suggested) };
+    const queue = { tracks, index: mappedIndex, suggested: parseSuggested(suggested) };
+    if (!Array.isArray(pending)) return queue;
+    const jobs: QueueContinuation[] = [];
+    for (const saved of pending) {
+      if (!saved || typeof saved !== "object") continue;
+      const { kind, id, shuffle, removed } = saved as Record<string, unknown>;
+      if ((kind !== "album" && kind !== "playlist") || typeof id !== "string" || !MUSIC_ID.test(id)) continue;
+      const deleted = parseTracks(removed, true);
+      jobs.push({
+        source: { kind, id, shuffle: shuffle === true },
+        initial: deleted.length ? [...tracks, ...deleted] : tracks,
+      });
+    }
+    return jobs.length ? { ...queue, pending: jobs } : queue;
   } catch {
     return null;
   }
 }
 
-export function storeQueue(queue: Queue): void {
+export function storeQueue(queue: Queue, loads?: Iterable<QueueContinuation>): void {
   try {
-    const serialized = JSON.stringify(queue);
+    // 중단된 이어받기는 재시도할 수 있게 남긴다. 목록 전체가 아니라 지운 줄만 따로 적는다.
+    const { tracks, index, suggested } = queue;
+    const pending = loads && Array.from(loads, ({ source, initial }) => ({
+      ...source, removed: removedEntries(tracks, initial),
+    }));
+    const serialized = JSON.stringify(pending?.length
+      ? { tracks, index, suggested: null, pending }
+      : { tracks, index, suggested });
     if (serialized === lastStoredQueueJson) return;
     localStorage.setItem(QUEUE_STORAGE_KEY, serialized);
     lastStoredQueueJson = serialized;

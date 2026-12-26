@@ -11,7 +11,7 @@ const RESTART_AFTER_MS = 3000;
  * 다음: 뒤에 곡도 자동 재생 곡도 없으면(전체 반복이 아닐 때) hasNext가 false다.
  */
 export function useTrackSkip(player: Player) {
-  const { tracks, index, repeat, upcoming } = useQueue();
+  const { tracks, index, repeat, upcoming, queueLoad } = useQueue();
   const { skip } = useNowPlaying();
   const { seek, readMs } = player;
   const indexRef = useRef(index);
@@ -27,7 +27,7 @@ export function useTrackSkip(player: Player) {
 
   const count = tracks.length;
   const hasPrevious = index > 0;
-  const hasNext = index < count - 1 || upcoming.length > 0 || (repeat === "all" && count > 1);
+  const hasNext = index < count - 1 || upcoming.length > 0 || (!queueLoad && repeat === "all" && count > 1);
 
   return useMemo(
     () => ({

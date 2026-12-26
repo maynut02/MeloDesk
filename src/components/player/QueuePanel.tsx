@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, use
 import button from "@/components/Button.module.css";
 import group from "@/components/ButtonGroup.module.css";
 import { IconSwap } from "@/components/IconSwap";
-import { CheckIcon, PlaylistIcon, QueueIcon, ShuffleIcon, TrashIcon } from "@/components/icons";
+import { CheckIcon, PlaylistIcon, QueueIcon, RefreshIcon, ShuffleIcon, TrashIcon } from "@/components/icons";
 import pillLink from "@/components/PillLink.module.css";
 import scrollFade from "@/components/ScrollFade.module.css";
 import side from "@/components/side/SidePanel.module.css";
@@ -282,8 +282,8 @@ type BodyProps = {
 };
 
 const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, embedded = false, showTitle = true }: BodyProps) {
-  const { tracks, index, upcoming } = useQueue();
-  const { jumpTo, editQueue, clearQueue } = useNowPlaying();
+  const { tracks, index, upcoming, queueLoad } = useQueue();
+  const { jumpTo, editQueue, clearQueue, retryQueue } = useNowPlaying();
   const tooMany = tracks.length > MAX_NEW_PLAYLIST_TRACKS;
   /** 맨 아랫줄의 상태: 버튼 묶음이거나, 저장할 이름을 받는 양식 */
   const [naming, setNaming] = useState(false);
@@ -382,10 +382,11 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
         ref={saved ? undefined : focusBack}
         type="button"
         className={embedded ? `${button.icon} ${button.muted} ${styles.embeddedAction}` : button.pill}
-        aria-label={saved ? "플레이리스트로 저장됨" : tooMany ? `플레이리스트로 저장: 최대 ${MAX_NEW_PLAYLIST_TRACKS}곡` : "플레이리스트로 저장"}
+        aria-label={queueLoad ? "플레이리스트로 저장: 모든 곡을 불러온 뒤 저장할 수 있습니다" : saved ? "플레이리스트로 저장됨" : tooMany ? `플레이리스트로 저장: 최대 ${MAX_NEW_PLAYLIST_TRACKS}곡` : "플레이리스트로 저장"}
         data-tooltip=""
-        aria-disabled={saved !== null || tooMany || undefined}
+        aria-disabled={!!queueLoad || saved !== null || tooMany || undefined}
         onClick={() => {
+          if (queueLoad) return;
           if (tooMany) return showToast(PLAYLIST_LIMIT_MESSAGE);
           if (saved === null) setNaming(true);
         }}
@@ -401,9 +402,9 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
         }
         aria-label="현재 재생목록 비우기"
         data-tooltip=""
-        aria-disabled={tracks.length < 2 || undefined}
+        aria-disabled={(!queueLoad && tracks.length < 2) || undefined}
         onClick={() => {
-          if (tracks.length >= 2) clearQueue();
+          if (queueLoad || tracks.length >= 2) clearQueue();
         }}
       >
         <TrashIcon />
@@ -415,7 +416,7 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
     <NewPlaylistForm
       autoFocus
       submitLabel="저장"
-      disabled={tooMany}
+      disabled={!!queueLoad || tooMany}
       onCancel={() => {
         refocus.current = true;
         setNaming(false);
@@ -436,9 +437,22 @@ const QueueBody = memo(function QueueBody({ active = true, onNavigate, onMenu, e
       <header className={showTitle ? styles.header : `${styles.header} ${styles.compactHeader}`}>
         <div className={styles.heading}>
           {showTitle ? <h2 className={styles.title}>현재 재생목록</h2> : null}
-          <p className={styles.summary}>{summary}</p>
-          {tooMany && <p className={styles.summary} role="status">저장은 최대 {MAX_NEW_PLAYLIST_TRACKS}곡까지 가능</p>}
+          <p className={styles.summary} role="status">
+            {queueLoad ? `${tracks.length.toLocaleString("ko-KR")}곡 · ${queueLoad === "loading" ? "불러오는 중…" : "이어받기 실패"}` : summary}
+          </p>
+          {!queueLoad && tooMany && <p className={styles.summary} role="status">저장은 최대 {MAX_NEW_PLAYLIST_TRACKS}곡까지 가능</p>}
         </div>
+        {queueLoad === "failed" ? (
+          <button
+            type="button"
+            className={`${button.icon} ${button.muted} ${styles.embeddedAction}`}
+            aria-label="나머지 곡 다시 시도"
+            data-tooltip=""
+            onClick={() => retryQueue()}
+          >
+            <RefreshIcon />
+          </button>
+        ) : null}
         {saved ? (
           <p className={styles.saved} role="status">
             <Link ref={focusBack} href={musicHref({ kind: "playlist", id: saved.id })} className={pillLink.link} onClick={onNavigate}>

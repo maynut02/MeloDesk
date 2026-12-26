@@ -10,6 +10,7 @@ import {
   type CSSProperties,
   type PointerEvent,
 } from "react";
+import { RenderBoundary } from "@/components/RenderBoundary";
 import { api } from "@/lib/api";
 import { toggleSidePanel } from "@/lib/settings";
 import { useDockable } from "@/lib/sidePanels";
@@ -19,7 +20,7 @@ import { publishPlaying, useNowPlaying, useQueue } from "./nowPlayingContext";
 import { QueuePanel, type QueuePanelHandle } from "./QueuePanel";
 import { useAlbumColors } from "./useAlbumColors";
 import { usePlaybackClock } from "./usePlaybackClock";
-import { usePlayer } from "./usePlayer";
+import { usePlayer, type Player } from "./usePlayer";
 import { useTrackSkip } from "./useTrackSkip";
 import styles from "./NowPlayingSheet.module.css";
 
@@ -96,12 +97,8 @@ type Drag = {
  * 미니 플레이어는 패널 밖 같은 자리에 따로 둔다. clip-path가 걸린 패널 안에서는 뒤 페이지를 흐리는 backdrop-filter가 페이지를 보지 못한다.
  */
 export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequest, autoplay }: Props) {
-  const rootRef = useRef<HTMLDivElement>(null);
-  const sheetRef = useRef<HTMLDivElement>(null);
-  const fullRef = useRef<HTMLDivElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const miniRef = useRef<HTMLDivElement>(null);
-  const { tracks, index: queueIndex, repeat } = useQueue();
+  const { tracks, index: queueIndex, repeat, queueLoad } = useQueue();
+  const waiting = !!queueLoad && queueIndex === tracks.length - 1;
   const { skip } = useNowPlaying();
   // 곡이 끝나면 현재 재생목록의 다음 곡으로 넘어간다.
   const onEnded = useCallback(() => {
@@ -112,8 +109,8 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
     (tracks[queueIndex]?.videoId === song.videoId ? tracks[queueIndex].durationSec : null) ??
     0;
   const player = usePlayer(song.videoId, {
-    loop: repeat === "one" || (repeat === "all" && tracks.length < 2),
-    onEnded,
+    loop: repeat === "one" || (!waiting && repeat === "all" && tracks.length < 2),
+    onEnded: waiting ? null : onEnded,
     playRequest,
     autoplay,
     fallbackDurationMs: fallbackDurationSec > 0 ? fallbackDurationSec * 1000 : 0,
@@ -121,6 +118,25 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
   // 키보드의 미디어 키(다음·이전 곡)는 재생 엔진이 받아 넘겨준다. 화면의 이전·다음 버튼과 같게 움직인다.
   const { next, previous } = useTrackSkip(player);
   useEffect(() => api.onPlayerKey((key) => (key === "next" ? next() : previous())), [next, previous]);
+  useLayoutEffect(() => publishPlaying(song.videoId, player.playing), [song.videoId, player.playing]);
+  useLayoutEffect(() => () => publishPlaying(null, false), []);
+
+  // 화면만 복구한다. 재생 엔진 구독·미디어 키·재생 위치는 다시 만들지 않는다.
+  return (
+    <RenderBoundary scope="player" onClose={expanded ? onCollapse : undefined}>
+      <SheetView song={song} expanded={expanded} onExpand={onExpand} onCollapse={onCollapse} player={player} />
+    </RenderBoundary>
+  );
+}
+
+type ViewProps = Pick<Props, "song" | "expanded" | "onExpand" | "onCollapse"> & { player: Player };
+
+function SheetView({ song, expanded, onExpand, onCollapse, player }: ViewProps) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const fullRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const miniRef = useRef<HTMLDivElement>(null);
   /**
    * 현재 재생목록.
    * - 재생 화면이 펼쳐진 동안에는 왼쪽 영역에서 모바일 앱처럼 앨범아트·컨트롤러를 위로 밀어 올리고 아래에 서랍(현재 재생목록·관련 항목)을 펼친다.
@@ -159,15 +175,12 @@ export function NowPlayingSheet({ song, expanded, onExpand, onCollapse, playRequ
   const [dragging, setDragging] = useState(false);
   /** 끌기를 끝낸 뒤 이 시각까지 따라오는 클릭(앨범아트 재생/일시정지 등)을 한 번 무시한다. 터치는 놓은 뒤 클릭이 조금 늦게 올 수 있다. */
   const suppressClickUntilRef = useRef(0);
-  const { playing, advancing, clockVersion } = player;
+  const { advancing, clockVersion } = player;
   // 펼친 동안은 재생 화면의 시계만, 접힌 동안은 미니 플레이어의 시계만 켠다(숨은 패널의 가사·진행 막대 리스너를 깨우지 않는다).
   // 끌기 중에는 두 패널이 동시에 보이므로 둘 다 동기화한다.
   const sheetClock = usePlaybackClock(player.readMs, advancing && expanded, clockVersion, expanded || dragging);
   const miniClock = usePlaybackClock(player.readMs, advancing && !expanded, clockVersion, !expanded || dragging);
   const colors = useAlbumColors(song.videoId);
-  // 지금 곡·재생 상태는 외부 스토어에 직접 게시해 재생/일시정지 시 NowPlayingProvider 전체 재렌더를 피한다.
-  useLayoutEffect(() => publishPlaying(song.videoId, playing), [song.videoId, playing]);
-  useLayoutEffect(() => () => publishPlaying(null, false), []);
 
   // 미니 플레이어가 페이지 아래를 가리지 않도록 페이지가 그만큼 아래 여백을 두게 한다(globals.css의 --now-playing-space).
   // 첫 페인트 전에 동기 적용해 시작 시 하단 여백·스크롤 페이드 점프를 막는다.

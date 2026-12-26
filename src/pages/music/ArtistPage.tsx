@@ -169,7 +169,7 @@ function Found({ artist }: { artist: MusicArtist }) {
   const playTopSong = useCallback(
     (index: number) => {
       if (topSongsPlaylistId) {
-        playTracks(songs, index, () => api.playlist(topSongsPlaylistId).then((collection) => collection.tracks));
+        playTracks(songs, index, { kind: "playlist", id: topSongsPlaylistId });
         return;
       }
       playTracks(songs, index);

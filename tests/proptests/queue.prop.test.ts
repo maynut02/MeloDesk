@@ -3,11 +3,13 @@ import { describe, test } from "node:test";
 import {
   askFor,
   EMPTY_QUEUE,
+  mergePlaylist,
   moved,
   QUEUE_STORAGE_KEY,
   readStoredQueue,
   selectNextCrossfadeVideoId,
   storeQueue,
+  switchesOccurrence,
   uniqueTracks,
   UP_NEXT_TRACKS,
   upcomingOf,
@@ -327,6 +329,27 @@ describe("queue.ts property suite (FE-06..FE-10, A4, B54)", () => {
     }
   });
 
+  test("재시작해도 이어받기 대상과 지운 중복 항목을 기억하고 완료 뒤에는 재시도를 남기지 않는다", () => {
+    const env = installMockEnv();
+    try {
+      const tracks = ["A1", "B", "A2", "D"].map((title) => ({
+        videoId: title[0].repeat(11), setVideoId: `id-${title}`, artist: "가수", durationSec: 25, title,
+      }));
+      const initial = tracks.slice(0, 3);
+      const source = { kind: "playlist" as const, id: "PLretry", shuffle: true };
+      storeQueue({ tracks: initial.slice(0, 2), index: 1, suggested: null }, [{ initial, source }]);
+      const restored = readStoredQueue()!;
+      const job = restored.pending![0];
+      assert.deepEqual(job.source, source);
+      const next = mergePlaylist(restored, job.initial, tracks);
+      assert.deepEqual(next.tracks.map((track) => track.title), ["A1", "B", "D"]);
+      storeQueue(next);
+      assert.equal(readStoredQueue()?.pending, undefined);
+    } finally {
+      env.restore();
+    }
+  });
+
   test("이어받기는 삭제한 항목을 되살리지 않고 사용자가 정한 순서 뒤에 새 항목만 붙인다", () => {
     const [a, b, c, d, extra] = ["A1", "B", "C", "A2", "E"].map((title) => ({
       videoId: title[0], title, artist: "", durationSec: null,
@@ -348,6 +371,37 @@ describe("queue.ts property suite (FE-06..FE-10, A4, B54)", () => {
     const before = { tracks: [b, first], index: 0, suggested: null };
     const replaced = withNext(withoutTrack(before, first.videoId, first), second);
     assert.deepEqual(withAppended(replaced, [b, first, second, c], true, before.tracks).tracks, [b, second, c]);
+  });
+
+  test("같은 영상의 항목을 바꾸면 처음부터, 같은 항목의 이동과 메타데이터 교체는 이어서 재생", () => {
+    const a = { videoId: "A", title: "첫째", artist: "", durationSec: null };
+    const queue = withAppended(EMPTY_QUEUE, [a, a], true);
+    assert.ok(switchesOccurrence(queue, { ...queue, index: 1 }));
+    assert.ok(!switchesOccurrence(queue, withMoved(queue, 0, 1)));
+    assert.ok(!switchesOccurrence(queue, withTrackInfo(queue, { ...a, title: "새 제목" })));
+    const first = { ...a, setVideoId: "first" };
+    const second = { ...a, setVideoId: "second" };
+    const saved = withAppended(EMPTY_QUEUE, [first, second], true);
+    assert.ok(switchesOccurrence(saved, withAppended(EMPTY_QUEUE, [second, first], true)));
+    assert.ok(!switchesOccurrence(saved, { tracks: [second, { ...first }], index: 1, suggested: null }));
+  });
+
+  test("이어받기: 서버 재정렬·셔플은 현재 항목을 붙잡고, 편집 후 재시도는 새 곡만 붙인다", () => {
+    const [a, b, c, d, e] = ["A1", "B", "A2", "C", "D"].map((title) => ({
+      videoId: title[0], title, artist: "", durationSec: null, setVideoId: title,
+    }));
+    const queue = { ...withAppended(EMPTY_QUEUE, [a, b, c], true), index: 2 };
+    const result = mergePlaylist(queue, queue.tracks, [d, c, b, a], 2);
+    assert.equal(result.index, 1);
+    assert.equal(result.tracks[1], queue.tracks[2]);
+    const shuffle = mergePlaylist(queue, queue.tracks, [d, c, b, a], 2, true);
+    assert.equal(shuffle.tracks[shuffle.index], queue.tracks[2]);
+    assert.deepEqual(shuffle.tracks.map((track) => track.title).sort(), ["A1", "A2", "B", "C"]);
+    const partial = mergePlaylist(queue, queue.tracks, [a, b, c, d]);
+    const edited = withMoved(withoutTrack(partial, b.videoId, partial.tracks[1]), 2, 0);
+    const retried = mergePlaylist(edited, partial.tracks, [a, b, c, d, e], 2);
+    assert.deepEqual(retried.tracks, [d, a, c, e]);
+    assert.equal(retried.tracks[retried.index], queue.tracks[queue.index]);
   });
 
   test("[FE-08] playlist queue keeps duplicate entries and the selected position", () => {
