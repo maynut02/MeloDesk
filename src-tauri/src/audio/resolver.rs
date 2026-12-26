@@ -2015,10 +2015,17 @@ async fn run_yt_dlp_json(
     #[cfg(test)]
     eprintln!("[fallback] authenticated={} exit={:?} bytes={}", cookie_file.is_some(), output.status.code(), output.stdout.len());
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         #[cfg(test)]
-        eprintln!("[fallback] format={} sign-in={} challenge={} encode={}", stderr.contains("format is not available"),
-            stderr.contains("Sign in"), stderr.contains("challenge"), stderr.contains("UnicodeEncodeError"));
+        {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!(
+                "[fallback] format={} sign-in={} challenge={} encode={}",
+                stderr.contains("format is not available"),
+                stderr.contains("Sign in"),
+                stderr.contains("challenge"),
+                stderr.contains("UnicodeEncodeError")
+            );
+        }
         log::debug!("yt-dlp exited with {}", output.status);
         return Err(ResolveError::Unavailable(ERR_UNAVAILABLE.to_string()));
     }

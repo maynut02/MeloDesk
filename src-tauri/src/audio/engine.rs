@@ -1158,6 +1158,15 @@ impl EngineInner {
             if st.player.video_id.is_none() {
                 return;
             }
+            // A stop from SMTC/AirPlay cancels a pending playlist continuation even after EOF.
+            if st.player.status == PlayerStatus::Ended {
+                st.player.status = PlayerStatus::Paused;
+                st.player.position_ms = 0;
+                st.start_ms = 0;
+                st.player.at = now_unix_ms();
+                paused_now = true;
+                return;
+            }
             if matches!(
                 st.player.status,
                 PlayerStatus::Loading | PlayerStatus::Playing | PlayerStatus::Buffering
@@ -6801,6 +6810,25 @@ mod tests {
             max_delta < 0.005,
             "expected ultra-smooth switch across +0.6 -> 0.0 -> -0.6 (max_delta < 0.005), got {max_delta:.6}"
         );
+    }
+
+    #[test]
+    fn pause_after_end_cancels_deferred_advance_and_rewinds() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (engine, emitted) = test_engine_with_state(rt.handle());
+        engine.load("abcdefghijk".to_string(), false);
+        {
+            let mut guard = engine.inner.state.lock().unwrap();
+            guard.player.status = PlayerStatus::Ended;
+            guard.player.position_ms = 12_000;
+            guard.start_ms = 7_000;
+        }
+        engine.pause();
+        let log = emitted.lock().unwrap();
+        let paused = log.last().unwrap();
+        assert_eq!(paused.status, PlayerStatus::Paused);
+        assert_eq!(paused.position_ms, 0);
+        assert_eq!(engine.inner.state.lock().unwrap().start_ms, 0);
     }
 
     #[test]
