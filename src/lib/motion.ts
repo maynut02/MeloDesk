@@ -15,6 +15,16 @@ export function prefersReducedMotion(): boolean {
   return reducedMotionQuery?.matches ?? false;
 }
 
+function subscribeReducedMotion(callback: () => void): () => void {
+  reducedMotionQuery?.addEventListener("change", callback);
+  return () => reducedMotionQuery?.removeEventListener("change", callback);
+}
+
+/** CSS와 함께 바뀌어야 하는 키보드·말풍선 동작에 쓴다. */
+export function useReducedMotion(): boolean {
+  return useSyncExternalStore(subscribeReducedMotion, prefersReducedMotion, prefersReducedMotion);
+}
+
 function subscribeCoarsePointer(callback: () => void): () => void {
   if (!coarsePointerQuery) return () => {};
   coarsePointerQuery.addEventListener("change", callback);

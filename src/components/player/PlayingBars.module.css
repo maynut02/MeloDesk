@@ -23,8 +23,7 @@
 /*
  * 굵기와 간격은 4px로 둔다. 화면 배율이 125%·150%·175%여도 기기 픽셀로 정수(5·6·7)가 되어 세 막대가 픽셀 격자의 같은 자리에
  * 놓이고 똑같이 그려진다(3px이면 3.75·4.5가 되어 막대마다 굵기가 달라 보인다).
- * 연속 ease-in-out GPU 합성기 애니메이션(steps 없음)으로 화면 주사율(120Hz·144Hz·240Hz 등)에 맞춰 부드럽게 보간된다.
- * 기본값은 paused라 일시정지나 움직임 줄이기 설정에서 고른 높이로 서 있다.
+ * 막대가 내려간 비율(0은 전체 높이, 1은 점)로 재생과 일시정지를 구분한다. 정지 화면에는 애니메이션을 남기지 않는다.
  */
 .bar {
   position: relative;
@@ -40,46 +39,55 @@
   inset: 0;
   border-radius: 2px 2px 0 0;
   background-color: var(--fg);
-  animation: wave var(--wave-dur, 833ms) ease-in-out var(--wave-delay, -208ms) infinite alternate paused;
+  transform: translateY(calc((100% - 4px) * var(--paused-drop)));
+}
+
+.bars[data-playing] .bar::after {
+  transform: translateY(calc((100% - 4px) * var(--playing-drop)));
 }
 
 .bar:nth-child(1) {
-  --wave-dur: 833ms;
+  --paused-drop: 0.87;
+  --playing-drop: 0.32;
+  --wave-dur: 1666ms;
   --wave-delay: -208ms;
 }
 
 .bar:nth-child(2) {
-  --wave-dur: 667ms;
+  --paused-drop: 0.39;
+  --playing-drop: 0;
+  --wave-dur: 1334ms;
   --wave-delay: -375ms;
 }
 
 .bar:nth-child(3) {
-  --wave-dur: 1000ms;
+  --paused-drop: 0.71;
+  --playing-drop: 0.48;
+  --wave-dur: 2000ms;
   --wave-delay: -375ms;
 }
 
-/* 높이는 점(4px = 너비와 동일)에서 100%까지 고정 반원 곡률을 유지하며 연속으로 오간다. */
+/* 마지막 파동은 재생 높이로 자연스럽게 수렴한다. */
 @keyframes wave {
-  from {
+  0%,
+  64% {
     transform: translateY(calc(100% - 4px));
   }
 
-  to {
+  32%,
+  86% {
     transform: translateY(0);
   }
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .bars[data-playing] .bar::after {
-    animation-play-state: running;
-    will-change: transform;
+    animation: wave var(--wave-dur) ease-in-out var(--wave-delay);
   }
 
-  /* 숨겨진 창(최소화·트레이), 펼친 재생 화면 아래(PageLayer inert), 닫힌 패널(hidden)에서는 합성기 틱을 완전히 멈춘다. */
   :root[data-doc-hidden] .bars[data-playing] .bar::after,
   :is([inert], [hidden]) .bars[data-playing] .bar::after {
-    animation-play-state: paused;
-    will-change: auto;
+    animation: none;
   }
 }
 

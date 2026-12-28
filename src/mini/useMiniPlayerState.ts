@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { api } from "@/lib/api";
 import { MINI_LYRICS_VERSION_KEY } from "@/lib/lyricsPresence";
 import { prefersReducedMotion } from "@/lib/motion";
@@ -13,11 +15,11 @@ import {
   SEEK_SETTLE_MS,
   sendPlayerCommand as send,
   settleIncomingPosition,
-  soundStore,
   useSoundPersistence,
   type PendingSeek,
+  type SoundPref,
 } from "@/lib/playerStores";
-import { QUEUE_STORAGE_KEY, readStoredQueue, upcomingOf, type Queue } from "@/lib/queue";
+import { readStoredQueue, upcomingOf, type Queue } from "@/lib/queue";
 import type { LyricLine, Track } from "@/lib/song";
 import { showToast } from "@/lib/toast";
 import type { Player } from "@/components/player/usePlayer";
@@ -78,41 +80,8 @@ function sameQueue(a: Queue | null, b: Queue | null): boolean {
   );
 }
 
-function readRawQueue(): string | null {
-  try {
-    return localStorage.getItem(QUEUE_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-type InitialBootstrap = {
-  queue: Queue | null;
-  rawQueue: string | null;
-  view: View;
-  initialPosMs: number;
-};
-
-function readInitialBootstrap(): InitialBootstrap {
-  const rawQueue = readRawQueue();
-  const queue = readStoredQueue();
-  const sound = soundStore.read();
-  const initialTrack = queue ? (queue.tracks[queue.index] ?? null) : null;
-  const savedPos = positionStore.read();
-  const matchedPos = savedPos && initialTrack && savedPos.videoId === initialTrack.videoId ? savedPos : null;
-  const durationMs =
-    matchedPos && matchedPos.durationMs > 0 ? matchedPos.durationMs : (initialTrack?.durationSec ?? 0) * 1000;
-  return {
-    queue,
-    rawQueue,
-    view: {
-      ...viewOf(IDLE_PLAYER),
-      videoId: initialTrack?.videoId ?? null,
-      durationMs,
-      ...sound,
-    },
-    initialPosMs: matchedPos ? matchedPos.positionMs : 0,
-  };
+function saveMiniSound(sound: SoundPref) {
+  send(invoke("mini_sound", { sound }));
 }
 
 export type MiniPlayerController = {
@@ -135,33 +104,23 @@ export type MiniPlayerController = {
 
 /**
  * 투명 미니 플레이어 창 전용 상태 훅.
- * - Rust 오디오 엔진(`player:changed`)을 직접 구독해 메인 창이 숨김·절전(TrySuspend) 상태여도 120Hz+ GPU 진행 막대와 실시간 가사를 유지한다.
- * - 전체 재생목록·자동 재생 예정 곡은 같은 origin의 `localStorage`(`lyrics-player:queue`)와 `songs:get`(SQLite 가사)에서 즉시 동기화한다.
- * - 곡 넘김·특정 곡 선택은 `player:triggerKey`·`player:jumpTo`를 통해 메인 창 큐 로직에 위임한다.
+ * - Rust 오디오 엔진(`player:changed`)을 직접 구독해 메인 창이 숨김·절전(TrySuspend) 상태여도 진행 막대와 실시간 가사를 유지한다.
+ * - 미니와 목록은 메인과 프로필이 다르다. 큐는 전환 때 한 번 읽고 변경분은 Rust에서 받는다.
  */
 export function useMiniPlayerState(kind: "player" | "queue"): MiniPlayerController {
-  const [bootstrap] = useState(readInitialBootstrap);
-  const [queue, setQueue] = useState<Queue | null>(bootstrap.queue);
+  const [queue, setQueue] = useState<Queue | null>(() => isTauri() ? null : readStoredQueue());
   const [song, setSong] = useState<MiniSong | null>(null);
-  const [view, setView] = useState<View>(bootstrap.view);
-
-  const stateRef = useRef<PlayerState>({
-    ...IDLE_PLAYER,
-    videoId: bootstrap.view.videoId,
-    positionMs: bootstrap.initialPosMs,
-    durationMs: bootstrap.view.durationMs,
-    volume: bootstrap.view.volume,
-    muted: bootstrap.view.muted,
-  });
-  const lastQueueRawRef = useRef<string | null>(bootstrap.rawQueue);
-  const queueRef = useRef<Queue | null>(bootstrap.queue);
+  const [view, setView] = useState<View>(() => viewOf(IDLE_PLAYER));
+  const stateRef = useRef<PlayerState>(IDLE_PLAYER);
+  const queueRef = useRef<Queue | null>(queue);
+  const pendingQueue = useRef<Promise<Queue | null> | null>(null);
   const songRef = useRef<MiniSong | null>(null);
   const songWatcherRef = useRef<MiniSongWatcher | null>(null);
   const pendingLoginRef = useRef<string | null>(null);
-  const anchorRef = useRef({ posMs: bootstrap.initialPosMs, perfMs: 0 });
-  const syncAnchorRef = useRef({ posMs: bootstrap.initialPosMs, perfMs: 0 });
+  const anchorRef = useRef({ posMs: 0, perfMs: 0 });
+  const syncAnchorRef = useRef({ posMs: 0, perfMs: 0 });
   const pendingSeekRef = useRef<PendingSeek | null>(null);
-  const { soundPrefRef, viewSoundRef, flushSoundSave, commitSoundPref } = useSoundPersistence(bootstrap.view);
+  const { viewSoundRef, flushSoundSave, commitSoundPref } = useSoundPersistence(view, saveMiniSound);
   const airplayActiveRef = useRef(false);
   const [clockVersion, setClockVersion] = useState(0);
   const bumpClock = useCallback(() => setClockVersion((v) => v + 1), []);
@@ -177,14 +136,35 @@ export function useMiniPlayerState(kind: "player" | "queue"): MiniPlayerControll
     };
   }, [flushSoundSave]);
 
-  const syncQueueFromStorage = useCallback((rawOverride?: string | null) => {
-    const raw = rawOverride !== undefined ? rawOverride : readRawQueue();
-    if (raw === lastQueueRawRef.current) return;
-    lastQueueRawRef.current = raw;
-    const next = readStoredQueue();
+  const applyQueue = useCallback((next: Queue | null) => {
+    pendingQueue.current = null;
     queueRef.current = next;
     setQueue((prev) => (sameQueue(prev, next) ? prev : next));
   }, []);
+
+  const refreshQueue = useCallback(() => {
+    if (!isTauri()) return;
+    // A newer push or a new session wins over a late snapshot.
+    const request = invoke<Queue | null>("mini_tracks");
+    pendingQueue.current = request;
+    void request.then((tracks) => {
+      if (pendingQueue.current === request) applyQueue(tracks);
+    });
+  }, [applyQueue]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const listening = listen<Queue | null>("mini:tracks", ({ payload }) => {
+      if (active) applyQueue(payload);
+    });
+    void listening.then(() => { if (active) refreshQueue(); });
+    return () => {
+      active = false;
+      pendingQueue.current = null;
+      void listening.then((stop) => stop());
+    };
+  }, [applyQueue, refreshQueue]);
 
   const receive = useCallback(
     (incoming: PlayerState) => {
@@ -252,9 +232,8 @@ export function useMiniPlayerState(kind: "player" | "queue"): MiniPlayerControll
         const next = viewOf(normalized);
         return sameView(current, next) ? current : next;
       });
-      if (trackChanged) syncQueueFromStorage();
     },
-    [bumpClock, syncQueueFromStorage, viewSoundRef],
+    [bumpClock, viewSoundRef],
   );
 
   useEffect(() => {
@@ -281,18 +260,12 @@ export function useMiniPlayerState(kind: "player" | "queue"): MiniPlayerControll
     );
 
     const onStorage = (event: StorageEvent) => {
-      if (event.key === QUEUE_STORAGE_KEY) {
-        syncQueueFromStorage(event.newValue);
-      } else if (event.key === MINI_LYRICS_VERSION_KEY) {
-        if (kind === "player" && !document.hidden) void songWatcherRef.current?.refresh();
-      } else if (event.key === null) {
-        syncQueueFromStorage();
+      if (event.key === MINI_LYRICS_VERSION_KEY && kind === "player" && !document.hidden) {
+        void songWatcherRef.current?.refresh();
       }
     };
     const onVisibilityChange = () => {
-      if (document.hidden) return;
-      syncQueueFromStorage();
-      void songWatcherRef.current?.refresh();
+      if (!document.hidden) void songWatcherRef.current?.refresh();
     };
     window.addEventListener("storage", onStorage);
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -303,7 +276,7 @@ export function useMiniPlayerState(kind: "player" | "queue"): MiniPlayerControll
       window.removeEventListener("storage", onStorage);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [kind, receive, syncQueueFromStorage]);
+  }, [kind, receive]);
 
   useEffect(() => {
     if (kind === "player") return listenForQueueLogin(() => stateRef.current);
@@ -415,11 +388,11 @@ export function useMiniPlayerState(kind: "player" | "queue"): MiniPlayerControll
     const next = !viewSoundRef.current.muted;
     viewSoundRef.current = { volume: viewSoundRef.current.volume, muted: next };
     if (!airplayActiveRef.current) {
-      commitSoundPref({ volume: soundPrefRef.current.volume, muted: next }, true);
+      commitSoundPref({ volume: viewSoundRef.current.volume, muted: next }, true);
     }
     setView((current) => (current.muted === next ? current : { ...current, muted: next }));
     send(api.setMuted(next));
-  }, [commitSoundPref, soundPrefRef, viewSoundRef]);
+  }, [commitSoundPref, viewSoundRef]);
 
   const previous = useCallback(() => {
     send(api.triggerPlayerKey("previous"));
@@ -446,10 +419,10 @@ export function useMiniPlayerState(kind: "player" | "queue"): MiniPlayerControll
   }, [flushSoundSave]);
 
   const refresh = useCallback(() => {
-    syncQueueFromStorage();
-    void songWatcherRef.current?.refresh();
+    refreshQueue();
+    void songWatcherRef.current?.refresh(true);
     api.playerState().then(receive, () => {});
-  }, [receive, syncQueueFromStorage]);
+  }, [receive, refreshQueue]);
 
   const clearFlash = useCallback(() => {}, []);
 

@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FocusEvent,
@@ -416,38 +417,30 @@ export const MiniNowLine = memo(function MiniNowLine({
   error,
   lines,
   clock,
+  reveal,
 }: {
+  reveal: "self" | "expand";
   title: string;
   artist: string;
   error: PlaybackError | null;
   lines: readonly LyricLine[];
   clock: Clock;
 }) {
-  const lyric = useCurrentLyric(lines, clock);
+  const lyric = useCurrentLyric(error ? null : lines, clock);
+  const singing = lyric !== null;
+  const label = useMemo(() => singing ? `${title} - ${artist}` : title, [singing, title, artist]);
+  const message = error && error !== "account" ? playbackMessages[error] : null;
 
-  if (error || lyric === null) {
-    return (
-      <span className={styles.text}>
-        <span key="title" className={styles.primary}>
-          <MarqueeText text={title} singleLine />
-        </span>
-        {error && error !== "account" ? (
-          <span role="alert" className={styles.secondary}>{playbackMessages[error]}</span>
-        ) : (
-          <span className={styles.secondary}>{artist}</span>
-        )}
-      </span>
-    );
-  }
+  // 시계처럼 같은 자리에서 글자만 바꾼다. 간주에도 제목은 같은 노드에 두어 키보드 초점을 보존한다.
   return (
     <span className={styles.text}>
-      {/* 줄이 바뀔 때마다 새로 그려 떠오르며 나타난다. */}
-      <span key={lyric.index} className={`${styles.primary} ${styles.lyric}`}>
-        {lyric.text}
+      {singing && <span className={styles.primary}>{lyric}</span>}
+      <span className={singing ? styles.secondary : styles.primary}>
+        <MarqueeText text={label} singleLine reveal={reveal} />
       </span>
-      <span className={styles.secondary}>
-        <MarqueeText text={`${title} - ${artist}`} singleLine />
-      </span>
+      {!singing && (
+        <span role={message ? "alert" : undefined} className={styles.secondary}>{message ?? artist}</span>
+      )}
     </span>
   );
 });
@@ -557,7 +550,7 @@ function areProgressPropsEqual(prev: MiniPillProgressProps, next: MiniPillProgre
 }
 
 /**
- * 진행 표시와 모핑 재생바/볼륨바(순수 GPU WAAPI scaleX 0Hz + 1Hz 접근성 시각 + 120Hz+ DOM ref 말풍선).
+ * 진행 표시와 모핑 재생바/볼륨바(물리 픽셀 경계 + 1Hz 접근성 시각 + 120Hz+ DOM ref 말풍선).
  */
 export const MiniPillProgress = memo(function MiniPillProgress({
   progressRef,
@@ -630,10 +623,14 @@ export const MiniPillProgress = memo(function MiniPillProgress({
     setSeekTail(true);
   }, []);
 
-  // 알약 바탕 채움은 순수 GPU 합성기 WAAPI(scaleX, 120fps·144fps+, JS 0Hz)로 흐른다.
-  useProgressBarAnimation(fillBarRef, clock, { active: enabled && advancing, durationMs, scrubbing });
-  // 알약 위로 솟는 재생바(.seekFill)는 실제로 재생바 모드로 보일 때만 GPU 애니메이션을 켠다.
-  useProgressBarAnimation(seekFillRef, clock, { active: seekActive && advancing, durationMs, scrubbing });
+  // 알약과 솟아오르는 재생바는 같은 시각과 비율을 쓴다. 모핑 중에도 예약은 하나만 유지한다.
+  useProgressBarAnimation(fillBarRef, clock, {
+    active: enabled && advancing,
+    durationMs,
+    scrubbing,
+    trackRef: progressRef,
+    mirrorRef: seekActive ? seekFillRef : undefined,
+  });
 
   const writeValueText = useCallback((sec: number, durMs: number) => {
     inputRef.current?.setAttribute("aria-valuetext", `${formatTime(sec * 1000)} / ${formatTime(durMs)}`);

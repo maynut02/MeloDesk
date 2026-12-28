@@ -5,6 +5,7 @@ use crate::ai_translate::{
 };
 use crate::audio::eq::{clamp_eq_band_db, EQ_BAND_COUNT};
 use crate::audio::{AirPlayState, NativeAudioEngine, MAX_AIRPLAY_LATENCY_MS, MIN_AIRPLAY_LATENCY_MS};
+use crate::background::{self, Transport};
 use crate::cache::LookupCache;
 use crate::db::Database;
 use crate::error::{
@@ -47,7 +48,7 @@ use crate::window_mode::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 const MAX_SEARCH_LIMIT: usize = 40;
 const MAX_LYRIC_SONGS: usize = 200;
@@ -57,6 +58,7 @@ const MAX_SEED_LYRIC_LINES: usize = 2_000;
 const MAX_NEW_PLAYLIST_TRACKS: usize = 500;
 
 pub struct AppState {
+    pub(crate) background: background::Background,
     pub db: Arc<Database>,
     pub(crate) lyrics_backup: crate::lyrics_restore::Pending,
     pub cache: Arc<LookupCache>,
@@ -1119,17 +1121,13 @@ async fn dispatch(
                 Some("previous") => PlayerKey::Previous,
                 _ => return Err(AppError::user(BAD_REQUEST)),
             };
-            state.suspend.deliver_to_main(app, move |h| {
-                let _ = h.emit_to("main", "player:key", key);
-            });
+            background::dispatch(app, Transport::Key(key));
             Ok(IpcData::Null)
         }
         "player:jumpTo" => {
             let vid = read_video_id(arg(args, 0))?;
             let index = arg(args, 1).as_u64();
-            state.suspend.deliver_to_main(app, move |h| {
-                let _ = h.emit_to("main", "player:jumpTo", serde_json::json!({ "videoId": vid, "index": index }));
-            });
+            background::dispatch(app, Transport::Jump { video_id: vid, index });
             Ok(IpcData::Null)
         }
         "airplay:state" => Ok(IpcData::AirPlayState(Box::new(state.player.airplay_state()))),
@@ -1306,12 +1304,18 @@ async fn dispatch(
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct TrayStatus {
+    playing: bool,
+    track: Option<Track>,
+}
+
 #[tauri::command]
-pub fn tray_playing(window: WebviewWindow, state: State<'_, AppState>) -> bool {
-    if !is_tray_window_label(window.label()) {
-        return false;
-    }
-    state.player.state().status.is_playing()
+pub(crate) fn tray_status(window: WebviewWindow, state: State<'_, AppState>) -> Option<TrayStatus> {
+    is_tray_window_label(window.label()).then(|| TrayStatus {
+        playing: state.player.state().status.is_playing(),
+        track: state.background.track(),
+    })
 }
 
 #[tauri::command]

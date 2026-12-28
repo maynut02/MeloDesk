@@ -35,11 +35,15 @@
   contain: layout style;
 }
 
+/* 글꼴이 섞이거나 아티스트가 비어도 줄 높이는 고정하고, 가사 변경은 한 줄 안에 가둔다. */
 .primary,
 .secondary {
+  height: 1lh;
   overflow: hidden;
+  line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
+  contain: strict;
 }
 
 .primary {
@@ -50,18 +54,6 @@
 .secondary {
   color: var(--fg-muted);
   font-size: var(--text-meta);
-}
-
-/* 가사 줄이 바뀌면 살짝 떠오르며 나타난다. */
-.lyric {
-  animation: lyric-in var(--dur-lg) var(--ease-out) both;
-}
-
-@keyframes lyric-in {
-  from {
-    opacity: 0;
-    transform: translateY(0.3em);
-  }
 }
 
 /* 알약 안쪽 높이를 다 채운다. 음량 버튼의 호버 다리(.volumeWrap::before)가 알약 윗변까지 빈틈없이 이어진다. */
@@ -565,9 +557,5 @@
   .volFill,
   .volGhost {
     transition: none;
-  }
-
-  .lyric {
-    animation: none;
   }
 }

@@ -129,13 +129,15 @@ R_outer = R_inner + padding
 
 ---
 
-## 5. 0Hz 적응형 재생 시계 & GPU 성능 예산
+## 5. 적응형 재생 시계와 GPU 성능 예산
 
-- **0Hz 재생 시계 (`src/components/player/usePlaybackClock.ts`)**:
-  - 진행 막대는 단일 WAAPI `scaleX` 애니메이션으로 GPU 합성기에 위임하여 평소 **JS 0Hz**를 유지합니다.
-  - 시간 텍스트는 정수 초 경계에만 깨어나는 `subscribeSecond`(1Hz), 싱크 가사는 다음 줄 경계에만 깨어나는 `subscribeCue`, 프레임 단위 보간이 꼭 필요할 때만 `subscribeFrame`(활성 구독자 0명이면 rAF 즉시 정지)을 사용합니다.
+- **[재생 시계](../../src/components/player/usePlaybackClock.ts)**: 진행 막대가 다음 물리 픽셀로 넘어가는 순간, 정수 초(`subscribeSecond`), 다음 가사 줄(`subscribeCue`) 중 가장 이른 시각만 예약합니다. 가려진 패널이나 숨긴 창에서는 예약을 멈춥니다.
+  - 짧은 곡에서 갱신이 촘촘하거나 간주처럼 매 프레임 보간이 필요한 동안만 `requestAnimationFrame`을 공유합니다. 직접 끌 때는 포인터가 막대를 제어하고, 탐색·창 복귀 시에는 현재 시각으로 즉시 맞춥니다.
+- **재생 상태와 제목**: [재생 표시](../../src/components/player/PlayingBars.tsx)와 [표지색 배경](../../src/components/player/Backdrop.tsx)은 시작 효과가 끝나면 멈춥니다. 막대 높이로 재생·일시정지를 구분하고, 미니 가사는 줄이 바뀌면 바로 교체합니다.
+  - [긴 제목](../../src/components/MarqueeText.tsx)은 플레이어에서 호버·키보드 초점 시 한 번만 흘립니다. 모션 감소 시에는 줄바꿈을 허용하고, 한 줄로 고정된 미니 창에서는 제목에 초점을 두고 좌우 방향키·Home·End로 읽습니다.
+  - 마키는 대기 중 오른쪽 끝만, 흐르는 동안 양쪽 끝을 `12px`씩 흐립니다. 이동을 시작하거나 첫 글자로 돌아올 때 왼쪽 페이드를 글자 이동 속도에 맞춰 열고 닫습니다.
 - **비유전 `@property`**: 매 프레임 바뀌는 애니메이션 변수(`--fold`, `--sheet-fold`, `--grow` 등)는 반드시 `inherits: false`로 등록해 하위 수백 개 노드의 스타일 재계산을 차단합니다.
-- **비활성 시 애니메이션 정지**: `:root[data-doc-hidden]`, `:is([inert], [hidden])`, 또는 일시정지 상태에서는 모든 연속 애니메이션(스피너, 배경 블롭, 재생 막대, 간주 호흡, 마키)을 `animation-play-state: paused`로 정지합니다.
+- **비활성 시 애니메이션 정지**: `:root[data-doc-hidden]`, `:is([inert], [hidden])`에서는 스피너·간주 호흡·마키 등 연속 애니메이션을 멈춥니다. 일시정지한 상태에서도 긴 제목은 요청하면 읽을 수 있어야 합니다.
 - **합성기 전용 속성 원칙**:
   - `transition: all` **금지**.
   - 고빈도 인터랙션에서 `width`·`height`·`top`·`left`·`right`·`bottom`·`margin`·`padding` 전환을 피하고 `transform`·`translate`·`opacity`·`clip-path`를 사용합니다.
@@ -240,7 +242,7 @@ R_outer = R_inner + padding
 ## 10. UI 변경 전 검증 체크리스트
 
 - [ ] **재사용**: 새 색·크기·모션 값보다 기존 토큰과 컴포넌트를 먼저 확인합니다. `--panel-pad` 변경 시 `PANEL_PAD_REM`, 줄 높이 변경 시 `TrackList`의 `estimateRowStride`와 `SkeletonRows`도 대조합니다.
-- [ ] **상태**: 해당하는 기본·호버·키보드 초점·눌림·선택·비활성, 로딩·빈 결과·오류·긴 제목을 확인합니다. 탭 순서, 방향키, Escape 한 번에 한 층 닫기와 포커스 복귀도 확인합니다.
+- [ ] **상태**: 해당하는 기본·호버·키보드 초점·눌림·선택·비활성, 로딩·빈 결과·오류를 확인합니다. 긴 제목은 이동 중 양끝 페이드와 복귀 후 첫 글자를 확인합니다. 탭 순서, 방향키, Escape 한 번에 한 층 닫기와 포커스 복귀도 확인합니다.
 - [ ] **환경**: Edge DevTools에서 `forced-colors: active`, `prefers-contrast: more`, `prefers-reduced-motion: reduce`, `prefers-reduced-transparency: reduce`를 각각 확인합니다. 스크럽·재정렬은 포인터 취소도 확인합니다.
 - [ ] **크기**: `480×600`·`480×860` 좁은 창, `1216×800` 우측 큐만 고정한 창, 125%·150% 배율에서 잘림·줄 간격·토스트와 미니 플레이어 위치를 확인합니다.
 - [ ] **실행**: `npm run lint`, `npm run build`(타입 검사 포함). 공용 스타일은 `npm run design`으로 갱신한 [index.html](index.html)에서 비교하고, 실제 창 동작·재생·도킹은 `npm run tauri:dev`에서 확인합니다. 시각 가이드는 네이티브 앱 테스트를 대신하지 않습니다.

@@ -44,10 +44,11 @@ export const ArtistLine = memo(function ArtistLine({
   names,
   ids,
   fallback = "",
-}: LinksProps & { /** 이름이 없을 때 대신 보일 글자 */ fallback?: string }) {
-  if (names.length === 0) return <MarqueeText text={fallback} />;
+  reveal,
+}: LinksProps & { /** 이름이 없을 때 대신 보일 글자 */ fallback?: string; reveal?: "self" }) {
+  if (names.length === 0) return <MarqueeText text={fallback} reveal={reveal} />;
   return (
-    <MarqueeText text={names.join(", ")} copy={<ArtistLinks names={names} ids={ids} skipTab />}>
+    <MarqueeText text={names.join(", ")} reveal={reveal} copy={<ArtistLinks names={names} ids={ids} skipTab />}>
       <ArtistLinks names={names} ids={ids} />
     </MarqueeText>
   );

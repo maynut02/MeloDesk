@@ -1,12 +1,15 @@
-import { StrictMode, useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { StrictMode, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "pretendard/dist/web/variable/pretendardvariable.css";
 import "@/globals.css";
 import button from "@/components/Button.module.css";
 import * as icons from "@/components/icons";
 import { IconSwap } from "@/components/IconSwap";
+import { MarqueeText } from "@/components/MarqueeText";
 import { Cover } from "@/components/music/Cover";
 import { Backdrop } from "@/components/player/Backdrop";
+import { PlayingBars } from "@/components/player/PlayingBars";
+import { usePlaybackClock, useProgressBarAnimation } from "@/components/player/usePlaybackClock";
 import { SegmentedTabs } from "@/components/SegmentedTabs";
 import { ToastLayer } from "@/components/Toast";
 import { TooltipLayer } from "@/components/Tooltip";
@@ -201,6 +204,42 @@ function Components({ index, select }: { index: number; select: (index: number) 
   );
 }
 
+const previewMs = 30_000;
+
+function PlaybackMotion() {
+  const [start, setStart] = useState<number | null>(null);
+  const fill = useRef<HTMLSpanElement>(null);
+  const playing = start !== null;
+  const readMs = useCallback(() => start === null ? 0 : performance.now() - start, [start]);
+  const clock = usePlaybackClock(readMs, playing, start ?? 0);
+  useProgressBarAnimation(fill, clock, { active: playing, durationMs: previewMs, scrubbing: false });
+  useEffect(() => {
+    if (!playing) return;
+    return clock.subscribeCue(ms => ms < previewMs ? previewMs : null, ms => {
+      if (ms >= previewMs) setStart(null);
+    });
+  }, [clock, playing]);
+
+  return (
+    <>
+      <div className={styles.playback}>
+        <span className={styles.thumb}>
+          <Cover src={blueHour} className={styles.thumb} />
+          <PlayingBars playing={playing} />
+        </span>
+        <div>
+          <MarqueeText text="Blue Hour — 해가 지고 첫 별이 뜰 때까지, 바닷가의 저녁 산책 (라이브 버전)" reveal="self" singleLine />
+          <div className={styles.rail}><span ref={fill} /></div>
+        </div>
+        <button type="button" className={button.pill} onClick={() => setStart(playing ? null : performance.now())}>
+          {playing ? "멈추기" : "동작 보기"}
+        </button>
+      </div>
+      <p>재생 표시는 시작할 때만 움직입니다. 제목에 포인터를 올리거나 키보드로 초점을 옮겨 보세요. 글자가 흐르는 동안에만 왼쪽 끝도 흐려집니다.</p>
+    </>
+  );
+}
+
 function Measurements() {
   const [moved, setMoved] = useState(false);
   return (
@@ -230,6 +269,7 @@ function Measurements() {
             </Token>
           ))}
         </div>
+        <PlaybackMotion />
       </section>
     </div>
   );

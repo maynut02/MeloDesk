@@ -1,5 +1,6 @@
 use crate::audio::NativeAudioEngine;
-use crate::models::PlayerKey;
+use crate::background::{dispatch, Transport};
+use crate::models::{PlayerKey, Track};
 use crate::suspend::SuspendController;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,8 +22,9 @@ const EDGE_GAP: f64 = 8.0;
 const MAX_SIZE: f64 = 800.0;
 const DEFAULT_WIDTH: f64 = 304.0;
 const DEFAULT_HEIGHT: f64 = 290.0;
+#[cfg(not(windows))]
 const PREWARM_DELAY: Duration = Duration::from_millis(1600);
-const TRAY_SUSPEND_DELAY: Duration = Duration::from_secs(5);
+const TRAY_IDLE_GRACE: Duration = Duration::from_secs(8);
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(35);
 const OPEN_FALLBACK_DELAY: Duration = Duration::from_millis(80);
 
@@ -54,11 +56,19 @@ struct PopupSize {
     height: f64,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TrayOpenPayload {
     seq: u64,
     playing: bool,
+    track: Option<Track>,
+}
+
+impl TrayOpenPayload {
+    fn new(app: &AppHandle, seq: u64, playing: bool) -> Self {
+        let track = app.state::<crate::ipc::AppState>().background.track();
+        Self { seq, playing, track }
+    }
 }
 
 struct TrayWindowSlot {
@@ -67,29 +77,28 @@ struct TrayWindowSlot {
     warmed: bool,
     last_size: PopupSize,
     recreate_counter: u64,
+    idle_gen: u64,
 }
 
-/// Manages a **single persistent, reusable** pre-warmed tray popup WebView2 (`tray-menu`).
-///
-/// Lifecycle:
-/// - Pre-warmed lazily ~1.6s after startup on a background task (zero startup speed impact),
-///   or fallback-created immediately if the user right-clicks before pre-warm finishes.
-/// - Once loaded & sized (`tray_show`), stays hidden with `SetIsVisible(false)`,
-///   `SetMemoryUsageTargetLevel(LOW)`, and cancellable `TrySuspend()` after 5s idle (~1–2 MB RAM, 0% CPU).
-/// - On right-click: cancels suspend, resumes WebView2, emits `tray:open` (carrying live `playing`),
-///   syncs `localStorage` track & exact size in React without stale-track flash, and reveals in <100 ms.
-/// - On blur / Esc / `open`: hides & schedules 5s suspend instead of destroying.
-/// - Only destroyed on app shutdown (`destroy()`) or recreated automatically if `ProcessFailed` crashes it.
+impl TrayWindowSlot {
+    fn take(&mut self) -> Option<String> {
+        self.idle_gen = self.idle_gen.wrapping_add(1);
+        self.building = false;
+        self.warmed = false;
+        self.label.take()
+    }
+}
+
 type PlayingProvider = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// One popup, built on tray approach on Windows. A short idle grace keeps repeat
+/// clicks warm; the next build gets a fresh label so late callbacks cannot take it down.
 #[derive(Clone)]
 pub struct TrayController {
     anchor: Arc<Mutex<ScreenAnchor>>,
     open_seq: Arc<AtomicU64>,
-    suspend_gen: Arc<AtomicU64>,
     want_open: Arc<AtomicBool>,
     shown: Arc<AtomicBool>,
-    is_suspended: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
     slot: Arc<Mutex<TrayWindowSlot>>,
     last_playing: Arc<AtomicBool>,
@@ -107,10 +116,8 @@ impl TrayController {
         Self {
             anchor: Arc::new(Mutex::new(ScreenAnchor { x: 0.0, y: 0.0 })),
             open_seq: Arc::new(AtomicU64::new(0)),
-            suspend_gen: Arc::new(AtomicU64::new(0)),
             want_open: Arc::new(AtomicBool::new(false)),
             shown: Arc::new(AtomicBool::new(false)),
-            is_suspended: Arc::new(AtomicBool::new(false)),
             quitting: Arc::new(AtomicBool::new(false)),
             slot: Arc::new(Mutex::new(TrayWindowSlot {
                 label: None,
@@ -121,6 +128,7 @@ impl TrayController {
                     height: DEFAULT_HEIGHT,
                 },
                 recreate_counter: 0,
+                idle_gen: 0,
             })),
             last_playing: Arc::new(AtomicBool::new(false)),
             playing_provider: Arc::new(RwLock::new(None)),
@@ -179,6 +187,15 @@ impl TrayController {
             .icon(icon)
             .tooltip("MeloDesk")
             .on_tray_icon_event(move |_tray, event| match event {
+                // Start before release without keeping a renderer for sessions
+                // that never approach the tray. The slot coalesces these events.
+                #[cfg(windows)]
+                TrayIconEvent::Enter { .. }
+                | TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Down,
+                    ..
+                } => tray_ctrl.ensure_build_started(&app_handle),
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
@@ -212,12 +229,13 @@ impl TrayController {
             })
             .build(app)?;
 
-        // Lazily pre-warm the reusable tray popup after startup settles so app launch is never slowed.
+        #[cfg(not(windows))]
         self.schedule_prewarm(app, PREWARM_DELAY);
 
         Ok(())
     }
 
+    #[cfg(not(windows))]
     fn schedule_prewarm(&self, app: &AppHandle, delay: Duration) {
         let ctrl = self.clone();
         let app_handle = app.clone();
@@ -245,18 +263,37 @@ impl TrayController {
         }
     }
 
-    /// Hides the reusable tray popup (preserving the pre-warmed WebView2) and schedules 5s idle suspend.
-    pub fn close(&self, app: &AppHandle) {
-        let was_open = self.want_open.swap(false, Ordering::SeqCst);
-        let was_shown = self.shown.swap(false, Ordering::SeqCst);
-        if !was_open && !was_shown {
-            return;
+    pub(crate) fn notify_track(&self, app: &AppHandle, track: &Track) {
+        if self.want_open.load(Ordering::SeqCst) {
+            let label = self.lock_slot().label.clone();
+            if let Some(label) = label {
+                let _ = app.emit_to(label, "tray:track", track);
+            }
         }
-        self.open_seq.fetch_add(1, Ordering::SeqCst);
+    }
 
+    pub fn close(&self, app: &AppHandle) {
+        self.close_popup(app, None);
+    }
+
+    pub fn close_window(&self, app: &AppHandle, label: &str) {
+        self.close_popup(app, Some(label));
+    }
+
+    fn close_popup(&self, app: &AppHandle, expected_label: Option<&str>) {
         let (label, warmed) = {
-            let guard = self.lock_slot();
-            (guard.label.clone(), guard.warmed)
+            let mut slot = self.lock_slot();
+            if expected_label.is_some() && slot.label.as_deref() != expected_label {
+                return;
+            }
+            let was_open = self.want_open.swap(false, Ordering::SeqCst);
+            let was_shown = self.shown.swap(false, Ordering::SeqCst);
+            if !was_open && !was_shown {
+                return;
+            }
+            self.open_seq.fetch_add(1, Ordering::SeqCst);
+            self.schedule_idle_release(app, &mut slot);
+            (slot.label.clone(), slot.warmed)
         };
         if let Some(label) = label {
             if let Some(popup) = app.get_webview_window(&label) {
@@ -264,42 +301,21 @@ impl TrayController {
                 let _ = popup.emit(TRAY_HIDE_EVENT, ());
                 if warmed {
                     self.mark_tray_inactive(&popup);
-                    self.schedule_suspend(app, TRAY_SUSPEND_DELAY);
                 }
             }
         }
     }
 
-    pub fn close_window(&self, app: &AppHandle, label: &str) {
-        self.hide_if_active(app, label);
-    }
-
-    fn hide_if_active(&self, app: &AppHandle, label: &str) {
-        let should_hide = {
-            let guard = self.lock_slot();
-            guard.label.as_deref() == Some(label)
-                && (self.want_open.load(Ordering::SeqCst) || self.shown.load(Ordering::SeqCst))
-        };
-        if should_hide {
-            self.close(app);
-        }
-    }
-
-    /// Permanently destroys the persistent tray popup on app shutdown (0 leaked WebView2 processes).
-    pub fn destroy(&self, app: &AppHandle) {
-        self.quitting.store(true, Ordering::SeqCst);
+    fn take_popup(&self, slot: &mut TrayWindowSlot) -> Option<String> {
         self.open_seq.fetch_add(1, Ordering::SeqCst);
-        self.suspend_gen.fetch_add(1, Ordering::SeqCst);
         self.want_open.store(false, Ordering::SeqCst);
         self.shown.store(false, Ordering::SeqCst);
-        self.is_suspended.store(false, Ordering::SeqCst);
+        slot.take()
+    }
 
-        let prev = {
-            let mut guard = self.lock_slot();
-            guard.warmed = false;
-            guard.building = false;
-            guard.label.take()
-        };
+    pub fn destroy(&self, app: &AppHandle) {
+        self.quitting.store(true, Ordering::SeqCst);
+        let prev = self.take_popup(&mut self.lock_slot());
         if let Some(label) = prev {
             if let Some(popup) = app.get_webview_window(&label) {
                 let _ = popup.destroy();
@@ -307,50 +323,41 @@ impl TrayController {
         }
     }
 
+    fn forget_popup(&self, label: &str) -> bool {
+        let mut slot = self.lock_slot();
+        if slot.label.as_deref() != Some(label) {
+            return false;
+        }
+        self.take_popup(&mut slot);
+        true
+    }
+
+    #[cfg(windows)]
     fn on_process_failed(&self, app: &AppHandle, label: &str) {
-        let should_destroy = {
-            let mut guard = self.lock_slot();
-            if guard.label.as_deref() == Some(label) {
-                guard.label.take();
-                guard.warmed = false;
-                guard.building = false;
-                true
-            } else {
-                false
-            }
-        };
-        if should_destroy {
-            self.suspend_gen.fetch_add(1, Ordering::SeqCst);
-            self.want_open.store(false, Ordering::SeqCst);
-            self.shown.store(false, Ordering::SeqCst);
-            self.is_suspended.store(false, Ordering::SeqCst);
+        if self.forget_popup(label) {
             if let Some(popup) = app.get_webview_window(label) {
                 let _ = popup.destroy();
-            }
-            // Lazily re-warm a clean replacement in the background if not quitting.
-            if !self.quitting.load(Ordering::SeqCst) {
-                self.schedule_prewarm(app, Duration::from_millis(500));
             }
         }
     }
 
-    /// Opens the persistent tray popup instantaneously when pre-warmed (resuming WebView2, syncing
-    /// fresh `localStorage` track + `playing` state via `tray:open` -> `tray:show` in <100 ms),
-    /// or builds it off-thread if right-clicked before pre-warm completes.
+    /// Cold opens join the hover build; warm opens refresh the track and size before reveal.
     fn open(&self, app: &AppHandle, anchor: ScreenAnchor) {
         if self.quitting.load(Ordering::SeqCst) {
             return;
         }
-        let seq = self.open_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        // Cancel any pending idle suspend immediately.
-        self.suspend_gen.fetch_add(1, Ordering::SeqCst);
         *self.lock_anchor() = anchor;
-        self.want_open.store(true, Ordering::SeqCst);
-        self.shown.store(false, Ordering::SeqCst);
-
-        let (existing_label, warmed, building) = {
-            let guard = self.lock_slot();
-            (guard.label.clone(), guard.warmed, guard.building)
+        let (seq, existing_label, warmed) = {
+            let mut slot = self.lock_slot();
+            let seq = self.open_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.want_open.store(true, Ordering::SeqCst);
+            self.shown.store(false, Ordering::SeqCst);
+            if slot.building && !slot.warmed {
+                return;
+            }
+            // Cancel a warm popup's deadline or renew an initial load's timeout.
+            self.schedule_idle_release(app, &mut slot);
+            (seq, slot.label.clone(), slot.warmed)
         };
 
         if let Some(label) = existing_label {
@@ -359,7 +366,7 @@ impl TrayController {
                     let playing = self.current_playing();
                     self.resume_and_emit_open(&popup, seq, playing);
 
-                    // Safety retry (in case Resume() needed a brief tick to wake JS) + 80ms fallback reveal.
+                    // Safety retry while JS refreshes + 80ms fallback reveal.
                     let ctrl = self.clone();
                     let app_clone = app.clone();
                     let label_clone = label;
@@ -374,10 +381,7 @@ impl TrayController {
                         if let Some(p) = app_clone.get_webview_window(&label_clone) {
                             let _ = p.emit(
                                 TRAY_OPEN_EVENT,
-                                TrayOpenPayload {
-                                    seq,
-                                    playing: ctrl.current_playing(),
-                                },
+                                TrayOpenPayload::new(&app_clone, seq, ctrl.current_playing()),
                             );
                         }
 
@@ -390,61 +394,55 @@ impl TrayController {
                             return;
                         }
                         let size = ctrl.lock_slot().last_size;
-                        ctrl.reveal_window(&app_clone, &label_clone, size.width, size.height, seq);
+                        let app_ui = app_clone.clone();
+                        let _ = app_clone.run_on_main_thread(move || {
+                            ctrl.reveal_window(&app_ui, &label_clone, size.width, size.height, seq);
+                        });
                     });
                 }
-                // If `!warmed`, the window is finishing initial load & will reveal as soon as `tray_show` arrives.
                 return;
-            }
-            // Window vanished unexpectedly — clear slot so we recreate cleanly below.
-            let mut guard = self.lock_slot();
-            if guard.label.as_deref() == Some(label.as_str()) {
-                guard.label = None;
-                guard.warmed = false;
             }
         }
 
-        if !building {
-            self.ensure_build_started(app);
-        }
+        self.ensure_build_started(app);
     }
 
     fn ensure_build_started(&self, app: &AppHandle) {
-        if self.quitting.load(Ordering::SeqCst) {
-            return;
-        }
         let next_label = {
-            let mut guard = self.lock_slot();
-            if guard.building {
+            let mut slot = self.lock_slot();
+            if self.quitting.load(Ordering::SeqCst) || slot.building {
                 return;
             }
-            if let Some(ref existing) = guard.label {
+            if let Some(existing) = &slot.label {
                 if app.get_webview_window(existing).is_some() {
+                    // The user may hover again right before an old deadline.
+                    self.schedule_idle_release(app, &mut slot);
                     return;
                 }
-                guard.label = None;
-                guard.warmed = false;
+                slot.take();
             }
-            guard.building = true;
-            let idx = guard.recreate_counter;
-            guard.recreate_counter = guard.recreate_counter.wrapping_add(1);
-            if idx == 0 {
+            let idx = slot.recreate_counter;
+            slot.recreate_counter = idx.wrapping_add(1);
+            let label = if idx == 0 {
                 TRAY_MENU_LABEL.to_string()
             } else {
                 format!("{TRAY_MENU_LABEL_PREFIX}{idx}")
-            }
+            };
+            // Reserve before build: tray_show may arrive before build() returns.
+            slot.label = Some(label.clone());
+            slot.building = true;
+            label
         };
 
         let ctrl = self.clone();
         let app_handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            ctrl.build_persistent_popup(&app_handle, next_label);
+            ctrl.build_popup(&app_handle, next_label);
         });
     }
 
-    fn build_persistent_popup(&self, app: &AppHandle, label: String) {
-        if self.quitting.load(Ordering::SeqCst) {
-            self.lock_slot().building = false;
+    fn build_popup(&self, app: &AppHandle, label: String) {
+        if !self.is_active_window(&label) {
             return;
         }
 
@@ -452,7 +450,7 @@ impl TrayController {
         let scale = scale_factor_for(app, anchor).unwrap_or(1.0);
         let initial = compute_placement(anchor, DEFAULT_WIDTH, DEFAULT_HEIGHT, scale);
 
-        let mut popup_builder = WebviewWindowBuilder::new(
+        let popup_builder = WebviewWindowBuilder::new(
             app,
             &label,
             WebviewUrl::App("tray.html".into()),
@@ -475,33 +473,27 @@ impl TrayController {
         .on_navigation(|url| crate::is_allowed_app_page_url(url, "/tray.html"));
 
         #[cfg(windows)]
-        let tray_browser_args = crate::shared_webview_browser_args();
-        #[cfg(windows)]
-        {
-            popup_builder = popup_builder.additional_browser_args(&tray_browser_args);
-        }
+        let popup_builder = popup_builder.additional_browser_args(crate::SHARED_WEBVIEW_BROWSER_ARGS);
 
-        let popup = match popup_builder.build()
-        {
+        let popup = match popup_builder.build() {
             Ok(w) => w,
             Err(err) => {
-                log::warn!("Failed to create persistent tray popup {label}: {err}");
-                self.lock_slot().building = false;
+                log::warn!("Failed to create tray popup {label}: {err}");
+                self.forget_popup(&label);
                 return;
             }
         };
 
-        if self.quitting.load(Ordering::SeqCst) {
-            let _ = popup.destroy();
-            self.lock_slot().building = false;
-            return;
-        }
-
         {
-            let mut guard = self.lock_slot();
-            guard.label = Some(label.clone());
-            guard.building = false;
-            guard.warmed = false;
+            let mut slot = self.lock_slot();
+            if self.quitting.load(Ordering::SeqCst) || slot.label.as_deref() != Some(label.as_str()) {
+                drop(slot);
+                let _ = popup.destroy();
+                return;
+            }
+            slot.building = false;
+            // Even a prewarm that never reaches tray_show must be reclaimable.
+            self.schedule_idle_release(app, &mut slot);
         }
 
         #[cfg(windows)]
@@ -512,22 +504,12 @@ impl TrayController {
         let event_label = label;
         popup.on_window_event(move |event| match event {
             WindowEvent::Focused(false) => {
-                if ctrl_events.shown.load(Ordering::SeqCst)
-                    && ctrl_events.is_active_window(&event_label)
-                {
-                    ctrl_events.hide_if_active(&app_events, &event_label);
+                if ctrl_events.shown.load(Ordering::SeqCst) {
+                    ctrl_events.close_window(&app_events, &event_label);
                 }
             }
             WindowEvent::Destroyed => {
-                let mut guard = ctrl_events.lock_slot();
-                if guard.label.as_deref() == Some(event_label.as_str()) {
-                    guard.label.take();
-                    guard.warmed = false;
-                    guard.building = false;
-                    ctrl_events.want_open.store(false, Ordering::SeqCst);
-                    ctrl_events.shown.store(false, Ordering::SeqCst);
-                    ctrl_events.is_suspended.store(false, Ordering::SeqCst);
-                }
+                ctrl_events.forget_popup(&event_label);
             }
             _ => {}
         });
@@ -541,41 +523,24 @@ impl TrayController {
         height: f64,
         seq: Option<u64>,
     ) {
-        if !self.is_active_window(label) {
-            if let Some(stale) = app.get_webview_window(label) {
-                let _ = stale.destroy();
-            }
-            return;
-        }
-        if !width.is_finite()
-            || !height.is_finite()
-            || !(1.0..=MAX_SIZE).contains(&width)
-            || !(1.0..=MAX_SIZE).contains(&height)
-        {
-            self.hide_if_active(app, label);
-            return;
-        }
-
-        let w = width.ceil();
-        let h = height.ceil();
-        let first_warm = {
-            let mut guard = self.lock_slot();
-            guard.last_size = PopupSize {
-                width: w,
-                height: h,
-            };
-            let was_warmed = guard.warmed;
-            guard.warmed = true;
-            !was_warmed
-        };
-
-        let cur_seq = self.open_seq.load(Ordering::SeqCst);
-        if let Some(req_seq) = seq {
-            if req_seq != cur_seq {
-                // Stale handshake from an earlier rapid click or closed popup.
+        let (cur_seq, size) = {
+            let mut slot = self.lock_slot();
+            let cur_seq = self.open_seq.load(Ordering::SeqCst);
+            if slot.label.as_deref() != Some(label) || seq.is_some_and(|s| s != cur_seq) {
                 return;
             }
-        }
+            if !(1.0..=MAX_SIZE).contains(&width) || !(1.0..=MAX_SIZE).contains(&height) {
+                drop(slot);
+                self.close_window(app, label);
+                return;
+            }
+            slot.last_size = PopupSize {
+                width: width.ceil(),
+                height: height.ceil(),
+            };
+            slot.warmed = true;
+            (cur_seq, slot.last_size)
+        };
 
         if !self.want_open.load(Ordering::SeqCst) || self.quitting.load(Ordering::SeqCst) {
             // Silent pre-warm completed (or closed before response arrived): stay hidden in low-memory mode!
@@ -583,14 +548,11 @@ impl TrayController {
                 let _ = popup.hide();
                 let _ = popup.emit(TRAY_HIDE_EVENT, ());
                 self.mark_tray_inactive(&popup);
-                if first_warm || !self.is_suspended.load(Ordering::SeqCst) {
-                    self.schedule_suspend(app, TRAY_SUSPEND_DELAY);
-                }
             }
             return;
         }
 
-        self.reveal_window(app, label, w, h, cur_seq);
+        self.reveal_window(app, label, size.width, size.height, cur_seq);
     }
 
     fn reveal_window(&self, app: &AppHandle, label: &str, width: f64, height: f64, seq: u64) {
@@ -629,28 +591,35 @@ impl TrayController {
         }
     }
 
-    fn schedule_suspend(&self, app: &AppHandle, delay: Duration) {
-        let gen = self.suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    fn take_idle_popup(&self, gen: u64) -> Option<String> {
+        let mut slot = self.lock_slot();
+        if slot.idle_gen != gen
+            || slot.building
+            || self.shown.load(Ordering::SeqCst)
+            || (slot.warmed && self.want_open.load(Ordering::SeqCst))
+        {
+            return None;
+        }
+        self.take_popup(&mut slot)
+    }
+
+    fn schedule_idle_release(&self, app: &AppHandle, slot: &mut TrayWindowSlot) {
+        // Invalidate and arm under the same lock used to claim the window on expiry.
+        slot.idle_gen = slot.idle_gen.wrapping_add(1);
+        if slot.label.is_none()
+            || slot.building
+            || (slot.warmed && self.want_open.load(Ordering::SeqCst))
+        {
+            return;
+        }
+        let gen = slot.idle_gen;
         let ctrl = self.clone();
-        let app_handle = app.clone();
+        let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(delay).await;
-            if ctrl.suspend_gen.load(Ordering::SeqCst) != gen
-                || ctrl.want_open.load(Ordering::SeqCst)
-                || ctrl.quitting.load(Ordering::SeqCst)
-            {
-                return;
-            }
-            let label = {
-                let guard = ctrl.lock_slot();
-                if !guard.warmed {
-                    return;
-                }
-                guard.label.clone()
-            };
-            if let Some(label) = label {
-                if let Some(popup) = app_handle.get_webview_window(&label) {
-                    ctrl.try_suspend_tray_webview(&app_handle, &popup, label, gen);
+            tokio::time::sleep(TRAY_IDLE_GRACE).await;
+            if let Some(label) = ctrl.take_idle_popup(gen) {
+                if let Some(popup) = app.get_webview_window(&label) {
+                    let _ = popup.destroy();
                 }
             }
         });
@@ -663,55 +632,15 @@ impl TrayController {
         });
     }
 
-    fn try_suspend_tray_webview(
-        &self,
-        app: &AppHandle,
-        win: &WebviewWindow,
-        label: String,
-        gen: u64,
-    ) {
-        let ctrl_can = self.clone();
-        let ctrl_resume = self.clone();
-        let ctrl_stale = self.clone();
-        let app_cb = app.clone();
-        crate::suspend::try_suspend_webview_guarded(
-            win,
-            Arc::clone(&self.is_suspended),
-            move || {
-                ctrl_can.suspend_gen.load(Ordering::SeqCst) == gen
-                    && !ctrl_can.want_open.load(Ordering::SeqCst)
-                    && !ctrl_can.quitting.load(Ordering::SeqCst)
-            },
-            move || !ctrl_resume.quitting.load(Ordering::SeqCst),
-            || log::debug!("Tray popup WebView2 suspended for low idle RAM/CPU"),
-            move || {
-                if ctrl_stale.want_open.load(Ordering::SeqCst)
-                    && !ctrl_stale.shown.load(Ordering::SeqCst)
-                {
-                    let seq = ctrl_stale.open_seq.load(Ordering::SeqCst);
-                    let playing = ctrl_stale.current_playing();
-                    if let Some(p) = app_cb.get_webview_window(&label) {
-                        let _ = p.emit(TRAY_OPEN_EVENT, TrayOpenPayload { seq, playing });
-                    }
-                }
-            },
-        );
-    }
-
     fn resume_and_emit_open(&self, win: &WebviewWindow, seq: u64, playing: bool) {
         let open_seq_ref = Arc::clone(&self.open_seq);
         let win_for_emit = win.clone();
-        let _ = crate::suspend::resume_webview_with(
-            win,
-            Arc::clone(&self.is_suspended),
-            true,
-            false,
-            move || {
-                if open_seq_ref.load(Ordering::SeqCst) == seq {
-                    let _ = win_for_emit.emit(TRAY_OPEN_EVENT, TrayOpenPayload { seq, playing });
-                }
-            },
-        );
+        let _ = crate::suspend::reactivate_webview(win, move || {
+            if open_seq_ref.load(Ordering::SeqCst) == seq {
+                let payload = TrayOpenPayload::new(win_for_emit.app_handle(), seq, playing);
+                let _ = win_for_emit.emit(TRAY_OPEN_EVENT, payload);
+            }
+        });
     }
 
     pub fn run_action(
@@ -727,7 +656,7 @@ impl TrayController {
         }
         match action {
             "open" => {
-                self.hide_if_active(app, label);
+                self.close_window(app, label);
                 let latest = Some(player.state());
                 let exited_mini = app.try_state::<crate::ipc::AppState>().is_some_and(|s| {
                     s.window_mode
@@ -744,22 +673,15 @@ impl TrayController {
                     player.play();
                 }
             }
-            "next" => {
-                suspend.deliver_to_main(app, |h| {
-                    let _ = h.emit_to("main", "player:key", PlayerKey::Next);
-                });
-            }
-            "previous" => {
-                suspend.deliver_to_main(app, |h| {
-                    let _ = h.emit_to("main", "player:key", PlayerKey::Previous);
-                });
-            }
+            "next" => dispatch(app, Transport::Key(PlayerKey::Next)),
+            "previous" => dispatch(app, Transport::Key(PlayerKey::Previous)),
             "quit" => {
+                suspend.mark_quitting();
                 if let Some(state) = app.try_state::<crate::ipc::AppState>() {
+                    state.background.save_on_quit(player.state());
                     state.window_mode.destroy_mini_only(app);
                 }
                 self.destroy(app);
-                suspend.mark_quitting();
                 player.shutdown_airplay();
                 player.dispose();
                 if let Some(login) = app.get_webview_window("google-login") {
@@ -811,7 +733,7 @@ fn scale_factor_for(app: &AppHandle, anchor: ScreenAnchor) -> Option<f64> {
             }
         }
     }
-    app.get_webview_window("main")
+    app.get_window("main")
         .and_then(|w| w.scale_factor().ok())
         .map(crate::suspend::sanitize_scale)
 }
@@ -931,6 +853,30 @@ pub(crate) mod prop_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_release_spares_reopened_or_replaced_popups_and_reclaims_stalled_loads() {
+        let ctrl = TrayController::new();
+        let gen = {
+            let mut slot = ctrl.lock_slot();
+            slot.label = Some(TRAY_MENU_LABEL.into());
+            slot.warmed = true;
+            slot.idle_gen
+        };
+        ctrl.want_open.store(true, Ordering::SeqCst);
+        assert!(ctrl.take_idle_popup(gen).is_none());
+        assert!(ctrl.forget_popup(TRAY_MENU_LABEL));
+
+        let next_gen = {
+            let mut slot = ctrl.lock_slot();
+            slot.label = Some("tray-menu-1".into());
+            slot.idle_gen
+        };
+        assert!(!ctrl.forget_popup(TRAY_MENU_LABEL));
+        ctrl.want_open.store(true, Ordering::SeqCst);
+        assert!(ctrl.take_idle_popup(gen).is_none());
+        assert_eq!(ctrl.take_idle_popup(next_gen).as_deref(), Some("tray-menu-1"));
+    }
 
     #[test]
     fn tray_window_label_matcher_accepts_legacy_and_monotonic_labels() {

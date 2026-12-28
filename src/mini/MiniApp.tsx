@@ -30,6 +30,7 @@ import {
 import pillStyles from "@/components/player/MiniPillProgress.module.css";
 import { useAlbumColors } from "@/components/player/useAlbumColors";
 import { usePlaybackClock } from "@/components/player/usePlaybackClock";
+import { useReducedMotion } from "@/lib/motion";
 import { smallThumbnailUrl } from "@/lib/youtube";
 import {
   MINI_QUEUE_STATE_EVENT,
@@ -92,6 +93,7 @@ export function MiniApp() {
   );
   const [blurLive, setBlurLive] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
+  const reducedTitle = useReducedMotion();
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueSide, setQueueSide] = useState<MiniQueueSide>("down");
 
@@ -635,7 +637,12 @@ export function MiniApp() {
             />
           ) : null}
 
-          <div className={styles.dragSurface} onPointerDown={onDragPointerDown} />
+          <div
+            className={styles.dragSurface}
+            data-marquee-trigger={phase === "shown" ? "" : undefined}
+            title={track && (reducedTitle || reducedMotion) ? title : undefined}
+            onPointerDown={onDragPointerDown}
+          />
 
           {track ? (
             <img
@@ -655,7 +662,7 @@ export function MiniApp() {
           )}
 
           {track ? (
-            <MiniNowLine title={title} artist={artist} lines={lines} clock={clock} error={player.error} />
+            <MiniNowLine reveal="self" title={title} artist={artist} lines={lines} clock={clock} error={player.error} />
           ) : (
             <span className={pillStyles.text}>
               <span className={pillStyles.primary}>재생 중인 곡이 없습니다</span>

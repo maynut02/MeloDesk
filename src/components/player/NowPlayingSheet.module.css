@@ -166,13 +166,11 @@
 /*
  * 펼친 내용: 커지는 버튼 가운데를 향해 버튼 너비까지 작아지며, 절반쯤 줄었을 때부터 흐려진다.
  * 다 접힌 뒤에는 숨긴다(visibility).
- * transform이 있어 안쪽의 position: fixed 요소(배경)는 화면 대신 이 칸을 기준으로 잡힌다. 그래서 스크롤은 안쪽(.scroll)이 맡는다.
- * will-change: 크기가 바뀌는 프레임마다 내용 전체를 그 크기로 다시 그리지 않고, 한 번 그려 둔 것을 줄이고 늘인다.
+ * 접힘이 끝나면 내용의 레이아웃·페인트를 건너뛴다. 다시 펼칠 때는 첫 프레임부터 내용을 보여 준다.
  */
 .full {
   position: absolute;
   inset: 0;
-  will-change: transform, opacity;
   opacity: clamp(0, (0.75 - var(--sheet-fold)) * 3, 1);
   transform: scale(
     calc(
@@ -185,13 +183,17 @@
 
 .root:not([data-expanded]) .full {
   visibility: hidden;
+  content-visibility: hidden;
   transition:
     var(--collapse-transition),
-    visibility 0s linear var(--player-collapse);
+    visibility 0s linear var(--player-collapse),
+    content-visibility var(--player-collapse) allow-discrete;
 }
 
-:root[data-doc-hidden] .full {
-  will-change: auto;
+/* 시트가 실제로 화면을 덮은 뒤에만 뒷장의 합성을 건너뛴다. 끌거나 접으면 즉시 다시 보인다. */
+[data-page-layer][inert]:has(~ .root[data-expanded]:not([data-dragging]) .scroll > *) {
+  visibility: hidden;
+  transition: visibility 0s linear var(--player-expand);
 }
 
 /*

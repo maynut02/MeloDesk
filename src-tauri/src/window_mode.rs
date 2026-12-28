@@ -45,20 +45,9 @@ const MAIN_FADE_OUT_MS: u64 = 190;
 const MAIN_FADE_IN_MS: u64 = 200;
 const MINI_FADE_OUT_MS: u64 = 190;
 const MINI_PREPARE_FALLBACK: Duration = Duration::from_millis(1500);
-const MINI_PARK_SUSPEND_DELAY: Duration = Duration::from_secs(15);
-#[cfg(windows)]
-const MINI_POST_RESUME_SETTLE: Duration = Duration::from_millis(20);
-#[cfg(windows)]
-const MINI_POST_RESUME_RETRY: Duration = Duration::from_millis(80);
-const QUEUE_PREWARM_DELAY: Duration = Duration::from_millis(250);
+const MINI_IDLE_GRACE: Duration = Duration::from_secs(4);
 const QUEUE_READY_TIMEOUT: Duration = Duration::from_millis(600);
-const QUEUE_PREWARM_SUSPEND_DELAY: Duration = Duration::from_secs(3);
-const QUEUE_CLOSE_SUSPEND_DELAY: Duration = Duration::from_secs(15);
 const QUEUE_CLOSE_FINALIZE_FALLBACK: Duration = Duration::from_millis(350);
-#[cfg(windows)]
-const QUEUE_POST_RESUME_SETTLE: Duration = Duration::from_millis(20);
-#[cfg(windows)]
-const QUEUE_POST_RESUME_RETRY: Duration = Duration::from_millis(80);
 #[cfg(any(windows, test))]
 const MINI_NEAR_HALO_PX: f64 = 64.0;
 #[cfg(any(windows, test))]
@@ -513,6 +502,12 @@ impl Drop for AtomicFlagGuard {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IdleTarget {
+    ParkedPair,
+    ClosedQueue { op: u64 },
+}
+
 struct WindowModeInner {
     mini: AtomicBool,
     mini_prepared: AtomicBool,
@@ -521,19 +516,18 @@ struct WindowModeInner {
     mini_commit_acked: AtomicBool,
     mini_reduced_motion: AtomicBool,
     mini_hwnd: AtomicIsize,
-    mini_suspended: Arc<AtomicBool>,
-    mini_suspend_gen: AtomicU64,
+    // Creation tokens survive warm reuse but are cleared before asynchronous destroy().
+    mini_instance: AtomicU64,
     building: Arc<AtomicBool>,
     resizing: Arc<AtomicBool>,
     queue_open: AtomicBool,
     queue_closing: AtomicBool,
     queue_side_up: AtomicBool,
     queue_ready: AtomicBool,
-    queue_suspended: Arc<AtomicBool>,
-    queue_animate_acked: AtomicBool,
+    queue_instance: AtomicU64,
+    queue_reduced_motion: AtomicBool,
     queue_hwnd: AtomicIsize,
     queue_op_gen: AtomicU64,
-    queue_suspend_gen: AtomicU64,
     queue_build_lock: tokio::sync::Mutex<()>,
     queue_ready_notify: tokio::sync::Notify,
     native_blur: AtomicBool,
@@ -569,19 +563,17 @@ impl WindowModeController {
                 mini_commit_acked: AtomicBool::new(false),
                 mini_reduced_motion: AtomicBool::new(false),
                 mini_hwnd: AtomicIsize::new(0),
-                mini_suspended: Arc::new(AtomicBool::new(false)),
-                mini_suspend_gen: AtomicU64::new(0),
+                mini_instance: AtomicU64::new(0),
                 building: Arc::new(AtomicBool::new(false)),
                 resizing: Arc::new(AtomicBool::new(false)),
                 queue_open: AtomicBool::new(false),
                 queue_closing: AtomicBool::new(false),
                 queue_side_up: AtomicBool::new(false),
                 queue_ready: AtomicBool::new(false),
-                queue_suspended: Arc::new(AtomicBool::new(false)),
-                queue_animate_acked: AtomicBool::new(false),
+                queue_instance: AtomicU64::new(0),
+                queue_reduced_motion: AtomicBool::new(false),
                 queue_hwnd: AtomicIsize::new(0),
                 queue_op_gen: AtomicU64::new(0),
-                queue_suspend_gen: AtomicU64::new(0),
                 queue_build_lock: tokio::sync::Mutex::new(()),
                 queue_ready_notify: tokio::sync::Notify::new(),
                 native_blur: AtomicBool::new(false),
@@ -776,12 +768,10 @@ impl WindowModeController {
         });
     }
 
-    /// Resets per-open queue session state while preserving the warm parked `mini-queue` HWND,
-    /// `queue_ready`, and `queue_suspended` flags across `Main <-> Mini` re-entries.
+    /// Preserve the HWND and readiness during the warm re-entry grace.
     fn reset_queue_session_flags(&self) {
         self.inner.queue_open.store(false, Ordering::SeqCst);
         self.inner.queue_closing.store(false, Ordering::SeqCst);
-        self.inner.queue_animate_acked.store(false, Ordering::SeqCst);
         self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -789,9 +779,8 @@ impl WindowModeController {
         self.reset_queue_session_flags();
         self.inner.queue_side_up.store(false, Ordering::SeqCst);
         self.inner.queue_ready.store(false, Ordering::SeqCst);
-        self.inner.queue_suspended.store(false, Ordering::SeqCst);
+        self.inner.queue_instance.store(0, Ordering::SeqCst);
         self.inner.queue_hwnd.store(0, Ordering::SeqCst);
-        self.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     fn emit_queue_state(&self, app: &AppHandle, open: bool, side: QueueSide, reduced_motion: bool) {
@@ -961,8 +950,8 @@ impl WindowModeController {
     /// Unified open/animate/close controller for the separate owned `mini-queue` window.
     ///
     /// Contract (aligned with `MiniApp.tsx` and `MiniQueueApp.tsx`):
-    /// 1. `(open = true, animate_only != true)`: ensures `mini-queue` exists & ready, resumes
-    ///    WebView2 if suspended, positions via `compute_queue_placement`, shows via
+    /// 1. `(open = true, animate_only != true)`: builds `mini-queue` on demand, waits for
+    ///    readiness, positions via `compute_queue_placement`, shows via
     ///    `SW_SHOWNOACTIVATE` (WinRT visual still hidden at opacity 0), and emits `mini:queueState`
     ///    `{ open: true, side, reducedMotion }` to BOTH windows.
     /// 2. `(open = true, animate_only = true)`: launches fused WinRT enter animation only (no re-emit).
@@ -971,7 +960,7 @@ impl WindowModeController {
     ///    `mini:queueState` `{ open: false, side, reducedMotion }` to BOTH windows, and arms a 350ms
     ///    finalize fallback.
     /// 4. `(open = false, animate_only != true)`: finalizes close — hides WinRT visual + `SW_HIDE` +
-    ///    click-through + marks WebView2 inactive & schedules 15s `TrySuspend()`.
+    ///    click-through + marks WebView2 inactive until reuse or idle destruction.
     pub async fn set_queue_open(
         &self,
         app: &AppHandle,
@@ -986,27 +975,80 @@ impl WindowModeController {
             };
         }
 
-        if open && animate_only {
-            let side = self.queue_side();
-            if self.is_queue_open() {
-                self.inner.queue_animate_acked.store(true, Ordering::SeqCst);
-                self.animate_queue_backdrop_sync(app, true, side == QueueSide::Up, reduced_motion)
-                    .await;
-                return MiniQueueState { open: true, side };
+        // Serialize intent, finalization and reveal with native close/failure callbacks.
+        // Building, waiting for JS and priming the GPU stay off the UI thread.
+        let gen = self.inner.mini_gen.load(Ordering::SeqCst);
+        let ctrl = self.clone();
+        let app_ui = app.clone();
+        let op = Self::on_ui_thread(app, move || {
+            if ctrl.inner.mini_gen.load(Ordering::SeqCst) != gen || !ctrl.is_mini() {
+                return None;
             }
-            return MiniQueueState { open: false, side };
-        }
+            if !open {
+                ctrl.close_queue(&app_ui, animate_only, reduced_motion);
+                return None;
+            }
+            if animate_only {
+                // Commit native blur before MiniQueueApp lowers its CSS opacity.
+                #[cfg(windows)]
+                if ctrl.is_queue_open() && ctrl.is_native_blur_active() {
+                    crate::mini_backdrop::animate_queue_on_ui_thread(
+                        true,
+                        ctrl.queue_side() == QueueSide::Up,
+                        reduced_motion,
+                    );
+                }
+                return None;
+            }
+            ctrl.inner.queue_closing.store(false, Ordering::SeqCst);
+            Some(ctrl.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst) + 1)
+        })
+        .await;
+        let Some(Some(op)) = op else {
+            return self.queue_state();
+        };
+        let Some(q_win) = self.ensure_queue_window(app, gen, op).await else {
+            return self.queue_state();
+        };
 
-        if !open && animate_only {
+        if !self.inner.queue_ready.load(Ordering::SeqCst) {
+            let notified = self.inner.queue_ready_notify.notified();
+            if !self.inner.queue_ready.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(QUEUE_READY_TIMEOUT, notified).await;
+            }
+        }
+        if !self.queue_op_is_current(gen, op) {
+            return self.queue_state();
+        }
+        Self::reactivate_webview(&q_win).await;
+        let ctrl = self.clone();
+        let app_ui = app.clone();
+        let _ = Self::on_ui_thread(app, move || {
+            if ctrl.queue_op_is_current(gen, op) {
+                ctrl.reveal_queue(&app_ui, &q_win, reduced_motion);
+            }
+        })
+        .await;
+        self.queue_state()
+    }
+
+    fn queue_op_is_current(&self, gen: u64, op: u64) -> bool {
+        self.is_mini()
+            && self.inner.mini_gen.load(Ordering::SeqCst) == gen
+            && self.inner.queue_op_gen.load(Ordering::SeqCst) == op
+    }
+
+    fn close_queue(&self, app: &AppHandle, animate_only: bool, reduced_motion: bool) {
+        if animate_only {
             let side = self.queue_side();
             let was_open = self.inner.queue_open.swap(false, Ordering::SeqCst);
             if !was_open {
                 if !self.inner.queue_closing.load(Ordering::SeqCst) {
-                    // Cancel any in-flight `set_queue_open(true)` awaiting build/ready/resume
-                    // without disturbing an active close's 350ms fallback timer.
-                    self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
+                    // A second toggle can cancel a cold build before JS is even listening.
+                    // Arm cleanup now, even if the window does not exist yet.
+                    self.force_finalize_queue_close(app, reduced_motion);
                 }
-                return MiniQueueState { open: false, side };
+                return;
             }
             let op = self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let gen = self.inner.mini_gen.load(Ordering::SeqCst);
@@ -1019,68 +1061,24 @@ impl WindowModeController {
             let app_fb = app.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(QUEUE_CLOSE_FINALIZE_FALLBACK).await;
-                if ctrl_fb.inner.mini_gen.load(Ordering::SeqCst) == gen
-                    && ctrl_fb.inner.queue_op_gen.load(Ordering::SeqCst) == op
-                    && !ctrl_fb.is_queue_open()
-                {
-                    let _ = ctrl_fb.finalize_queue_close_if_closing(&app_fb, reduced_motion);
-                }
+                let app_ui = app_fb.clone();
+                let _ = app_fb.run_on_main_thread(move || {
+                    if ctrl_fb.queue_op_is_current(gen, op) {
+                        ctrl_fb.close_queue(&app_ui, false, reduced_motion);
+                    }
+                });
             });
-
-            return MiniQueueState { open: false, side };
+        } else if self.inner.queue_closing.swap(false, Ordering::SeqCst) {
+            // A stale transitionend must not hide a reopened queue.
+            self.force_finalize_queue_close(app, reduced_motion);
         }
+    }
 
-        if !open {
-            return self.finalize_queue_close_if_closing(app, reduced_motion);
-        }
-
-        // Open (`open == true && !animate_only`)
-        let gen = self.inner.mini_gen.load(Ordering::SeqCst);
-        let op = self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        // Cancel any pending idle suspend immediately.
-        self.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst);
-        self.inner.queue_closing.store(false, Ordering::SeqCst);
-        self.inner.queue_animate_acked.store(false, Ordering::SeqCst);
-
-        let Some(q_win) = self.ensure_queue_window(app, gen).await else {
-            return MiniQueueState {
-                open: false,
-                side: self.queue_side(),
-            };
-        };
-
-        // Wait for `mini_queue_ready()` if `mini-queue` was just built on demand.
-        if !self.inner.queue_ready.load(Ordering::SeqCst) {
-            let notified = self.inner.queue_ready_notify.notified();
-            if !self.inner.queue_ready.load(Ordering::SeqCst) {
-                let _ = tokio::time::timeout(QUEUE_READY_TIMEOUT, notified).await;
-            }
-        }
-
-        // Abort if mini mode exited or a newer close superseded this open while awaiting.
-        if self.abort_if_stale_queue_open(app, &q_win, gen, op) {
-            return self.queue_state();
-        }
-
+    fn reveal_queue(&self, app: &AppHandle, q_win: &WebviewWindow, reduced_motion: bool) {
         let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) else {
-            return MiniQueueState {
-                open: false,
-                side: self.queue_side(),
-            };
+            self.force_finalize_queue_close(app, reduced_motion);
+            return;
         };
-
-        let was_suspended = self.inner.queue_suspended.load(Ordering::SeqCst);
-        self.resume_queue_webview_sync(&q_win).await;
-        #[cfg(windows)]
-        if was_suspended {
-            tokio::time::sleep(QUEUE_POST_RESUME_SETTLE).await;
-        }
-        let _ = was_suspended;
-
-        if self.abort_if_stale_queue_open(app, &q_win, gen, op) {
-            return self.queue_state();
-        }
-
         let scale = self.set_mini_scale(mini_win.scale_factor().unwrap_or(1.0));
         let (mx, my, mw) = self.mini_window_physical_rect(&mini_win, scale);
 
@@ -1091,6 +1089,9 @@ impl WindowModeController {
             .clamp(MINI_PILL_WIDTH_MIN, MINI_PILL_WIDTH_MAX);
 
         self.set_queue_side(side);
+        self.inner
+            .queue_reduced_motion
+            .store(reduced_motion, Ordering::SeqCst);
         self.inner.queue_open.store(true, Ordering::SeqCst);
         self.inner.queue_closing.store(false, Ordering::SeqCst);
 
@@ -1111,49 +1112,15 @@ impl WindowModeController {
         }
         self.push_player_snapshot_to_queue(app);
         self.emit_queue_state(app, true, side, reduced_motion);
-
-        // If `mini-queue` just woke from `TrySuspend()`, schedule one lightweight safety retry
-        // in case WebView2 needed an extra frame before its JS listener ran.
-        #[cfg(windows)]
-        if was_suspended {
-            let ctrl_retry = self.clone();
-            let app_retry = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(QUEUE_POST_RESUME_RETRY).await;
-                if ctrl_retry.inner.mini_gen.load(Ordering::SeqCst) == gen
-                    && ctrl_retry.inner.queue_op_gen.load(Ordering::SeqCst) == op
-                    && ctrl_retry.is_queue_open()
-                    && !ctrl_retry.inner.queue_animate_acked.load(Ordering::SeqCst)
-                {
-                    ctrl_retry.emit_queue_open_refresh(&app_retry, reduced_motion);
-                }
-            });
-        }
-
-        MiniQueueState { open: true, side }
     }
 
-    /// Finalizes an active close transition ONLY if `queue_closing` is currently armed.
-    /// Prevents a stale `transitionend` finalize IPC from hiding a freshly re-opened queue!
-    fn finalize_queue_close_if_closing(
-        &self,
-        app: &AppHandle,
-        reduced_motion: bool,
-    ) -> MiniQueueState {
-        if !self.inner.queue_closing.swap(false, Ordering::SeqCst) {
-            return self.queue_state();
-        }
-        self.force_finalize_queue_close(app, reduced_motion)
-    }
-
-    /// Unconditionally hides `mini-queue`, resets close flags, and schedules idle `TrySuspend()`.
-    /// Used both after `queue_closing` passes and on OS `WindowEvent::CloseRequested` (Alt+F4).
-    fn force_finalize_queue_close(&self, app: &AppHandle, reduced_motion: bool) -> MiniQueueState {
+    /// Also handles OS CloseRequested, canceled opens and interrupted mini exits.
+    fn force_finalize_queue_close(&self, app: &AppHandle, reduced_motion: bool) {
         let side = self.queue_side();
         let was_open = self.inner.queue_open.swap(false, Ordering::SeqCst);
         self.inner.queue_closing.store(false, Ordering::SeqCst);
-        self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
-
+        let op = self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = self.inner.mini_gen.load(Ordering::SeqCst);
         self.hide_queue_backdrop(app);
 
         if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
@@ -1165,94 +1132,78 @@ impl WindowModeController {
             #[cfg(not(windows))]
             let _ = q_win.hide();
 
-            if self.inner.queue_ready.load(Ordering::SeqCst) {
-                self.mark_queue_inactive(&q_win);
-                let gen = self.inner.mini_gen.load(Ordering::SeqCst);
-                self.schedule_queue_suspend(app, gen, QUEUE_CLOSE_SUSPEND_DELAY);
-            }
+            self.mark_queue_inactive(&q_win, op);
         }
+        self.schedule_idle_release(app, gen, IdleTarget::ClosedQueue { op });
 
         if was_open {
             self.emit_queue_state(app, false, side, reduced_motion);
         }
-
-        MiniQueueState { open: false, side }
     }
 
     pub fn notify_queue_ready(&self, app: &AppHandle) {
-        if !self.is_mini() {
+        let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) else {
             return;
-        }
+        };
         self.inner.queue_ready.store(true, Ordering::SeqCst);
         if self.inner.native_blur.load(Ordering::SeqCst) {
-            if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-                let _ = q_win.eval("document.documentElement.dataset.nativeBlur = '';");
-            }
+            let _ = q_win.eval("document.documentElement.dataset.nativeBlur = '';");
         }
         self.inner.queue_ready_notify.notify_waiters();
 
-        // Pre-warm completed while closed: mark inactive and suspend after 3s grace (~2-5 MB idle RAM).
-        if !self.is_queue_open() && !self.inner.queue_closing.load(Ordering::SeqCst) {
-            if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-                self.mark_queue_inactive(&q_win);
-                let gen = self.inner.mini_gen.load(Ordering::SeqCst);
-                self.schedule_queue_suspend(app, gen, QUEUE_PREWARM_SUSPEND_DELAY);
-            }
+        // Cold loads can outlast the ready timeout. Replay the open only if it is
+        // still wanted; a late ready must never reactivate a canceled window.
+        if self.is_mini() && self.is_queue_open() {
+            self.emit_queue_open_refresh(app, self.inner.queue_reduced_motion.load(Ordering::SeqCst));
         }
     }
 
-    fn schedule_queue_prewarm(&self, app: &AppHandle, gen: u64) {
-        if self.inner.queue_hwnd.load(Ordering::SeqCst) != 0
-            && app.get_webview_window(MINI_QUEUE_WINDOW_LABEL).is_some()
-        {
-            return;
-        }
-        let ctrl = self.clone();
-        let app_clone = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(QUEUE_PREWARM_DELAY).await;
-            if ctrl.inner.mini_gen.load(Ordering::SeqCst) != gen || !ctrl.is_mini() {
-                return;
+    // Wry posts destroy() to the event loop. A cold build racing that dispatch
+    // must wait for the retired window to give up its fixed Tauri label.
+    async fn wait_for_label_release(app: &AppHandle, label: &str) -> bool {
+        tokio::time::timeout(QUEUE_READY_TIMEOUT, async {
+            while app.get_webview_window(label).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let _ = ctrl.ensure_queue_window(&app_clone, gen).await;
-        });
+        })
+        .await
+        .is_ok()
     }
 
-    async fn ensure_queue_window(&self, app: &AppHandle, gen: u64) -> Option<WebviewWindow> {
-        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
-            return None;
-        }
-        // Fast path: already built and alive.
-        if self.inner.queue_hwnd.load(Ordering::SeqCst) != 0 {
-            if let Some(existing) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-                return Some(existing);
-            }
-        }
-
+    async fn ensure_queue_window(
+        &self,
+        app: &AppHandle,
+        gen: u64,
+        op: u64,
+    ) -> Option<WebviewWindow> {
+        // Do not bypass a build already priming its cloaked blur, or a destroy
+        // that is retiring the same fixed Tauri label.
         let _guard = self.inner.queue_build_lock.lock().await;
-        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+        if !self.queue_op_is_current(gen, op) {
             return None;
         }
         if let Some(existing) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-            #[cfg(windows)]
-            if let Ok(h) = existing.hwnd() {
-                self.inner.queue_hwnd.store(h.0 as isize, Ordering::SeqCst);
+            if self.inner.queue_instance.load(Ordering::SeqCst) != 0 {
+                return Some(existing);
             }
-            return Some(existing);
+            if !Self::wait_for_label_release(app, MINI_QUEUE_WINDOW_LABEL).await
+                || !self.queue_op_is_current(gen, op)
+            {
+                return None;
+            }
         }
 
         self.inner.queue_ready.store(false, Ordering::SeqCst);
-        self.inner.queue_suspended.store(false, Ordering::SeqCst);
-
         let app_for_build = app.clone();
         let ctrl_for_build = self.clone();
         let built = tauri::async_runtime::spawn_blocking(move || {
-            ctrl_for_build.build_queue_window(&app_for_build, gen)
+            ctrl_for_build.build_queue_window(&app_for_build, gen, op)
         })
         .await;
 
         match built {
-            Ok(Ok(win)) => Some(win),
+            Ok(Ok(win)) if self.queue_op_is_current(gen, op) => Some(win),
+            Ok(Ok(_)) | Ok(Err(tauri::Error::WindowNotFound)) => None,
             Ok(Err(err)) => {
                 log::warn!("Failed to create owned mini-queue window: {err}");
                 None
@@ -1262,31 +1213,6 @@ impl WindowModeController {
                 None
             }
         }
-    }
-
-    fn abort_if_stale_queue_open(
-        &self,
-        app: &AppHandle,
-        q_win: &WebviewWindow,
-        gen: u64,
-        op: u64,
-    ) -> bool {
-        if self.inner.mini_gen.load(Ordering::SeqCst) == gen
-            && self.is_mini()
-            && self.inner.queue_op_gen.load(Ordering::SeqCst) == op
-        {
-            return false;
-        }
-        if self.inner.mini_gen.load(Ordering::SeqCst) == gen
-            && self.is_mini()
-            && !self.is_queue_open()
-            && !self.inner.queue_closing.load(Ordering::SeqCst)
-            && self.inner.queue_ready.load(Ordering::SeqCst)
-        {
-            self.mark_queue_inactive(q_win);
-            self.schedule_queue_suspend(app, gen, QUEUE_CLOSE_SUSPEND_DELAY);
-        }
-        true
     }
 
     fn mini_window_physical_rect(&self, mini_win: &WebviewWindow, scale: f64) -> (i32, i32, i32) {
@@ -1313,16 +1239,9 @@ impl WindowModeController {
         }
     }
 
-    fn clear_queue_runtime_state(&self, app: &AppHandle, bump_op_gen: bool) -> bool {
-        let was_open = self.inner.queue_open.swap(false, Ordering::SeqCst);
-        self.inner.queue_closing.store(false, Ordering::SeqCst);
-        self.inner.queue_ready.store(false, Ordering::SeqCst);
-        self.inner.queue_suspended.store(false, Ordering::SeqCst);
-        self.inner.queue_hwnd.store(0, Ordering::SeqCst);
-        if bump_op_gen {
-            self.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
-        }
-        self.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst);
+    fn clear_queue_runtime_state(&self, app: &AppHandle) -> bool {
+        let was_open = self.is_queue_open();
+        self.reset_queue_flags();
         self.detach_queue_backdrop(app);
         was_open
     }
@@ -1339,13 +1258,13 @@ impl WindowModeController {
         );
     }
 
-    fn build_queue_window(&self, app: &AppHandle, gen: u64) -> tauri::Result<WebviewWindow> {
+    fn build_queue_window(&self, app: &AppHandle, gen: u64, op: u64) -> tauri::Result<WebviewWindow> {
+        if !self.queue_op_is_current(gen, op) {
+            return Err(tauri::Error::WindowNotFound);
+        }
         let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) else {
             return Err(tauri::Error::AssetNotFound(MINI_WINDOW_LABEL.into()));
         };
-        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
-            return Err(tauri::Error::WindowNotFound);
-        }
 
         let scale = self.set_mini_scale(mini_win.scale_factor().unwrap_or(1.0));
         let (mx, my, mw) = self.mini_window_physical_rect(&mini_win, scale);
@@ -1367,6 +1286,9 @@ impl WindowModeController {
         #[cfg(windows)]
         let builder = builder.owner(&mini_win)?;
 
+        if !self.queue_op_is_current(gen, op) {
+            return Err(tauri::Error::WindowNotFound);
+        }
         let q_win = builder.build()?;
 
         if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
@@ -1374,6 +1296,7 @@ impl WindowModeController {
             return Err(tauri::Error::WindowNotFound);
         }
 
+        self.inner.queue_instance.store(op, Ordering::SeqCst);
         self.set_queue_side(init_side);
 
         #[cfg(windows)]
@@ -1389,13 +1312,10 @@ impl WindowModeController {
             0
         };
         #[cfg(not(windows))]
-        let q_hwnd_raw: isize = {
-            let _ = init_q_y;
-            0
-        };
+        let _ = init_q_y;
 
         #[cfg(windows)]
-        configure_mini_queue_webview(&q_win, self.clone(), app.clone(), q_hwnd_raw);
+        configure_mini_queue_webview(&q_win, self.clone(), app.clone(), op);
 
         #[cfg(windows)]
         self.attach_queue_backdrop(app, &q_win, pill_w, scale, gen);
@@ -1406,7 +1326,9 @@ impl WindowModeController {
         let ctrl_ev = self.clone();
         let app_ev = app.clone();
         q_win.on_window_event(move |event| match event {
-            WindowEvent::CloseRequested { api, .. } => {
+            WindowEvent::CloseRequested { api, .. }
+                if ctrl_ev.inner.queue_instance.load(Ordering::SeqCst) == op =>
+            {
                 let quitting = app_ev
                     .try_state::<crate::ipc::AppState>()
                     .is_some_and(|s| s.suspend.is_quitting());
@@ -1415,18 +1337,24 @@ impl WindowModeController {
                     ctrl_ev.force_finalize_queue_close(&app_ev, false);
                 }
             }
-            WindowEvent::Destroyed
-                if q_hwnd_raw == 0
-                    || ctrl_ev.inner.queue_hwnd.load(Ordering::SeqCst) == q_hwnd_raw =>
-            {
+            WindowEvent::Destroyed if ctrl_ev.inner.queue_instance.load(Ordering::SeqCst) == op => {
                 let side = ctrl_ev.queue_side();
-                if ctrl_ev.clear_queue_runtime_state(&app_ev, false) {
+                if ctrl_ev.clear_queue_runtime_state(&app_ev) {
                     ctrl_ev.emit_queue_closed_to_pill(&app_ev, side);
                 }
             }
             _ => {}
         });
 
+        // The owner can exit during backdrop attachment or the two DWM flushes.
+        // The build lock still excludes a replacement for this label.
+        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            if self.inner.queue_instance.load(Ordering::SeqCst) == op {
+                self.clear_queue_runtime_state(app);
+                let _ = q_win.destroy();
+            }
+            return Err(tauri::Error::WindowNotFound);
+        }
         Ok(q_win)
     }
 
@@ -1508,57 +1436,62 @@ impl WindowModeController {
     }
 
     #[cfg(windows)]
-    fn on_queue_process_failed(&self, app: &AppHandle, q_hwnd_raw: isize) {
-        if q_hwnd_raw != 0 && self.inner.queue_hwnd.load(Ordering::SeqCst) != q_hwnd_raw {
+    fn on_queue_process_failed(&self, app: &AppHandle, instance: u64) {
+        if self.inner.queue_instance.load(Ordering::SeqCst) != instance {
             return;
         }
-        let gen = self.inner.mini_gen.load(Ordering::SeqCst);
         let side = self.queue_side();
-        let was_open = self.clear_queue_runtime_state(app, true);
+        let was_open = self.clear_queue_runtime_state(app);
         if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
             let _ = q_win.destroy();
         }
         if was_open {
             self.emit_queue_closed_to_pill(app, side);
         }
-        if self.is_mini() {
-            let ctrl = self.clone();
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if ctrl.inner.mini_gen.load(Ordering::SeqCst) == gen && ctrl.is_mini() {
-                    let _ = ctrl.ensure_queue_window(&app_clone, gen).await;
-                }
-            });
+    }
+
+    fn can_release(&self, gen: u64, target: IdleTarget) -> bool {
+        match target {
+            IdleTarget::ParkedPair => {
+                self.inner.mini_gen.load(Ordering::SeqCst) == gen && !self.is_mini()
+            }
+            IdleTarget::ClosedQueue { op } => {
+                self.queue_op_is_current(gen, op)
+                    && !self.is_queue_open()
+                    && !self.inner.queue_closing.load(Ordering::SeqCst)
+            }
         }
     }
 
-    fn can_suspend_queue(&self, gen: u64, sgen: u64) -> bool {
-        self.inner.queue_suspend_gen.load(Ordering::SeqCst) == sgen
-            && self.inner.mini_gen.load(Ordering::SeqCst) == gen
-            && !self.is_queue_open()
-            && !self.inner.queue_closing.load(Ordering::SeqCst)
-            && self.inner.queue_ready.load(Ordering::SeqCst)
-    }
-
-    fn can_suspend_mini(&self, gen: u64, sgen: u64) -> bool {
-        self.inner.mini_suspend_gen.load(Ordering::SeqCst) == sgen
-            && self.inner.mini_gen.load(Ordering::SeqCst) == gen
-            && !self.is_mini()
-    }
-
-    fn schedule_mini_suspend(&self, app: &AppHandle, gen: u64, delay: Duration) {
-        let sgen = self.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    fn schedule_idle_release(&self, app: &AppHandle, gen: u64, target: IdleTarget) {
         let ctrl = self.clone();
-        let app_clone = app.clone();
+        let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(delay).await;
-            if !ctrl.can_suspend_mini(gen, sgen) {
+            tokio::time::sleep(MINI_IDLE_GRACE).await;
+            if !ctrl.can_release(gen, target) {
                 return;
             }
-            if let Some(mini_win) = app_clone.get_webview_window(MINI_WINDOW_LABEL) {
-                ctrl.try_suspend_mini_webview(&app_clone, &mini_win, gen, sgen);
-            }
+            let _guard = ctrl.inner.queue_build_lock.lock().await;
+            let app_ui = app.clone();
+            let ctrl_ui = ctrl.clone();
+            let _ = Self::on_ui_thread(&app, move || {
+                if !ctrl_ui.can_release(gen, target) {
+                    return;
+                }
+                match target {
+                    IdleTarget::ParkedPair => {
+                        ctrl_ui.reset_queue_flags();
+                        ctrl_ui.cloak_and_destroy_mini_window_handles(&app_ui);
+                    }
+                    IdleTarget::ClosedQueue { .. } => {
+                        if let Some(queue) = app_ui.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
+                            ctrl_ui.clear_queue_runtime_state(&app_ui);
+                            let _ = queue.destroy();
+                        }
+                    }
+                }
+            })
+            .await;
         });
     }
 
@@ -1567,110 +1500,20 @@ impl WindowModeController {
         crate::suspend::mark_webview_inactive_if(win, move || !ctrl.is_mini());
     }
 
-    fn try_suspend_mini_webview(&self, app: &AppHandle, win: &WebviewWindow, gen: u64, sgen: u64) {
-        let ctrl_can = self.clone();
-        let ctrl_resume = self.clone();
-        let ctrl_stale = self.clone();
-        let app_cb = app.clone();
-        crate::suspend::try_suspend_webview_guarded(
-            win,
-            Arc::clone(&self.inner.mini_suspended),
-            move || ctrl_can.can_suspend_mini(gen, sgen),
-            move || ctrl_resume.inner.mini_hwnd.load(Ordering::SeqCst) != 0,
-            || log::debug!("Parked mini-player WebView2 suspended for low idle RAM"),
-            move || {
-                if ctrl_stale.is_mini() && !ctrl_stale.inner.mini_prepared.load(Ordering::SeqCst) {
-                    let cur_gen = ctrl_stale.inner.mini_gen.load(Ordering::SeqCst);
-                    let reduced = ctrl_stale.inner.mini_reduced_motion.load(Ordering::SeqCst);
-                    let _ = app_cb.emit_to(
-                        MINI_WINDOW_LABEL,
-                        "mini:prepare",
-                        MiniPrepareEvent {
-                            reduced_motion: reduced,
-                            seq: cur_gen,
-                        },
-                    );
-                }
-            },
-        );
-    }
-
-    async fn resume_mini_webview_sync(&self, win: &WebviewWindow) {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let tx = Mutex::new(Some(tx));
-        if crate::suspend::resume_webview_with(
-            win,
-            Arc::clone(&self.inner.mini_suspended),
-            true,
-            false,
-            move || {
-                if let Some(sender) = lock_unpoison(&tx).take() {
-                    let _ = sender.send(());
-                }
-            },
-        ) {
-            let _ = tokio::time::timeout(Duration::from_millis(250), rx).await;
-        }
-    }
-
-    fn schedule_queue_suspend(&self, app: &AppHandle, gen: u64, delay: Duration) {
-        let sgen = self.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let ctrl = self.clone();
-        let app_clone = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(delay).await;
-            if !ctrl.can_suspend_queue(gen, sgen) {
-                return;
-            }
-            if let Some(q_win) = app_clone.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-                ctrl.try_suspend_queue_webview(&app_clone, &q_win, gen, sgen);
-            }
-        });
-    }
-
-    fn mark_queue_inactive(&self, win: &WebviewWindow) {
+    fn mark_queue_inactive(&self, win: &WebviewWindow, op: u64) {
         let ctrl = self.clone();
         crate::suspend::mark_webview_inactive_if(win, move || {
-            !ctrl.is_queue_open() && !ctrl.inner.queue_closing.load(Ordering::SeqCst)
+            ctrl.inner.queue_op_gen.load(Ordering::SeqCst) == op
+                && !ctrl.is_queue_open()
+                && !ctrl.inner.queue_closing.load(Ordering::SeqCst)
         });
     }
 
-    fn try_suspend_queue_webview(&self, app: &AppHandle, win: &WebviewWindow, gen: u64, sgen: u64) {
-        let ctrl_can = self.clone();
-        let ctrl_resume = self.clone();
-        let ctrl_stale = self.clone();
-        let app_cb = app.clone();
-        crate::suspend::try_suspend_webview_guarded(
-            win,
-            Arc::clone(&self.inner.queue_suspended),
-            move || ctrl_can.can_suspend_queue(gen, sgen),
-            move || ctrl_resume.inner.queue_hwnd.load(Ordering::SeqCst) != 0,
-            || log::debug!("Mini-queue WebView2 suspended for low idle RAM"),
-            move || {
-                if ctrl_stale.is_mini()
-                    && ctrl_stale.is_queue_open()
-                    && !ctrl_stale.inner.queue_animate_acked.load(Ordering::SeqCst)
-                {
-                    ctrl_stale.emit_queue_open_refresh(&app_cb, false);
-                }
-            },
-        );
-    }
-
-    async fn resume_queue_webview_sync(&self, win: &WebviewWindow) {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let tx = Mutex::new(Some(tx));
-        if crate::suspend::resume_webview_with(
-            win,
-            Arc::clone(&self.inner.queue_suspended),
-            true,
-            false,
-            move || {
-                if let Some(sender) = lock_unpoison(&tx).take() {
-                    let _ = sender.send(());
-                }
-            },
-        ) {
+    async fn reactivate_webview(win: &WebviewWindow) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if crate::suspend::reactivate_webview(win, move || {
+            let _ = tx.send(());
+        }) {
             let _ = tokio::time::timeout(Duration::from_millis(250), rx).await;
         }
     }
@@ -1816,7 +1659,7 @@ impl WindowModeController {
         } else {
             self.exit_mini_mode_smooth(app, suspend, Some(player.state()), reduced_motion)
                 .await;
-            false
+            self.is_mini()
         }
     }
 
@@ -1882,21 +1725,30 @@ impl WindowModeController {
             None
         };
 
+        // Check reuse and invalidate the parked deadline as one operation. A
+        // queue build from the previous session must finish retiring first.
+        let lifecycle = self.inner.queue_build_lock.lock().await;
+        if suspend.is_quitting() {
+            return false;
+        }
         let existing_mini = self.reusable_mini_window(app);
         let gen = self.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst);
         self.reset_mini_transition_flags();
         self.inner
             .mini_reduced_motion
             .store(effective_reduced, Ordering::SeqCst);
         self.inner.resizing.store(false, Ordering::SeqCst);
         self.inner.mini.store(true, Ordering::SeqCst);
+        drop(lifecycle);
 
         if let Some(mini_win) = existing_mini {
-            // Warm reuse path: `mini-player` (and its shared WinRT Compositor & `mini-queue`) are
-            // already built and parked hidden. Run `main`'s fade-out in parallel with lightweight
-            // cloaked resume + `"mini:prepare"` (~5ms, zero CreateCoreWebView2Controller contention).
-            self.reset_queue_session_flags();
+            // Re-entry supersedes the pair's deadline, not the need to release
+            // an unused queue. Hide it even if the previous exit was interrupted.
+            if self.inner.queue_instance.load(Ordering::SeqCst) != 0 {
+                self.force_finalize_queue_close(app, true);
+            } else {
+                self.reset_queue_session_flags();
+            }
             self.start_main_fade_out_for_mini(app, suspend, gen, effective_reduced)
                 .await;
             let prepared_ok = self
@@ -1911,9 +1763,11 @@ impl WindowModeController {
                 )
                 .await;
 
-            if !prepared_ok || self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
-                drop(_building_guard);
+            if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
                 return false;
+            }
+            if !prepared_ok {
+                return self.rollback_failed_mini_enter(app, suspend, player.state());
             }
             drop(_building_guard);
 
@@ -1933,6 +1787,14 @@ impl WindowModeController {
         if !fade_ok || self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
             drop(_building_guard);
             return false;
+        }
+
+        let released = Self::wait_for_label_release(app, MINI_WINDOW_LABEL).await;
+        if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            return false;
+        }
+        if !released {
+            return self.rollback_failed_mini_enter(app, suspend, player.state());
         }
 
         let app_for_build = app.clone();
@@ -2009,6 +1871,9 @@ impl WindowModeController {
     }
 
     fn reusable_mini_window(&self, app: &AppHandle) -> Option<WebviewWindow> {
+        if self.inner.mini_instance.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
         let win = app.get_webview_window(MINI_WINDOW_LABEL)?;
         #[cfg(windows)]
         {
@@ -2037,13 +1902,7 @@ impl WindowModeController {
         reduced_motion: bool,
         player: &NativeAudioEngine,
     ) -> bool {
-        let was_suspended = self.inner.mini_suspended.load(Ordering::SeqCst);
-        self.resume_mini_webview_sync(mini_win).await;
-        #[cfg(windows)]
-        if was_suspended {
-            tokio::time::sleep(MINI_POST_RESUME_SETTLE).await;
-        }
-        let _ = was_suspended;
+        Self::reactivate_webview(mini_win).await;
 
         if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
             return false;
@@ -2140,35 +1999,6 @@ impl WindowModeController {
             },
         );
 
-        #[cfg(windows)]
-        if was_suspended {
-            let ctrl_retry = self.clone();
-            let app_retry = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(MINI_POST_RESUME_RETRY).await;
-                if ctrl_retry.inner.mini_gen.load(Ordering::SeqCst) == gen
-                    && ctrl_retry.is_mini()
-                    && !ctrl_retry.inner.mini_prepared.load(Ordering::SeqCst)
-                {
-                    if let Some(st) = app_retry.try_state::<crate::ipc::AppState>() {
-                        let _ = app_retry.emit_to(
-                            MINI_WINDOW_LABEL,
-                            "player:changed",
-                            st.player.state(),
-                        );
-                    }
-                    let _ = app_retry.emit_to(
-                        MINI_WINDOW_LABEL,
-                        "mini:prepare",
-                        MiniPrepareEvent {
-                            reduced_motion,
-                            seq: gen,
-                        },
-                    );
-                }
-            });
-        }
-
         true
     }
 
@@ -2181,6 +2011,8 @@ impl WindowModeController {
         self.inner.mini.store(false, Ordering::SeqCst);
         self.inner.mini_gen.fetch_add(1, Ordering::SeqCst);
         self.reset_mini_transition_flags();
+        self.reset_queue_flags();
+        self.cloak_and_destroy_mini_window_handles(app);
         let _ = app.emit_to("main", "window:miniMode", false);
         suspend.show_and_resume(app, Some(player_state));
         false
@@ -2561,25 +2393,24 @@ impl WindowModeController {
 
         self.set_mini_scale(mini_win.scale_factor().unwrap_or(1.0));
 
+        self.inner.mini_instance.store(gen, Ordering::SeqCst);
         #[cfg(windows)]
         let mini_hwnd_raw = if let Ok(hwnd) = mini_win.hwnd() {
             let raw = hwnd.0 as isize;
             self.inner.mini_hwnd.store(raw, Ordering::SeqCst);
-            self.inner.mini_suspended.store(false, Ordering::SeqCst);
             raw
         } else {
             0
         };
-        #[cfg(not(windows))]
-        let mini_hwnd_raw: isize = 0;
 
         #[cfg(windows)]
-        configure_mini_webview(&mini_win, self.clone(), app.clone(), suspend.clone());
+        configure_mini_webview(&mini_win, self.clone(), app.clone(), suspend.clone(), gen);
 
         #[cfg(windows)]
         self.attach_pill_backdrop(app, &mini_win, pill_width, gen);
 
         if self.inner.mini_gen.load(Ordering::SeqCst) != gen || !self.is_mini() {
+            self.inner.mini_instance.store(0, Ordering::SeqCst);
             self.inner.mini_hwnd.store(0, Ordering::SeqCst);
             self.detach_all_mini_backdrops(app);
             let _ = mini_win.destroy();
@@ -2605,8 +2436,7 @@ impl WindowModeController {
         let suspend_ev = suspend.clone();
         let mini_ev = mini_win.clone();
         mini_win.on_window_event(move |event| {
-            let is_current_mini = mini_hwnd_raw == 0
-                || ctrl_ev.inner.mini_hwnd.load(Ordering::SeqCst) == mini_hwnd_raw;
+            let is_current_mini = ctrl_ev.inner.mini_instance.load(Ordering::SeqCst) == gen;
             match event {
                 WindowEvent::Moved(pos) => {
                     if is_current_mini
@@ -2646,7 +2476,7 @@ impl WindowModeController {
                         );
                     }
                 }
-                WindowEvent::CloseRequested { api, .. } => {
+                WindowEvent::CloseRequested { api, .. } if is_current_mini => {
                     if !suspend_ev.is_quitting() {
                         api.prevent_close();
                         let latest = app_ev
@@ -2656,9 +2486,8 @@ impl WindowModeController {
                     }
                 }
                 WindowEvent::Destroyed if is_current_mini => {
+                    ctrl_ev.inner.mini_instance.store(0, Ordering::SeqCst);
                     ctrl_ev.inner.mini_hwnd.store(0, Ordering::SeqCst);
-                    ctrl_ev.inner.mini_suspended.store(false, Ordering::SeqCst);
-                    ctrl_ev.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst);
                     ctrl_ev.detach_all_mini_backdrops(&app_ev);
                     if let Some(q_win) = app_ev.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
                         let _ = q_win.destroy();
@@ -2697,8 +2526,9 @@ impl WindowModeController {
         }
     }
 
-    #[cfg(windows)]
-    async fn run_on_main_async<T: Send + 'static>(
+    // Lifecycle decisions must stay paired with their caller: timing out while
+    // the UI thread is busy would leave a queued open with no build or cleanup.
+    async fn on_ui_thread<T: Send + 'static>(
         app: &AppHandle,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
@@ -2711,10 +2541,17 @@ impl WindowModeController {
         {
             return None;
         }
-        tokio::time::timeout(Duration::from_secs(2), rx)
+        rx.await.ok()
+    }
+
+    #[cfg(windows)]
+    async fn run_on_main_async<T: Send + 'static>(
+        app: &AppHandle,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        tokio::time::timeout(Duration::from_secs(2), Self::on_ui_thread(app, f))
             .await
             .ok()?
-            .ok()
     }
 
     #[cfg(windows)]
@@ -2908,28 +2745,6 @@ impl WindowModeController {
     #[cfg(not(windows))]
     fn animate_queue_backdrop(&self, _: &AppHandle, _: bool, _: bool, _: bool) {}
 
-    /// Runs `animate_queue_on_ui_thread` and awaits its UI-thread commit so `MiniQueueApp.tsx`'s
-    /// alpha handoff (`0.94 -> 0.66`) only engages once WinRT blur is genuinely animating.
-    #[cfg(windows)]
-    async fn animate_queue_backdrop_sync(
-        &self,
-        app: &AppHandle,
-        open: bool,
-        side_up: bool,
-        reduced_motion: bool,
-    ) {
-        if !self.inner.native_blur.load(Ordering::SeqCst) {
-            return;
-        }
-        let _ = Self::run_on_main_async(app, move || {
-            crate::mini_backdrop::animate_queue_on_ui_thread(open, side_up, reduced_motion);
-        })
-        .await;
-    }
-
-    #[cfg(not(windows))]
-    async fn animate_queue_backdrop_sync(&self, _: &AppHandle, _: bool, _: bool, _: bool) {}
-
     #[cfg(windows)]
     fn hide_queue_backdrop(&self, app: &AppHandle) {
         if !self.inner.native_blur.load(Ordering::SeqCst) {
@@ -3079,9 +2894,6 @@ impl WindowModeController {
                     },
                 );
             });
-            if effective_reduced {
-                self.schedule_queue_prewarm(app, gen);
-            }
             return;
         }
         #[cfg(not(windows))]
@@ -3097,9 +2909,6 @@ impl WindowModeController {
                 reduced_motion: effective_reduced,
             },
         );
-        if effective_reduced {
-            self.schedule_queue_prewarm(app, gen);
-        }
     }
 
     fn commit_mini_reveal_for_gen(&self, app: &AppHandle, gen: u64, reduced_motion: bool) {
@@ -3138,15 +2947,11 @@ impl WindowModeController {
             let _ = effective_reduced;
             let _ = win.set_focus();
         }
-        // Lazily pre-warm the separate owned `mini-queue` ~250ms after `mini-player` commits
-        // so entering mini mode stays completely contention-free.
-        self.schedule_queue_prewarm(app, gen);
     }
 
     fn cloak_and_destroy_mini_window_handles(&self, app: &AppHandle) {
+        self.inner.mini_instance.store(0, Ordering::SeqCst);
         self.inner.mini_hwnd.store(0, Ordering::SeqCst);
-        self.inner.mini_suspended.store(false, Ordering::SeqCst);
-        self.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst);
         #[cfg(windows)]
         {
             if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
@@ -3170,8 +2975,8 @@ impl WindowModeController {
     }
 
     /// Parks `mini-player` and `mini-queue` hidden (`SW_HIDE`, cloaked, click-through, GPU blur
-    /// visuals at opacity 0) while preserving both WebView2 controllers and the shared Win11
-    /// `Compositor` for instant zero-stutter re-entry, then schedules idle `TrySuspend()` (~2-5 MB).
+    /// visuals at opacity 0). Keep the existing controllers and compositor for rapid
+    /// re-entry only; the parked pair shares one generation-guarded idle deadline.
     async fn park_mini_windows_hidden(&self, app: &AppHandle, exit_gen: u64) {
         #[cfg(windows)]
         {
@@ -3217,14 +3022,11 @@ impl WindowModeController {
         }
         if let Some(mini_win) = app.get_webview_window(MINI_WINDOW_LABEL) {
             self.mark_mini_inactive(&mini_win);
-            self.schedule_mini_suspend(app, exit_gen, MINI_PARK_SUSPEND_DELAY);
         }
         if let Some(q_win) = app.get_webview_window(MINI_QUEUE_WINDOW_LABEL) {
-            if self.inner.queue_ready.load(Ordering::SeqCst) {
-                self.mark_queue_inactive(&q_win);
-                self.schedule_queue_suspend(app, exit_gen, QUEUE_CLOSE_SUSPEND_DELAY);
-            }
+            self.mark_queue_inactive(&q_win, self.inner.queue_op_gen.load(Ordering::SeqCst));
         }
+        self.schedule_idle_release(app, exit_gen, IdleTarget::ParkedPair);
     }
 
     fn teardown_mini_windows(&self, app: &AppHandle) -> bool {
@@ -3246,7 +3048,7 @@ impl WindowModeController {
     /// 1. Immediately makes `mini-player` (& `mini-queue`) click-through and fades `mini-player`
     ///    OUT (`PillBackdrop` 140ms + `.shell` 180ms so bare blur NEVER lingers on exit!) while
     ///    pre-resuming `main` WebView2 and delivering the latest playback state in parallel.
-    /// 2. Cloaks and destroys `mini-player` & `mini-queue` cleanly once faded out (0 MB idle RAM).
+    /// 2. Parks the faded windows, destroying them after the warm re-entry grace.
     /// 3. Shows `main` at `LWA_ALPHA = 0` (preserving `WS_MAXIMIZE`), settles 2 vsync frames so
     ///    WebView2 commits a fresh live surface, smoothly fades `main` IN (`0 -> 255`, 200ms),
     ///    and cleanly strips `WS_EX_LAYERED` + restores DWM transitions.
@@ -3257,6 +3059,13 @@ impl WindowModeController {
         latest_state: Option<crate::models::PlayerState>,
         reduced_motion: bool,
     ) {
+        // Build before starting the fade so the existing animation never runs over
+        // an unpainted surface. A failed restore leaves the mini controls usable.
+        if !suspend.ensure_main_view(app).await {
+            return;
+        }
+        let latest_state = app.try_state::<crate::ipc::AppState>()
+            .map(|state| state.player.state()).or(latest_state);
         let effective_reduced = reduced_motion || crate::suspend::os_prefers_reduced_motion();
         let was_mini = self.inner.mini.swap(false, Ordering::SeqCst);
         if !was_mini {
@@ -3687,10 +3496,17 @@ fn transparent_mini_window_builder<'a>(
     {
         // WS_EX_NOREDIRECTIONBITMAP is required by Windows.UI.Composition HostBackdropBrush
         // so DWM composites the rounded Gaussian blur visuals underneath WebView2 cleanly.
-        let args = crate::shared_webview_browser_args();
-        builder
-            .additional_browser_args(&args)
-            .no_redirection_bitmap(true)
+        let builder = builder.no_redirection_bitmap(true);
+        // Keep the native Composition blur. The small transparent surfaces don't
+        // need a second hardware graphics context. Never mix different browser
+        // arguments in one profile, including an administrator-specified UDF.
+        if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+            if let Some(dir) = crate::audio::app_local_data_dir() {
+                return builder.data_directory(dir.join("compact"))
+                    .additional_browser_args("--disable-gpu");
+            }
+        }
+        builder.additional_browser_args(crate::SHARED_WEBVIEW_BROWSER_ARGS)
     }
     #[cfg(not(windows))]
     {
@@ -3940,8 +3756,18 @@ fn configure_mini_webview(
     ctrl: WindowModeController,
     app: AppHandle,
     suspend: SuspendController,
+    instance: u64,
 ) {
     crate::suspend::configure_transparent_app_webview(win, "/mini.html", move || {
+        if ctrl.inner.mini_instance.load(Ordering::SeqCst) != instance {
+            return;
+        }
+        if !ctrl.is_mini() {
+            // A parked renderer failure must not restore a minimized/hidden main.
+            ctrl.reset_queue_flags();
+            ctrl.cloak_and_destroy_mini_window_handles(&app);
+            return;
+        }
         let latest = app
             .try_state::<crate::ipc::AppState>()
             .map(|s| s.player.state());
@@ -3954,10 +3780,10 @@ fn configure_mini_queue_webview(
     win: &WebviewWindow,
     ctrl: WindowModeController,
     app: AppHandle,
-    q_hwnd_raw: isize,
+    instance: u64,
 ) {
     crate::suspend::configure_transparent_app_webview(win, "/mini-queue.html", move || {
-        ctrl.on_queue_process_failed(&app, q_hwnd_raw);
+        ctrl.on_queue_process_failed(&app, instance);
     });
 }
 
@@ -4013,58 +3839,43 @@ pub(crate) mod prop_bridge {
         ctrl.snapshot().map(|s| (s.mini_x, s.mini_y, s.mini_width))
     }
 
-    /// BE-13 + BE-11: Tests `WindowModeController` queue suspend generation guard and RAII `building`/`resizing` flags.
+    /// BE-13 + BE-11: Queue idle generation guard and RAII `building`/`resizing` flags.
     pub(crate) fn test_queue_suspend_gen_and_raii(ops: &[u8]) -> Result<(), String> {
         let ctrl = WindowModeController::new(None, None);
         ctrl.inner.mini.store(true, Ordering::SeqCst);
-        ctrl.inner.queue_ready.store(true, Ordering::SeqCst);
-        let mut mini_gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut scheduled_for: Option<(u64, u64)> = Some((mini_gen, sgen));
-        let mut queue_open = false;
+        let mut gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut scheduled = (gen, IdleTarget::ClosedQueue { op: 0 });
 
         for &op in ops {
             match op % 5 {
                 0 => {
-                    // Schedule a fresh suspend token while queue is closed
-                    queue_open = false;
                     ctrl.inner.queue_open.store(false, Ordering::SeqCst);
-                    sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                    scheduled_for = Some((mini_gen, sgen));
-                    if !ctrl.can_suspend_queue(mini_gen, sgen) {
-                        return Err("fresh queue suspend gen rejected while closed".into());
+                    let op = ctrl.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    scheduled = (gen, IdleTarget::ClosedQueue { op });
+                    if !ctrl.can_release(scheduled.0, scheduled.1) {
+                        return Err("fresh queue idle generation rejected while closed".into());
                     }
                 }
                 1 => {
-                    // Concurrent set_queue_open(true) bumps queue_suspend_gen BEFORE setting queue_open!
-                    sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                    if let Some((sg_m, sg_s)) = scheduled_for {
-                        if sg_s != sgen && ctrl.can_suspend_queue(sg_m, sg_s) {
-                            return Err("BE-13: stale queue suspend gen allowed after wakeup bump!".into());
-                        }
+                    // Opening cancels cleanup before queue_open becomes true.
+                    ctrl.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
+                    if ctrl.can_release(scheduled.0, scheduled.1) {
+                        return Err("BE-13: stale queue release allowed after open request".into());
                     }
                 }
                 2 => {
-                    queue_open = true;
                     ctrl.inner.queue_open.store(true, Ordering::SeqCst);
-                    if let Some((sg_m, sg_s)) = scheduled_for {
-                        if ctrl.can_suspend_queue(sg_m, sg_s) {
-                            return Err("BE-13: queue suspend allowed while queue_open == true".into());
-                        }
+                    if ctrl.can_release(scheduled.0, scheduled.1) {
+                        return Err("BE-13: release allowed while queue was open".into());
                     }
                 }
                 3 => {
-                    // Mini generation changes -> previous suspend token invalidated
-                    mini_gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                    if let Some((sg_m, sg_s)) = scheduled_for {
-                        if sg_m != mini_gen && ctrl.can_suspend_queue(sg_m, sg_s) {
-                            return Err("BE-13: stale mini_gen allowed queue suspend".into());
-                        }
+                    gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    if ctrl.can_release(scheduled.0, scheduled.1) {
+                        return Err("BE-13: stale mini generation allowed queue release".into());
                     }
                 }
                 _ => {
-                    // BE-11: RAII guard on building & resizing always resets on normal drop
-                    let _ = queue_open;
                     if ctrl.inner.building.swap(true, Ordering::SeqCst) {
                         return Err("BE-11: building flag already locked".into());
                     }
@@ -4449,18 +4260,25 @@ mod tests {
     }
 
     #[test]
-    fn queue_suspend_gen_and_raii_flag_guards_prevent_be13_and_be11_races() {
+    fn canceled_cold_queue_is_reclaimable_but_reopening_invalidates_its_deadline() {
         let ctrl = WindowModeController::new(None, None);
         ctrl.inner.mini.store(true, Ordering::SeqCst);
-        ctrl.inner.queue_ready.store(true, Ordering::SeqCst);
         let gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        assert!(ctrl.can_suspend_queue(gen, sgen));
-
-        // Simulate set_queue_open(true) bumping queue_suspend_gen BEFORE queue_open becomes true:
-        ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst);
+        let op = ctrl.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let target = IdleTarget::ClosedQueue { op };
+        // A canceled first open may never reach mini_queue_ready.
+        assert!(ctrl.can_release(gen, target));
+        ctrl.inner.queue_closing.store(true, Ordering::SeqCst);
+        assert!(!ctrl.can_release(gen, target));
+        ctrl.inner.queue_closing.store(false, Ordering::SeqCst);
+        ctrl.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst);
         assert!(!ctrl.is_queue_open());
-        assert!(!ctrl.can_suspend_queue(gen, sgen));
+        assert!(!ctrl.can_release(gen, target));
+    }
+
+    #[test]
+    fn building_flag_clears_on_early_drop() {
+        let ctrl = WindowModeController::new(None, None);
 
         // BE-11 RAII guard always clears flag on early drop.
         assert!(!ctrl.inner.building.swap(true, Ordering::SeqCst));
@@ -4575,9 +4393,7 @@ mod tests {
         assert!(!ctrl.inner.mini_commit_acked.load(Ordering::SeqCst));
         assert!(!ctrl.inner.mini_reduced_motion.load(Ordering::SeqCst));
 
-        // Persistent parked reuse: `reset_queue_session_flags` preserves live `queue_hwnd` & `queue_ready`,
-        // and `can_suspend_mini` / `can_suspend_queue` allow idle suspend when parked in main mode
-        // while strictly invalidating stale tokens when `mini_gen` or `mini_suspend_gen` changes.
+        // Parking preserves a built queue for warm re-entry.
         ctrl.inner.queue_hwnd.store(12345, Ordering::SeqCst);
         ctrl.inner.queue_ready.store(true, Ordering::SeqCst);
         ctrl.inner.queue_open.store(true, Ordering::SeqCst);
@@ -4588,16 +4404,17 @@ mod tests {
         assert_eq!(ctrl.inner.queue_hwnd.load(Ordering::SeqCst), 12345);
         assert!(ctrl.inner.queue_ready.load(Ordering::SeqCst));
 
-        let m_sgen = ctrl.inner.mini_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let q_sgen = ctrl.inner.queue_suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        assert!(ctrl.can_suspend_mini(park_gen, m_sgen));
-        assert!(ctrl.can_suspend_queue(park_gen, q_sgen));
+        assert!(ctrl.can_release(park_gen, IdleTarget::ParkedPair));
 
-        // Re-entering mini mode bumps mini_gen and immediately cancels both parked suspends!
+        // A warm re-entry saves the pill, but its unused queue can still expire.
         ctrl.inner.mini.store(true, Ordering::SeqCst);
-        let _reenter_gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        assert!(!ctrl.can_suspend_mini(park_gen, m_sgen));
-        assert!(!ctrl.can_suspend_queue(park_gen, q_sgen));
+        let reenter_gen = ctrl.inner.mini_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let op = ctrl.inner.queue_op_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(!ctrl.can_release(park_gen, IdleTarget::ParkedPair));
+        assert!(ctrl.can_release(reenter_gen, IdleTarget::ClosedQueue { op }));
+        ctrl.inner.mini.store(false, Ordering::SeqCst);
+        assert!(!ctrl.can_release(park_gen, IdleTarget::ParkedPair));
+        assert!(!ctrl.can_release(reenter_gen, IdleTarget::ClosedQueue { op }));
     }
 
     #[cfg(windows)]

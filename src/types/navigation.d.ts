@@ -6,8 +6,14 @@
 interface NavigationHistoryEntryKey {
   /** 기록 항목마다 고유하고, 뒤로·앞으로 가기로 돌아와도 같다. */
   readonly key: string;
+  readonly url: string | null;
+  readonly index: number;
 }
 
 interface Window {
-  readonly navigation?: { readonly currentEntry: NavigationHistoryEntryKey | null };
+  readonly navigation?: {
+    readonly currentEntry: NavigationHistoryEntryKey | null;
+    entries(): NavigationHistoryEntryKey[];
+    traverseTo(key: string): { finished: Promise<NavigationHistoryEntryKey> };
+  };
 }

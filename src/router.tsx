@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { api } from "@/lib/api";
+import { playVideoId } from "@/lib/routes";
 import { RenderBoundary } from "@/components/RenderBoundary";
 
 /**
@@ -219,6 +220,61 @@ const router = {
   back: () => window.history.back(),
   forward: () => window.history.forward(),
 };
+
+export type SavedNavigation = { urls: string[]; index: number; scroll: number };
+
+/** Preserve the back/forward stack only for this running instance. Never persist
+ * search terms, drafts or history to the playback file. */
+export function captureNavigation(): SavedNavigation | null {
+  const nav = window.navigation;
+  if (!nav?.currentEntry) return null;
+  const urls: string[] = [];
+  for (const item of nav.entries()) {
+    if (!item.url) return null;
+    const url = new URL(item.url);
+    const path = url.pathname + url.search;
+    if (url.origin !== location.origin || !isAppPath(path)) return null;
+    urls.push(path);
+  }
+  const index = nav.currentEntry.index;
+  if (urls[index] !== currentAddress()) return null;
+  const page = [...document.querySelectorAll<HTMLElement>("[data-page-scroll]")].find((el) => el.getClientRects().length);
+  return { urls, index, scroll: page?.scrollTop ?? 0 };
+}
+
+export async function restoreNavigation({ urls, index, scroll }: SavedNavigation): Promise<void> {
+  if (!urls[index] || !urls.every(isAppPath)) return;
+  router.replace(urls[0]);
+  for (let i = 1; i < urls.length; i++) {
+    if (playVideoId(urls[i])) setAddress("push", urls[i], { nowPlayingPanel: true });
+    else router.push(urls[i]);
+  }
+  const nav = window.navigation;
+  if (nav && index < urls.length - 1) {
+    const key = nav.entries()[index]?.key;
+    if (key) await nav.traverseTo(key).finished;
+  }
+  if (!scroll) return;
+  // Lazy pages may have only a backdrop on the first commit. Stop once the
+  // saved position is available or the user takes control.
+  const abort = new AbortController();
+  const stop = () => {
+    observer.disconnect();
+    window.clearTimeout(timeout);
+    abort.abort();
+  };
+  const observer = new MutationObserver(() => {
+    const page = document.querySelector<HTMLElement>("[data-page-scroll]");
+    if (!page || page.scrollHeight - page.clientHeight < scroll) return;
+    page.scrollTop = scroll;
+    stop();
+  });
+  const timeout = window.setTimeout(stop, 5000);
+  for (const event of ["pointerdown", "wheel", "keydown", "popstate"]) {
+    window.addEventListener(event, stop, { capture: true, passive: true, signal: abort.signal });
+  }
+  observer.observe(document.getElementById("root")!, { subtree: true, childList: true });
+}
 
 export function useRouter(): typeof router {
   return router;

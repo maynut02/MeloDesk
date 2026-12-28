@@ -11,6 +11,7 @@ import {
 import { InfoIcon, NextIcon, PreviousIcon, QueueIcon } from "@/components/icons";
 import button from "@/components/Button.module.css";
 import { PlaybackButton } from "./PlaybackButton";
+import { useReducedMotion } from "@/lib/motion";
 import { useSidePanel } from "@/lib/settings";
 import { useDockable } from "@/lib/sidePanels";
 import type { LyricLine, Song } from "@/lib/song";
@@ -76,6 +77,7 @@ function areMiniPlayerPropsEqual(prev: Props, next: Props): boolean {
 export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert, onExpand, onToggleQueue }: Props) {
   const queueOpen = useSidePanel("queue");
   const dockable = useDockable();
+  const reducedMotion = useReducedMotion();
   const track = useTrackSkip(player);
   const alone = track.count < 2;
   const rootRef = useRef<HTMLDivElement>(null);
@@ -120,6 +122,8 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
         <button
           type="button"
           className={styles.expand}
+          data-marquee-trigger=""
+          title={reducedMotion ? song.title : undefined}
           aria-label={`재생 화면 열기: ${song.title}`}
           {...swipe.handlers}
           onClick={(event) => {
@@ -142,6 +146,7 @@ export const MiniPlayer = memo(function MiniPlayer({ song, player, clock, inert,
           </span>
         </button>
         <MiniNowLine
+          reveal={reducedMotion ? "self" : "expand"}
           title={song.title}
           artist={song.artist}
           error={player.error}

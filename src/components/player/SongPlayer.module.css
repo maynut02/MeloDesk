@@ -317,7 +317,7 @@
 }
 
 .lyricTeaserContent[data-swapped] {
-  animation: lyric-line-in 260ms var(--ease-out) both;
+  animation: lyric-line-in 260ms var(--ease-out) backwards;
 }
 
 .lyricTeaserText {

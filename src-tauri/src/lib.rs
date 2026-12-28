@@ -1,6 +1,8 @@
 pub mod account;
 pub mod ai_translate;
 pub mod audio;
+mod background;
+mod background_queue;
 pub mod cache;
 pub mod db;
 #[cfg(all(debug_assertions, feature = "e2e"))]
@@ -36,12 +38,13 @@ pub(crate) mod proptests;
 use account::{AccountManager, ACCOUNT_CHANGED_EVENT};
 use ai_translate::AiTranslateManager;
 use audio::{AudioEngineCallbacks, NativeAudioEngine};
+use background::{dispatch, Background, Transport};
 use cache::LookupCache;
 use db::Database;
 use innertube::InnerTube;
 use ipc::{
     ipc_call, mini_queue_ready, mini_ready, mini_set_queue_open, mini_start_resize, tray_close,
-    tray_playing, tray_run, tray_show, AppState,
+    tray_status, tray_run, tray_show, AppState,
 };
 use models::{PlayerKey, PlayerStatus};
 use music::MusicService;
@@ -114,27 +117,11 @@ pub(crate) fn is_allowed_app_page_navigation(uri: &str, expected_path: &str) -> 
     url::Url::parse(uri).is_ok_and(|url| is_allowed_app_page_url(&url, expected_path))
 }
 
-#[cfg(any(windows, test))]
-fn merge_webview_browser_args(existing: Option<&str>) -> String {
-    // Prevent Chromium Viz / DirectComposition partial-swap scissor rects from
-    // clipping underneath CSS `backdrop-filter: blur(...)` surfaces (which
-    // otherwise sample stale previous-frame foreground pixels across
-    // `PageScroll`/`SidePanel` RenderPass boundaries).
-    const FLAG: &str = "--ui-disable-partial-swap";
-    match existing.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(trimmed) if trimmed.split_whitespace().any(|tok| tok == FLAG) => trimmed.to_string(),
-        Some(trimmed) => format!("{trimmed} {FLAG}"),
-        None => FLAG.to_string(),
-    }
-}
-
-/// Shared WebView2 browser arguments for all app windows using the default user data folder.
-/// Every window sharing the same WebView2 environment MUST pass identical arguments.
+// All WebViews sharing the same profile need identical arguments. An explicit
+// empty list avoids Wry disabling SmartScreen. WebView2 reads the environment
+// itself; don't force the entire window to be swapped for every small update.
 #[cfg(windows)]
-pub(crate) fn shared_webview_browser_args() -> String {
-    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
-    merge_webview_browser_args(existing.as_deref())
-}
+pub(crate) const SHARED_WEBVIEW_BROWSER_ARGS: &str = "";
 
 fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -324,6 +311,20 @@ pub(crate) fn teardown_aux_windows(
     }
 }
 
+fn emit_mini<T: serde::Serialize>(
+    app: &tauri::AppHandle,
+    wm: &WindowModeController,
+    event: &'static str,
+    payload: &T,
+) {
+    if wm.is_mini() {
+        let _ = app.emit_to(MINI_WINDOW_LABEL, event, payload);
+        if wm.is_queue_open() {
+            let _ = app.emit_to(MINI_QUEUE_WINDOW_LABEL, event, payload);
+        }
+    }
+}
+
 fn emit_window_state<T: serde::Serialize + Clone + Send + 'static>(
     app: &tauri::AppHandle,
     suspend: &SuspendController,
@@ -332,12 +333,7 @@ fn emit_window_state<T: serde::Serialize + Clone + Send + 'static>(
     payload: T,
     wake_main: bool,
 ) {
-    if wm.is_mini() {
-        let _ = app.emit_to(MINI_WINDOW_LABEL, event, &payload);
-        if wm.is_queue_open() {
-            let _ = app.emit_to(MINI_QUEUE_WINDOW_LABEL, event, &payload);
-        }
-    }
+    emit_mini(app, wm, event, &payload);
     if wake_main {
         suspend.deliver_to_main(app, move |h| {
             let _ = h.emit_to("main", event, payload);
@@ -449,6 +445,7 @@ pub fn run() {
             }
             let search = Arc::new(SearchService::new(yt.clone()));
             let suspend = SuspendController::new();
+            let background = Background::new(data_dir.join("background_playback.json"));
             let taskbar = TaskbarController::new(http.clone());
             let tray = TrayController::new();
             let updater = UpdateManager::new();
@@ -464,9 +461,7 @@ pub fn run() {
             let tray_for_player = tray.clone();
             let wm_for_player = window_mode.clone();
             let app_for_key = app.handle().clone();
-            let suspend_for_key = suspend.clone();
             let app_for_xfade = app.handle().clone();
-            let suspend_for_xfade = suspend.clone();
             let account_for_cookie = account.clone();
 
             let runtime = tauri::async_runtime::handle().inner().clone();
@@ -482,8 +477,12 @@ pub fn run() {
                         taskbar_for_player.on_playback_state(&app_handle, has_track, playing);
                         tray_for_player.notify_playing(&app_handle, playing);
 
-                        let wake_main =
-                            matches!(state.status, PlayerStatus::Ended | PlayerStatus::Error);
+                        if state.status == PlayerStatus::Ended {
+                            emit_mini(&app_handle, &wm_for_player, "player:changed", &state);
+                            dispatch(&app_handle, Transport::Ended(state));
+                            return;
+                        }
+                        let wake_main = state.status == PlayerStatus::Error;
                         emit_window_state(
                             &app_handle,
                             &suspend_for_player,
@@ -494,14 +493,10 @@ pub fn run() {
                         );
                     }),
                     on_key: Arc::new(move |key: PlayerKey| {
-                        suspend_for_key.deliver_to_main(&app_for_key, move |h| {
-                            let _ = h.emit_to("main", "player:key", key);
-                        });
+                        dispatch(&app_for_key, Transport::Key(key));
                     }),
                     on_crossfaded: Arc::new(move |video_id: String| {
-                        suspend_for_xfade.deliver_to_main(&app_for_xfade, move |h| {
-                            let _ = h.emit_to("main", "player:crossfaded", video_id);
-                        });
+                        dispatch(&app_for_xfade, Transport::Crossfaded(video_id));
                     }),
                 },
             ));
@@ -618,14 +613,15 @@ pub fn run() {
                     let _ = win.set_focus();
                 }
             });
+            if background.has_saved_playback() {
+                main_builder = main_builder.initialization_script(background::RESTORE_SCRIPT);
+            }
             if let Some(icon) = app.default_window_icon().cloned() {
                 main_builder = main_builder.icon(icon)?;
             }
             #[cfg(windows)]
-            let main_browser_args = shared_webview_browser_args();
-            #[cfg(windows)]
             {
-                main_builder = main_builder.additional_browser_args(&main_browser_args);
+                main_builder = main_builder.additional_browser_args(SHARED_WEBVIEW_BROWSER_ARGS);
             }
             let main_win = main_builder.build()?;
 
@@ -656,14 +652,11 @@ pub fn run() {
             }));
             let player_for_tb = player.clone();
             let app_for_tb = app.handle().clone();
-            let suspend_for_tb = suspend.clone();
             taskbar.attach(
                 &main_win,
                 Arc::new(move |action| match action {
                     TaskbarAction::Previous => {
-                        suspend_for_tb.deliver_to_main(&app_for_tb, |h| {
-                            let _ = h.emit_to("main", "player:key", PlayerKey::Previous);
-                        });
+                        dispatch(&app_for_tb, Transport::Key(PlayerKey::Previous));
                     }
                     TaskbarAction::TogglePlayPause => {
                         if player_for_tb.state().status.is_playing() {
@@ -673,9 +666,7 @@ pub fn run() {
                         }
                     }
                     TaskbarAction::Next => {
-                        suspend_for_tb.deliver_to_main(&app_for_tb, |h| {
-                            let _ = h.emit_to("main", "player:key", PlayerKey::Next);
-                        });
+                        dispatch(&app_for_tb, Transport::Key(PlayerKey::Next));
                     }
                 }),
             );
@@ -742,8 +733,9 @@ pub fn run() {
                             let app_min = app_ev.clone();
                             let suspend_min = suspend_ev.clone();
                             let taskbar_min = taskbar_ev.clone();
+                            let Some(view) = app_ev.get_webview_window("main") else { return };
                             taskbar_ev.capture_then(
-                                win_ev.clone(),
+                                view,
                                 std::time::Duration::from_millis(160),
                                 move || {
                                     if app_min
@@ -792,6 +784,7 @@ pub fn run() {
                         suspend_ev.hide_and_schedule_suspend(&app_ev);
                     } else {
                         suspend_ev.mark_quitting();
+                        app_ev.state::<AppState>().background.save_on_quit(player_ev.state());
                         teardown_aux_windows(&app_ev, &wm_ev, &tray_ev);
                         player_ev.shutdown_airplay();
                         player_ev.dispose();
@@ -810,6 +803,7 @@ pub fn run() {
 
             app.manage(AppState {
                 db,
+                background,
                 lyrics_backup: Default::default(),
                 cache,
                 account,
@@ -829,7 +823,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             ipc_call,
-            tray_playing,
+            suspend::window_set_idle,
+            background::background_restore,
+            background::background_ready,
+            background::mini_publish,
+            background::mini_tracks,
+            background::mini_sound,
+            tray_status,
             tray_show,
             tray_run,
             tray_close,
@@ -838,8 +838,14 @@ pub fn run() {
             mini_start_resize,
             mini_set_queue_open
         ])
-        .run(context)
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            #[cfg(windows)]
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                mini_backdrop::drain_before_exit(app, code, &api);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -852,9 +858,6 @@ pub(crate) mod prop_bridge {
     }
     pub(crate) fn is_blocked_ipv6(ip: std::net::Ipv6Addr) -> bool {
         super::is_blocked_ipv6(ip)
-    }
-    pub(crate) fn merge_webview_browser_args(existing: Option<&str>) -> String {
-        super::merge_webview_browser_args(existing)
     }
 }
 
@@ -1021,25 +1024,5 @@ mod tests {
         assert!(read_bounded_bytes(big_resp, 20).await.is_err());
 
         let _ = server.await;
-    }
-
-    #[test]
-    fn shared_webview_browser_args_merges_partial_swap_flag_without_duplication() {
-        assert_eq!(
-            merge_webview_browser_args(None),
-            "--ui-disable-partial-swap"
-        );
-        assert_eq!(
-            merge_webview_browser_args(Some("   ")),
-            "--ui-disable-partial-swap"
-        );
-        assert_eq!(
-            merge_webview_browser_args(Some("--remote-debugging-port=9222")),
-            "--remote-debugging-port=9222 --ui-disable-partial-swap"
-        );
-        assert_eq!(
-            merge_webview_browser_args(Some("--ui-disable-partial-swap --foo")),
-            "--ui-disable-partial-swap --foo"
-        );
     }
 }

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { checkpoint, finishPlaybackRestore, livePlayback, publishMiniQueue, takeMiniSound } from "@/lib/backgroundPlayback";
 import { api } from "@/lib/api";
 import { useQueueLoads } from "./useQueueLoads";
 import { loadCollection } from "@/lib/library";
@@ -98,6 +99,7 @@ function freshTracks(queue: Queue, tracks: readonly Track[]): Track[] {
  */
 type InitialBoot = {
   playId: string | null;
+  liveRepeat?: RepeatMode;
   pending?: QueueContinuation[];
   queue: Queue;
   song: Song | null;
@@ -113,6 +115,21 @@ type InitialBoot = {
  */
 function computeInitialBoot(): InitialBoot {
   const playId = playVideoId(window.location.pathname);
+  const resume = livePlayback();
+  if (resume) {
+    const { queue, repeat } = resume.plan;
+    const current = queue.tracks[queue.index];
+    return {
+      playId,
+      queue,
+      liveRepeat: repeat,
+      song: previewSong(current.videoId, current),
+      autoplay: false,
+      wantedId: current.videoId,
+      shownId: current.videoId,
+      needsFetchId: current.videoId,
+    };
+  }
   const stored = readStoredQueue();
 
   if (playId !== null) {
@@ -166,7 +183,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   /** 주소가 재생 화면(/play/영상ID)인지. 곡이 있을 때만 패널이 덮는다(없는 영상의 404 화면은 덮지 않는다). */
   const [onPlayPath, setOnPlayPath] = useState(boot.playId !== null);
   const [queue, setQueue] = useState<Queue>(boot.queue);
-  const [repeat, setRepeat] = useState<RepeatMode>("off");
+  const [repeat, setRepeat] = useState<RepeatMode>(boot.liveRepeat ?? "off");
   /**
    * 플레이어를 만들자마자 재생할지. 되살린 목록을 미니 플레이어로 띄워 둘 때만 끈다(앱을 켠 것만으로 소리가 나지 않게).
    * 곡을 고르면 다시 켠다. 플레이어를 아직 만들기 전에 고른 곡도 바로 재생되게 하려는 것이다.
@@ -174,7 +191,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   const [autoplay, setAutoplay] = useState(boot.autoplay);
   /** 동작(play, skip 등)이 읽는 지금 값. 동작은 다시 만들지 않으므로 state 대신 여기서 읽는다. */
   const queueRef = useRef<Queue>(boot.queue);
-  const repeatRef = useRef<RepeatMode>("off");
+  const repeatRef = useRef<RepeatMode>(repeat);
   /** 지금 곡을 다시 틀어 달라고 한 횟수. 플레이어는 영상 ID가 바뀔 때만 스스로 재생을 시작한다. */
   const [playRequest, setPlayRequest] = useState(0);
   /** 자동 재생(설정)을 켜 두었는지. 동작(skip)이 읽는다. */
@@ -183,6 +200,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   const generationRef = useRef(0);
   /** 대기 중인 목록 재생만 취소한다. 직접 다른 곡을 골라도 현재 목록의 이어받기는 계속한다. */
   const collectionRequestRef = useRef(0);
+  const loadingCollection = useRef<number | null>(null);
   /** 믹스 곡을 받고 있다. 그동안은 자동 재생 곡을 묻지 않는다. 목록과 함께 저장하지 않아, 그사이 앱을 꺼도 다음에 묻는다. */
   const [mixing, setMixing] = useState(false);
   /** 자동 재생 곡을 받지 못한 물은 곡과 그때 띄운 곡. 같은 곡을 띄운 동안은 다시 묻지 않고, 곡이 바뀌면 묻는다. */
@@ -211,6 +229,24 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   const { queueLoad: pendingLoad, loadQueue, retryQueue, watchPlaylist, pendingLoads, cancelLoads, hasLoads } =
     useQueueLoads(queue, queueRef, commitQueue, boot.pending);
   const queueLoad = pendingLoad ?? (mixing ? "loading" : null);
+  const inMini = useRef(false);
+  useLayoutEffect(() => {
+    window.__MELODESK_CHECKPOINT__ = () => {
+      if (mixing || hasLoads() || collapsingRef.current || wantedRef.current !== shownRef.current ||
+          loadingCollection.current === collectionRequestRef.current) return null;
+      return checkpoint(queueRef.current, repeatRef.current, upNextRef.current);
+    };
+    return () => { delete window.__MELODESK_CHECKPOINT__; };
+  }, [mixing, hasLoads]);
+
+  useEffect(() => api.onWindowMiniMode((mini) => {
+    inMini.current = mini;
+    publishMiniQueue(mini ? queueRef.current : null);
+    if (!mini) takeMiniSound();
+  }), []);
+  useLayoutEffect(() => {
+    if (inMini.current) publishMiniQueue(queue);
+  }, [queue]);
   const cancelRequests = useCallback((pending?: readonly QueueContinuation[]) => {
     generationRef.current += 1;
     collectionRequestRef.current += 1;
@@ -223,12 +259,13 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
 
   // 앱 시작 시 저장된 오디오 품질·크로스페이드·볼륨 평준화·이퀄라이저·AirPlay 지연 설정을 재생 엔진에 한 번 맞춰 둔다.
   useEffect(() => {
+    if (boot.liveRepeat !== undefined) return;
     void api.setQuality(getAudioQuality()).catch(() => {});
     void api.setCrossfade(getCrossfadeSeconds()).catch(() => {});
     void api.setNormalize(getNormalize()).catch(() => {});
     void api.setEq(getEqBands()).catch(() => {});
     void api.setAirPlayLatency(getAirPlayLatencyMs()).catch(() => {});
-  }, []);
+  }, [boot]);
 
   /** 재생하려는 곡을 바꾼다. 한 곡 반복은 그 곡에만 건 것이라 끈다. */
   const want = useCallback((videoId: string) => {
@@ -469,7 +506,10 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
   const playCollection = useCallback<NowPlayingApi["playCollection"]>(async (kind, id, shuffle) => {
     const generation = generationRef.current;
     const request = ++collectionRequestRef.current;
-    const collection = await loadCollection(kind, id, shuffle);
+    loadingCollection.current = request;
+    const collection = await loadCollection(kind, id, shuffle).finally(() => {
+      if (loadingCollection.current === request) loadingCollection.current = null;
+    });
     if (!collection || generation !== generationRef.current || request !== collectionRequestRef.current) return;
     if (!collection.tracks.length) {
       showToast(collection.playlistProgress ? "곡을 불러오지 못했습니다. 다시 시도해 주세요." : "재생할 수 있는 곡이 없습니다.");
@@ -544,6 +584,7 @@ export function NowPlayingProvider({ children }: { children: ReactNode }) {
 
   // 미니 플레이어 재생목록에서 곡을 선택하면 메인 창이 숨겨져 있어도 즉시 해당 곡으로 전환한다.
   useEffect(() => api.onPlayerJumpTo(jumpTo), [jumpTo]);
+  useEffect(finishPlaybackRestore, []);
 
   const skip = useCallback(
     (step: 1 | -1, automatic = false) => {
@@ -761,7 +802,7 @@ function PanelForPath({
 export function PageLayer({ children }: { children: ReactNode }) {
   const covered = useCovered();
   return (
-    <div style={{ display: "contents" }} inert={covered}>
+    <div style={{ display: "contents" }} data-page-layer="" inert={covered}>
       {children}
     </div>
   );
