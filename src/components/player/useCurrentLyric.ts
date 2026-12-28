@@ -1,28 +1,23 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { locate, nextLyricCueMs } from "@/lib/lyrics";
 import type { LyricLine } from "@/lib/song";
 import type { Clock } from "./usePlaybackClock";
 
-/** 지금 부르는 가사 줄(번호와 글자). 첫 줄 전, 간주 중, 빈 줄이면 null이다. 줄 경계 시각에만 깨어난다. */
-export function useCurrentLyric(lines: readonly LyricLine[], clock: Clock): { index: number; text: string } | null {
-  const [index, setIndex] = useState(-1);
-  const indexRef = useRef(-1);
+/** 첫 줄 전·간주·빈 줄은 null. 같은 가사가 이어질 때는 줄 번호가 달라도 표시가 바뀌지 않는다. */
+export function useCurrentLyric(lines: readonly LyricLine[] | null, clock: Clock): string | null {
+  const [text, setText] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (lines.length === 0) return;
+  // 구독 즉시 현재 시각을 받는다. 곡 교체나 오류 복구 때 이전 가사가 한 프레임 보이지 않게 한다.
+  useLayoutEffect(() => {
+    if (!lines?.length) return;
     return clock.subscribeCue(
       (ms) => nextLyricCueMs(lines, ms),
       (ms) => {
-        const position = locate(lines, ms);
-        const next = position.interludeBefore === null ? position.index : -1;
-        if (next !== indexRef.current) {
-          indexRef.current = next;
-          setIndex(next);
-        }
+        const { index, interludeBefore } = locate(lines, ms);
+        setText(interludeBefore === null ? lines[index]?.text || null : null);
       },
     );
   }, [clock, lines]);
 
-  const text = lines[index]?.text;
-  return text ? { index, text } : null;
+  return lines?.length ? text : null;
 }

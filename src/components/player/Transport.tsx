@@ -64,7 +64,7 @@ type Props = {
   song: Song;
   player: Player;
   clock: Clock;
-  /** 재생 화면이 펼쳐져 보이는지. 접혀 있는 동안은 진행 막대 GPU 애니메이션을 멈춘다. */
+  /** 재생 화면이 펼쳐져 보이는지. 접혀 있는 동안은 진행 막대를 갱신하지 않는다. */
   active: boolean;
   /** 서랍(현재 재생목록·관련 항목)이 열려 컴팩트 모드로 압축됐는지 */
   compact?: boolean;
@@ -252,10 +252,10 @@ export const Transport = memo(function Transport({
         <div className={styles.metaText}>
           {!compact && !player.error ? notice : null}
           <h1 className={styles.title}>
-            <MarqueeText text={song.title} />
+            <MarqueeText text={song.title} reveal="self" />
           </h1>
           <p className={styles.artist}>
-            <ArtistLine names={song.artists} ids={song.info?.artistIds} fallback={song.artist} />
+            <ArtistLine names={song.artists} ids={song.info?.artistIds} fallback={song.artist} reveal="self" />
           </p>
         </div>
         {!compact ? (
@@ -363,7 +363,7 @@ const TransportProgress = memo(function TransportProgress({
   const [scrubbing, setScrubbing] = useState(false);
   const shownSecRef = useRef(-1);
 
-  // 재생 위치 막대 채움은 순수 GPU 합성기 WAAPI(scaleX, 120fps·144fps+, JS 0Hz)로 흐른다.
+  // 평소에는 다음 물리 픽셀에서만, 스크럽 중에는 입력마다 채움을 갱신한다.
   useProgressBarAnimation(seekFillRef, clock, { active: active && advancing, durationMs, scrubbing });
 
   const writeTimeText = useCallback((sec: number, durMs: number) => {
@@ -578,7 +578,7 @@ export const VolumeControl = memo(function VolumeControl({ player, className }: 
 type SliderProps = ComponentProps<"input"> & {
   /** 막대 위 한 점(0 왼쪽 끝 ~ 1 오른쪽 끝)의 값을 말풍선에 적을 글자로 바꾼다. */
   tip: (ratio: number) => string;
-  /** 채운 비율(0~1). 넘기지 않으면 부르는 쪽이 fillRef의 scaleX를 120fps+로 직접 고친다. */
+  /** 채운 비율(0~1). 넘기지 않으면 부르는 쪽이 fillRef의 scaleX를 직접 고친다. */
   ratio?: number;
   /** 음소거 시 저장된 음량 위치를 은은히 비추는 고스트 막대 비율(0~1). */
   ghostRatio?: number;
@@ -587,7 +587,7 @@ type SliderProps = ComponentProps<"input"> & {
   smoothFill?: boolean;
   scrubbing?: boolean;
   fillRef?: Ref<HTMLDivElement>;
-  /** 재생 중 채움이 120fps+로 움직이고 있는지(GPU 합성기 승격 힌트). */
+  /** 재생 중 채움이 바뀌는지(GPU 합성기 승격 힌트). */
   playing?: boolean;
 };
 

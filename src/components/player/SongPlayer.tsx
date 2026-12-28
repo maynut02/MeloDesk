@@ -120,7 +120,7 @@ type Props = {
   player: Player;
   clock: Clock;
   colors: BackdropColors | null;
-  /** 재생 화면이 펼쳐져 보이는지. 접혀 있는 동안은 배경·진행 막대 GPU 애니메이션을 멈춘다. */
+  /** 재생 화면이 펼쳐져 보이는지. 접혀 있는 동안은 배경 효과와 진행 막대 갱신을 멈춘다. */
   active: boolean;
   /** 왼쪽 영역의 서랍(현재 재생목록 · 관련 항목)이 펼쳐져 있는지 */
   drawerOpen: boolean;

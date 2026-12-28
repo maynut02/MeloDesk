@@ -1,75 +1,133 @@
-/* 왼쪽 페이드 폭. 멈춰 있을 때는 0이라 첫 글자가 흐려지지 않고, 흐르기 시작하면 --fade까지 벌어진다(MarqueeText.tsx). */
-@property --fade-start {
-  syntax: "<length>";
-  inherits: false;
-  initial-value: 0px;
-}
-
-/*
- * 상자는 놓인 자리의 폭을 넘지 않는다(옆의 글자·버튼과 줄이 맞고 간격도 지켜진다).
- * 넘치는 글자는 오른쪽 끝을 흐리게 하고, 흐르는 동안에는 왼쪽 끝도 흐리게 한다.
- */
-.box {
+.box,
+.still {
   display: block;
   overflow: hidden;
   white-space: nowrap;
 }
 
-/* 목록에서 마우스·초점이 오지 않은 줄: 흐르지 않고 넘치는 글자를 말줄임으로 둔다. */
 .still {
   text-overflow: ellipsis;
 }
 
-/*
- * 링크가 든 줄(아티스트). 링크에 마우스를 올리면 뜨는 알약 배경(PillLink)이 글자 밖으로 나오므로(위아래 0.15em, 좌우 0.5em),
- * 상자 끝에서 잘리지 않게 그만큼 상자를 넓힌다. 바깥 여백을 같은 만큼 당겨 글자 자리는 그대로다.
- */
+/* 링크의 알약 배경과 초점 고리가 잘리지 않게 글자 자리는 그대로 두고 양쪽 여백만 넓힌다. */
 .rich {
   margin: -0.15em -0.5em;
   padding: 0.15em 0.5em;
 }
 
-.box[data-overflow] {
-  -webkit-mask-image: linear-gradient(
-    to right,
-    transparent,
-    #000 var(--fade-start),
-    #000 calc(100% - var(--fade)),
-    transparent
-  );
-  mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade)), transparent);
+.box:focus-visible {
+  outline-offset: -2px;
 }
 
 .track {
-  display: inline-flex;
-  gap: var(--gap);
+  position: relative;
+  display: inline-block;
+  width: max-content;
 }
 
-.box[data-overflow] > .track {
-  will-change: transform;
+.copy {
+  position: absolute;
+  top: 0;
+  left: calc(100% + var(--gap));
+  user-select: none;
 }
 
-:root[data-doc-hidden] .box > .track,
-:is([inert], [hidden]) .box > .track {
-  will-change: auto;
-}
+@media (prefers-reduced-motion: no-preference) {
+  /* 오른쪽 끝은 고정한다. 대기 중에는 왼쪽 페이드를 상자 밖에 두고, 이동의 첫·끝 12px에서만 드나들게 한다. */
+  .box[data-overflow] {
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 var(--marquee-edge),
+      #000 calc(100% - var(--marquee-edge)),
+      transparent
+    );
+    mask-position: right;
+    mask-size: calc(100% + var(--marquee-edge)) 100%;
+    mask-repeat: no-repeat;
+    animation-duration: var(--duration);
+    animation-timing-function: linear(
+      0, 0 var(--hold),
+      1 calc(var(--hold) + var(--edge-span)),
+      1 calc(100% - var(--edge-span)), 0
+    );
 
-/* 움직임을 줄이는 설정이면 흘려보내지 않고 줄바꿈한다. 줄 높이가 정해진 곳은 줄바꿈 대신 말줄임으로 둔다. */
-@media (prefers-reduced-motion: reduce) {
-  .box:not(.singleLine) {
-    white-space: normal;
+    & > .track {
+      animation-duration: inherit;
+      animation-iteration-count: inherit;
+      animation-play-state: inherit;
+      animation-timing-function: linear(0, 0 var(--hold), 1);
+    }
+
+    &:not([data-reveal]) {
+      animation-iteration-count: infinite;
+    }
+
+    /* 미니 제목은 클릭·드래그를 통과시킨다. 실제 포인터 대상은 형제인 펼침 버튼 또는 창 끌기 영역이다. */
+    &:not([data-reveal]),
+    &:focus-visible,
+    [data-marquee-trigger]:focus-visible ~ * & {
+      animation-name: reveal-edge;
+      & > .track { animation-name: marquee; }
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover,
+      [data-marquee-trigger]:hover ~ * & {
+        animation-name: reveal-edge;
+        & > .track { animation-name: marquee; }
+      }
+    }
   }
 
-  .singleLine {
+  /* 키보드로 링크를 찾을 때는 처음 자리에 세우고 브라우저가 초점 받은 링크로 스크롤하게 둔다. */
+  .rich[data-overflow]:has(:focus-visible) {
+    mask-image: none;
+    animation-name: none;
+
+    & > .track {
+      animation-name: none;
+    }
+  }
+
+  :is(:root[data-doc-hidden], [inert], [hidden]) .box,
+  .rich:active {
+    animation-play-state: paused;
+  }
+}
+
+@keyframes reveal-edge {
+  to {
+    mask-size: 100% 100%;
+  }
+}
+
+@keyframes marquee {
+  to {
+    transform: translateX(calc(-100% - var(--gap)));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .copy {
+    display: none;
+  }
+
+  .box:not(.singleLine) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .box:not([data-reveal].singleLine) > .track {
+    display: inline;
+  }
+
+  .singleLine:not([data-reveal]) {
     text-overflow: ellipsis;
   }
 
-  .box[data-overflow] {
-    -webkit-mask-image: none;
-    mask-image: none;
-  }
-
-  .track {
-    display: inline;
+  /* 미니 제목은 직접 스크롤할 수 있게 실측 폭을 유지한다. 초점이 오면 마지막 글자까지 선명하게 보인다. */
+  .singleLine[data-reveal][data-overflow]:not(:focus-visible) {
+    mask-image: linear-gradient(to right, #000 calc(100% - var(--marquee-edge)), transparent);
   }
 }
