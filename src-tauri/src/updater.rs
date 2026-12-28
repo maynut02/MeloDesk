@@ -327,6 +327,7 @@ impl UpdateManager {
 
         // Dispose audio & mark quitting cleanly, then delay exit slightly so IPC returns `true`.
         state.suspend.mark_quitting();
+        state.background.save_on_quit(state.player.state());
         state.player.shutdown_airplay();
         state.player.dispose();
 

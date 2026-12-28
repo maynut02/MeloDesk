@@ -167,6 +167,35 @@ describe("router.tsx, routes.ts & youtube.ts property suite (FE-01..FE-05, B01, 
     );
   });
 
+  test("메인 창을 다시 열면 재생 패널을 접어도 아래 페이지와 앞으로 가기 기록이 남는다", async () => {
+    const env = installMockEnv({ href: "http://localhost:1420/" });
+    try {
+      const mod = await loadFreshRouter();
+      const panel = playHref("aaaaaaaaaaa");
+      const page = "/search?q=music";
+      await mod.restoreNavigation({ urls: ["/", page, panel], index: 2, scroll: 0 });
+      const state = env.history.state;
+      assert.ok(state && typeof state === "object" && "page" in state && "pageKey" in state);
+      assert.equal(env.location.pathname, panel);
+      assert.equal(state.page, page);
+      mod.useRouter().back();
+      await env.flushHistory();
+      assert.equal(env.location.pathname + env.location.search, page);
+      const restored = env.history.state;
+      assert.ok(restored && typeof restored === "object" && "pageKey" in restored);
+      assert.equal(restored.pageKey, state.pageKey);
+      mod.useRouter().forward();
+      await env.flushHistory();
+      assert.equal(env.location.pathname, panel);
+
+      await mod.restoreNavigation({ urls: ["/", "//external.invalid"], index: 1, scroll: 0 });
+      assert.equal(env.location.pathname, panel);
+      assert.equal(env.history.length, 3);
+    } finally {
+      env.restore();
+    }
+  });
+
   test("[FE-01][B55] Router history stack model check across push/replace/setAddress/back/forward", async () => {
     await forallAsync(
       "Router state machine matches browser History stack",

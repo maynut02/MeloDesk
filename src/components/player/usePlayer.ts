@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isAirPlayVolumeActive } from "@/lib/airplay";
 import { api } from "@/lib/api";
+import { livePlayback } from "@/lib/backgroundPlayback";
 import { showToast } from "@/lib/toast";
 import { IDLE_PLAYER, isPlaying, type PlayerState } from "@/lib/player";
 import {
@@ -42,9 +43,9 @@ export type PlayFlash = { id: number; action: "play" | "pause" };
 
 export type Player = {
   playing: boolean;
-  /** 재생 시각이 실제로 흐르고 있는지(loading·buffering은 제외). GPU 진행 막대·시계 구동 기준이다. */
+  /** 재생 시각이 실제로 흐르고 있는지(loading·buffering은 제외). 진행 막대·시계 구동 기준이다. */
   advancing: boolean;
-  /** 탐색·곡 변경·큰 드리프트 보정이 일어날 때마다 증가한다. GPU 진행 막대(WAAPI)와 시계 구독자를 즉시 재동기화한다. */
+  /** 탐색·곡 변경·큰 드리프트 보정 때 증가한다. 진행 막대와 가사 등 시계 구독자를 즉시 동기화한다. */
   clockVersion: number;
   /** 방금 재생/일시정지가 바뀌었으면 그 동작. 효과가 끝나면 clearFlash로 지운다. */
   flash: PlayFlash | null;
@@ -107,6 +108,7 @@ export function usePlayer(
   { loop, onEnded, playRequest, autoplay, fallbackDurationMs = 0 }: Options,
 ): Player {
   const videoIdRef = useRef(videoId);
+  const [joining] = useState(() => livePlayback()?.player);
   /** 이번 재생의 끝을 이미 처리했는지. 끝났다는 상태가 거듭 와도 다음 곡으로 한 번만 넘어가게 한다. */
   const endHandledRef = useRef(false);
   /** 엔진이 마지막으로 알려 온 상태. 재생 위치는 여기서 읽는다. */
@@ -118,14 +120,14 @@ export function usePlayer(
    * 엔진 하트비트 사이를 서브밀리초 정밀도로 부드럽게 잇는다.
    */
   const anchorRef = useRef({ posMs: 0, perfMs: 0 });
-  /** 마지막으로 GPU 진행 막대(WAAPI)를 재동기화한 기준점. 누적 오차가 DRIFT_RESYNC_MS를 넘을 때만 재동기화한다. */
+  /** 시계 구독자를 마지막으로 동기화한 기준점. 누적 오차가 DRIFT_RESYNC_MS를 넘으면 다시 맞춘다. */
   const syncAnchorRef = useRef({ posMs: 0, perfMs: 0 });
   const [clockVersion, setClockVersion] = useState(0);
   const bumpClock = useCallback(() => setClockVersion((value) => value + 1), []);
   const pendingSeekRef = useRef<PendingSeek | null>(null);
   const lastSavedPerfRef = useRef(0);
   const restoredDurationRef = useRef<{ videoId: string; durationMs: number } | null>(null);
-  const [view, setView] = useState<View>(() => ({ ...viewOf(IDLE_PLAYER), ...soundStore.read() }));
+  const [view, setView] = useState<View>(() => joining ? viewOf(joining) : { ...viewOf(IDLE_PLAYER), ...soundStore.read() });
   const viewRef = useRef<View>(view);
   useLayoutEffect(() => {
     viewRef.current = view;
@@ -299,20 +301,30 @@ export function usePlayer(
     return stop;
   }, [receive]);
 
-  // 패널이 사라지면(현재 재생목록을 비웠다) 소리도 멈춘다.
-  useEffect(() => () => send(api.pause()), []);
+  // 패널을 실제로 없앴을 때만 멈춘다. StrictMode의 복귀 직후 재마운트는 제외한다.
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      queueMicrotask(() => {
+        if (!mounted.current) send(api.pause());
+      });
+    };
+  }, []);
 
   // 저장해 둔 음량·음소거를 엔진에 넣는다. 곡을 넣기(아래) 전에 넣어, 곡을 넣었다는 알림이 기본 음량을 싣고 와 막대가 튀지 않게 한다.
   // 오디오 품질·크로스페이드·평준화·EQ·AirPlay 지연은 앱 시작 시 NowPlayingProvider가 한 번 동기화한다.
   useLayoutEffect(() => {
+    if (joining) return;
     const { volume, muted } = soundPrefRef.current;
     send(api.setVolume(volume));
     send(api.setMuted(muted));
-  }, [soundPrefRef]);
+  }, [soundPrefRef, joining]);
 
   // 곡이 바뀌면 엔진에 넣는다. 화면을 그리기 전에 넣어야 재생 시계가 새 곡의 가사에 앞 곡의 위치를 한 프레임이라도 넘기지 않는다
   // (stateRef를 여기서 비운다). 자연 크로스페이드로 전환된 곡은 Rust Deck B가 이미 재생 중이므로 api.loadTrack을 건너뛴다.
-  const loadRef = useRef<{ id: string; play: boolean; crossfaded: boolean; startMs: number; restoredDurationMs: number } | null>(null);
+  const loadRef = useRef<{ id: string; play: boolean; crossfaded: boolean; startMs: number; restoredDurationMs: number; join: boolean } | null>(null);
   const autoplayRef = useRef(autoplay);
   const fallbackDurationRef = useRef(fallbackDurationMs);
   useLayoutEffect(() => {
@@ -324,14 +336,19 @@ export function usePlayer(
       const play = firstLoad ? autoplayRef.current : true;
       let startMs = 0;
       let restoredDurationMs = 0;
-      if (firstLoad && !play && !crossfaded) {
+      const join = firstLoad && joining !== undefined;
+      if (firstLoad && !play && !crossfaded && !join) {
         const restored = resolveInitialRestore(positionStore.read(), videoId, fallbackDurationRef.current);
         startMs = restored.startMs;
         restoredDurationMs = restored.durationMs;
       } else if (!firstLoad) {
         clearPlaybackPosition();
       }
-      loadRef.current = { id: videoId, play, crossfaded, startMs, restoredDurationMs };
+      loadRef.current = { id: videoId, play, crossfaded, startMs, restoredDurationMs, join };
+    }
+    if (loadRef.current.join && joining) {
+      receive(joining);
+      return;
     }
     const { play, crossfaded, startMs, restoredDurationMs } = loadRef.current;
     restoredDurationRef.current = restoredDurationMs > 0 ? { videoId, durationMs: restoredDurationMs } : null;
@@ -382,7 +399,7 @@ export function usePlayer(
         viewRef.current = { ...viewRef.current, status: "error", error: "load" };
         setView((current) => ({ ...current, status: "error", error: "load" }));
       });
-  }, [videoId, receive, bumpClock]);
+  }, [videoId, receive, bumpClock, joining]);
 
   // 앱 시작 시 저장된 재생목록에 곡 길이가 없었더라도 곡 정보(`song.info.durationSec`)가 뒤늦게 도착하면
   // 재생 전(paused/loading/buffering) 진행 막대가 `0:00 / 0:00`에 머물지 않도록 즉시 길이를 반영한다.
@@ -487,12 +504,12 @@ export function usePlayer(
     const next = !viewSoundRef.current.muted;
     viewSoundRef.current = { volume: viewSoundRef.current.volume, muted: next };
     if (!isAirPlayVolumeActive()) {
-      commitSoundPref({ volume: soundPrefRef.current.volume, muted: next }, true);
+      commitSoundPref({ volume: viewSoundRef.current.volume, muted: next }, true);
     }
     viewRef.current = { ...viewRef.current, muted: next };
     setView((current) => (current.muted === next ? current : { ...current, muted: next }));
     send(api.setMuted(next));
-  }, [commitSoundPref, soundPrefRef, viewSoundRef]);
+  }, [commitSoundPref, viewSoundRef]);
 
   const playing = isPlaying(view.status);
   const advancing = view.status === "playing";

@@ -1,7 +1,7 @@
 //! Property-based tests for Security, SSRF, Auth/DPAPI, Bounded HTTP, InnerTube & Updater.
 //!
 //! Coverage:
-//! - Historical bugs: B12, B13, B14, B15, B16, B18, B19, B20, B42
+//! - Historical bugs: B12, B13, B14, B15, B16, B18, B19, B42
 //! - Formal invariants: BE-08, BE-10, A7 (persisted profile)
 //! - Note: `main.rs` `--wait-pid` property test (B19/B48) lives directly in `src-tauri/src/main.rs`.
 
@@ -464,57 +464,8 @@ async fn prop_b16_read_bounded_bytes_enforces_exact_cap_across_chunks() {
 }
 
 // ============================================================================
-// B20 & B42: WebView args idempotence, hashed ytcfg key, UTF-8 truncation, SAPISIDHASH
+// B42: Hashed ytcfg key, UTF-8 truncation, SAPISIDHASH
 // ============================================================================
-
-/// B20: `merge_webview_browser_args` inserts `--ui-disable-partial-swap` as a whole token
-/// exactly once, preserves all existing tokens in order, and is idempotent.
-#[test]
-fn prop_b20_merge_webview_browser_args_exact_once_and_idempotent() {
-    forall_shrink(
-        "b20_merge_webview_args",
-        500,
-        |rng| {
-            let n = rng.range_usize(0, 6);
-            let mut toks = Vec::with_capacity(n);
-            for _ in 0..n {
-                let tok = match rng.range_usize(0, 4) {
-                    0 => "--ui-disable-partial-swap".to_string(),
-                    1 => "--ui-disable-partial-swap=0".to_string(), // prefix decoy, not whole token!
-                    _ => format!("--flag-{}", rng.alnum_str(1, 8)),
-                };
-                toks.push(tok);
-            }
-            // Also deduplicate duplicate copies of the exact flag in generated input so exact-once holds cleanly.
-            let mut seen_flag = false;
-            toks.retain(|t| {
-                if t == "--ui-disable-partial-swap" {
-                    if seen_flag {
-                        return false;
-                    }
-                    seen_flag = true;
-                }
-                true
-            });
-            toks.join("  ")
-        },
-        |raw| {
-            let merged = lib_pb::merge_webview_browser_args(Some(raw));
-            let count = merged
-                .split_whitespace()
-                .filter(|&t| t == "--ui-disable-partial-swap")
-                .count();
-            prop_eq!(count, 1, "expected flag exactly once in '{merged}'");
-            // Idempotent
-            prop_eq!(lib_pb::merge_webview_browser_args(Some(&merged)), merged);
-            // Existing tokens preserved in order
-            let orig_toks: Vec<&str> = raw.split_whitespace().collect();
-            let merged_toks: Vec<&str> = merged.split_whitespace().collect();
-            prop_check!(merged_toks.starts_with(&orig_toks));
-            Ok(())
-        },
-    );
-}
 
 /// B42: `ytcfg_cache_key` never exposes raw `sapisid`; `truncate_utf8` never splits multibyte
 /// UTF-8 chars; `append_sapisid_hash` matches SHA-1 spec bit-for-bit.

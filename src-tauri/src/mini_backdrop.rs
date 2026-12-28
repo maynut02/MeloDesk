@@ -334,6 +334,30 @@ mod imp {
         static QUEUE_EPOCH: Cell<u64> = const { Cell::new(0) };
     }
 
+    // Even after the last backdrop is reclaimed, an owned DQTYPE_THREAD_CURRENT
+    // queue must finish shutting down while the UI thread still pumps messages.
+    pub(crate) fn drain_before_exit(
+        app: &tauri::AppHandle,
+        code: Option<i32>,
+        api: &tauri::ExitRequestApi,
+    ) {
+        let Some(controller) = DISPATCHER_QUEUE.with(|slot| slot.take()) else {
+            return;
+        };
+        detach_all_on_ui_thread();
+        let Ok(shutdown) = controller.ShutdownQueueAsync() else {
+            return;
+        };
+        api.prevent_exit();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = shutdown.await {
+                log::warn!("Mini dispatcher shutdown failed: {err}");
+            }
+            app.exit(code.unwrap_or(0));
+        });
+    }
+
     fn ensure_dispatcher_queue() {
         let already_stored = DISPATCHER_QUEUE.with(|slot| {
             slot.try_borrow().map(|g| g.is_some()).unwrap_or(true)
@@ -1411,6 +1435,9 @@ pub use imp::{
     set_queue_side_on_ui_thread, try_update_both_on_current_thread,
     try_update_queue_on_current_thread, update_pill_on_ui_thread, update_queue_on_ui_thread,
 };
+
+#[cfg(windows)]
+pub(crate) use imp::drain_before_exit;
 
 #[cfg(all(windows, test))]
 pub(crate) use imp::{backdrop_epoch_for_test, queue_epoch_for_test};

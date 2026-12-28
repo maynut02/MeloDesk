@@ -509,6 +509,24 @@ unsafe fn set_memory_target_level(
     }
 }
 
+#[tauri::command]
+pub(crate) fn window_set_idle(window: WebviewWindow, idle: bool) {
+    #[cfg(windows)]
+    if matches!(window.label(), "main" | crate::MINI_WINDOW_LABEL) {
+        let _ = window.with_webview(move |wv| unsafe {
+            let controller = wv.controller();
+            let mut visible = windows::core::BOOL::default();
+            if controller.IsVisible(&mut visible).is_ok() && visible.as_bool() {
+                if let Ok(core) = controller.CoreWebView2() {
+                    set_memory_target_level(&core, idle);
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (window, idle);
+}
+
 /// Shared WebView2 helper: hides controller and lowers memory target when `should_inactivate()` holds.
 #[cfg(windows)]
 pub(crate) fn mark_webview_inactive_if(
@@ -530,26 +548,15 @@ pub(crate) fn mark_webview_inactive_if(
 #[cfg(not(windows))]
 pub(crate) fn mark_webview_inactive_if(_: &WebviewWindow, _: impl Fn() -> bool + Send + 'static) {}
 
-/// Shared WebView2 `ICoreWebView2_3::TrySuspend()` helper with generation-token race protection:
-/// verifies `can_suspend()` both inside `with_webview` AND inside `TrySuspendCompletedHandler`.
-/// If a concurrent wakeup/generation bump invalidated the suspend while in flight, immediately
-/// calls `Resume()` + `SetMemoryUsageTargetLevel(NORMAL)` + `SetIsVisible(true)`.
+/// A restore can race even the completion callback. Never leave a stale controller frozen.
 #[cfg(windows)]
-pub(crate) fn try_suspend_webview_guarded(
-    win: &WebviewWindow,
-    suspended_flag: Arc<AtomicBool>,
-    can_suspend: impl Fn() -> bool + Send + Sync + 'static,
-    should_resume_on_stale: impl Fn() -> bool + Send + Sync + 'static,
-    on_suspended: impl Fn() + Send + 'static,
-    on_resumed_stale: impl Fn() + Send + 'static,
-) {
+fn try_suspend_webview_guarded(win: &WebviewWindow, ctrl: SuspendController, gen: u64) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows_core::Interface;
 
-    let can_suspend = Arc::new(can_suspend);
     let _ = win.with_webview(move |wv| unsafe {
-        if !can_suspend() {
+        if !ctrl.can_suspend_for_gen(gen) {
             return;
         }
         let controller = wv.controller();
@@ -562,22 +569,16 @@ pub(crate) fn try_suspend_webview_guarded(
         let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
             return;
         };
-        let can_cb = Arc::clone(&can_suspend);
-        let controller_cb = controller.clone();
-        let core3_cb = core3.clone();
-        let core_cb = core.clone();
+        let resume = core3.clone();
         let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, is_successful| {
             if hr.is_ok() && is_successful {
-                if can_cb() {
-                    suspended_flag.store(true, Ordering::SeqCst);
-                    on_suspended();
-                } else {
-                    suspended_flag.store(false, Ordering::SeqCst);
-                    if should_resume_on_stale() {
-                        let _ = core3_cb.Resume();
-                        set_memory_target_level(&core_cb, false);
-                        let _ = controller_cb.SetIsVisible(true);
-                        on_resumed_stale();
+                let current = ctrl.can_suspend_for_gen(gen);
+                ctrl.is_suspended.store(current, Ordering::SeqCst);
+                if !current && !ctrl.is_quitting() {
+                    let _ = resume.Resume();
+                    if !ctrl.is_inactive() {
+                        set_memory_target_level(&core, false);
+                        let _ = controller.SetIsVisible(true);
                     }
                 }
             }
@@ -588,22 +589,18 @@ pub(crate) fn try_suspend_webview_guarded(
 }
 
 #[cfg(not(windows))]
-pub(crate) fn try_suspend_webview_guarded(
-    _: &WebviewWindow,
-    _: Arc<AtomicBool>,
-    _: impl Fn() -> bool + Send + Sync + 'static,
-    _: impl Fn() -> bool + Send + Sync + 'static,
-    _: impl Fn() + Send + 'static,
-    _: impl Fn() + Send + 'static,
-) {
+fn try_suspend_webview_guarded(_: &WebviewWindow, _: SuspendController, _: u64) {}
+
+pub(crate) fn reactivate_webview(
+    win: &WebviewWindow,
+    after: impl FnOnce() + Send + 'static,
+) -> bool {
+    resume_webview_with(win, true, false, after)
 }
 
-/// Shared WebView2 `ICoreWebView2_3::Resume()` helper; runs `after` on the WebView2 UI thread
-/// after updating visibility, memory level, and `suspended_flag`.
 #[cfg(windows)]
-pub(crate) fn resume_webview_with(
+fn resume_webview_with(
     win: &WebviewWindow,
-    suspended_flag: Arc<AtomicBool>,
     make_visible: bool,
     focus: bool,
     after: impl FnOnce() + Send + 'static,
@@ -630,21 +627,18 @@ pub(crate) fn resume_webview_with(
                 let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
         }
-        suspended_flag.store(false, Ordering::SeqCst);
         after();
     })
     .is_ok()
 }
 
 #[cfg(not(windows))]
-pub(crate) fn resume_webview_with(
+fn resume_webview_with(
     _: &WebviewWindow,
-    suspended_flag: Arc<AtomicBool>,
     _: bool,
     _: bool,
     after: impl FnOnce() + Send + 'static,
 ) -> bool {
-    suspended_flag.store(false, Ordering::SeqCst);
     after();
     true
 }
@@ -691,14 +685,9 @@ pub fn configure_main_webview(_win: &WebviewWindow) {}
 
 type IsPlayingProvider = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Manages minimized & hidden-in-tray state and WebView2 `ICoreWebView2_13::TrySuspend()` / `Resume()`
-/// and `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW/NORMAL)` lifecycle.
-///
-/// When the main window is minimized or hidden to tray, we immediately hide the WebView2 controller
-/// (`SetIsVisible(false)`), lower its memory usage target (`LOW`), and schedule `TrySuspend()` after
-/// a short settle delay while native Rust audio continues playing. If an event requiring UI queue/error
-/// logic occurs (track ended, playback error, next/previous media key, account change), we silently
-/// resume the WebView2 (keeping `IsVisible(false)`), deliver the event, and re-suspend it once settled.
+/// Minimized windows retain a suspended view for the taskbar. When hidden for
+/// tray or mini playback, transfer a settled queue to Rust and drop the view.
+/// Pending work, unsaved UI and unsupported views use ordinary suspension.
 #[derive(Clone)]
 pub struct SuspendController {
     hidden_in_tray: Arc<AtomicBool>,
@@ -929,15 +918,41 @@ impl SuspendController {
     fn schedule_suspend(&self, app: &AppHandle, delay: Duration) {
         let gen = self.suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctrl = self.clone();
-        let app_handle = app.clone();
+        let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(delay).await;
+            let release = cfg!(windows) && ctrl.hidden_in_tray.load(Ordering::SeqCst);
+            // A quick close/reopen or Alt+M reversal should use the warm document.
+            tokio::time::sleep(if release { delay.max(Duration::from_secs(4)) } else { delay }).await;
             if !ctrl.can_suspend_for_gen(gen) {
                 return;
             }
-            if let Some(win) = app_handle.get_webview_window("main") {
-                ctrl.try_suspend_webview(&win, gen);
+            let Some(win) = app.get_webview_window("main") else { return };
+            if !release {
+                try_suspend_webview_guarded(&win, ctrl, gen);
+                return;
             }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let _ = win.eval_with_callback("window.__MELODESK_CHECKPOINT__?.()", move |json| {
+                let _ = tx.try_send(json);
+            });
+            let checkpoint = match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
+                Ok(Some(json)) => serde_json::from_str(&json).ok(),
+                _ => None,
+            };
+            let target = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if !ctrl.can_suspend_for_gen(gen) {
+                    return;
+                }
+                let state = target.state::<crate::ipc::AppState>();
+                if let Some(data) = checkpoint {
+                    if state.background.park(&target, data, &state.player.state()) {
+                        ctrl.is_suspended.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                try_suspend_webview_guarded(&win, ctrl, gen);
+            });
         });
     }
 
@@ -946,32 +961,34 @@ impl SuspendController {
         mark_webview_inactive_if(win, move || ctrl.is_inactive() && !ctrl.is_quitting());
     }
 
-    fn try_suspend_webview(&self, win: &WebviewWindow, gen: u64) {
-        let ctrl_can = self.clone();
-        let ctrl_resume = self.clone();
-        try_suspend_webview_guarded(
-            win,
-            Arc::clone(&self.is_suspended),
-            move || ctrl_can.can_suspend_for_gen(gen),
-            move || !ctrl_resume.is_quitting(),
-            || log::info!("Main WebView2 suspended for low-RAM/CPU background playback"),
-            || {},
-        );
+    fn resume_webview(&self, win: &WebviewWindow, make_visible: bool) {
+        let suspended = self.is_suspended.clone();
+        let _ = resume_webview_with(win, make_visible, make_visible, move || {
+            suspended.store(false, Ordering::SeqCst);
+        });
     }
 
-    fn resume_webview(&self, win: &WebviewWindow, make_visible: bool) {
-        let _ = resume_webview_with(
-            win,
-            Arc::clone(&self.is_suspended),
-            make_visible,
-            make_visible,
-            || {},
-        );
+    pub(crate) async fn ensure_main_view(&self, app: &AppHandle) -> bool {
+        self.suspend_gen.fetch_add(1, Ordering::SeqCst);
+        !self.is_quitting() && app.state::<crate::ipc::AppState>().background.ensure_view(app).await
+            && !self.is_quitting()
     }
 
     pub fn show_and_resume(&self, app: &AppHandle, latest_state: Option<PlayerState>) {
         self.cancel_main_fade();
         self.suspend_gen.fetch_add(1, Ordering::SeqCst);
+        if app.state::<crate::ipc::AppState>().background.parked() {
+            let ctrl = self.clone();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if ctrl.ensure_main_view(&app).await {
+                    let was_suspended = ctrl.prepare_resume_main_sync(&app).await;
+                    let latest = app.state::<crate::ipc::AppState>().player.state();
+                    ctrl.finish_show_main(&app, Some(latest), was_suspended);
+                }
+            });
+            return;
+        }
         self.hidden_in_tray.store(false, Ordering::SeqCst);
         self.minimized.store(false, Ordering::SeqCst);
         let was_suspended = self.is_suspended.load(Ordering::SeqCst);
@@ -1008,18 +1025,11 @@ impl SuspendController {
         let was_suspended = self.is_suspended.load(Ordering::SeqCst);
         if let Some(win) = app.get_webview_window("main") {
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-            let tx = std::sync::Mutex::new(Some(tx));
-            if resume_webview_with(
-                &win,
-                Arc::clone(&self.is_suspended),
-                true,
-                false,
-                move || {
-                    if let Some(sender) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        let _ = sender.send(());
-                    }
-                },
-            ) {
+            let suspended = self.is_suspended.clone();
+            if reactivate_webview(&win, move || {
+                suspended.store(false, Ordering::SeqCst);
+                let _ = tx.send(());
+            }) {
                 let _ = tokio::time::timeout(Duration::from_millis(150), rx).await;
             }
             if was_suspended {
@@ -1060,6 +1070,12 @@ impl SuspendController {
     {
         if !self.is_inactive() {
             emit(app);
+            return;
+        }
+
+        // Transport has its own native path; a new view queries account, error
+        // and AirPlay state on mount, so none of those should recreate a browser.
+        if app.state::<crate::ipc::AppState>().background.parked() {
             return;
         }
 

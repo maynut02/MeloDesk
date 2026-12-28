@@ -48,8 +48,8 @@ function onKeyDown(event: KeyboardEvent): void {
 
 /**
  * 알림 영역 아이콘의 재사용 메뉴: 지금 곡(표지·제목·아티스트), 이전 곡·재생/일시정지·다음 곡, 앱 열기, 종료.
- * 창은 미리 로드되어 숨겨져 있다가 우클릭 시 `tray:open`을 받으면 저장소에서 최신 곡을 동기 반영하고
- * 크기를 측정해 즉시 `tray:show`로 알려 지연과 잔상 없이 나타난다.
+ * Windows에서는 아이콘에 접근할 때 창을 준비한다. 첫 로드나 재사용 시 `tray:open`에 맞춰
+ * 최신 곡과 메뉴 크기를 반영한 뒤 `tray:show`로 창을 표시한다.
  */
 export function TrayMenu() {
   const [track, setTrack] = useState<Track | null>(readCurrentTrack);
@@ -83,8 +83,15 @@ export function TrayMenu() {
     const stopPlaying = window.tray.onPlaying((nextPlaying) => {
       if (live) setPlaying(nextPlaying);
     });
-    void window.tray.playing().then((now) => {
-      if (live) setPlaying((known) => known ?? now);
+    let notified = false;
+    const stopTrack = window.tray.onTrack((current) => {
+      notified = true;
+      if (live) setTrack(current);
+    });
+    void window.tray.status().then(({ playing, track }) => {
+      if (!live) return;
+      if (!notified && track) setTrack(track);
+      setPlaying((known) => known ?? playing);
     });
 
     const stopHide = window.tray.onHide(() => {
@@ -95,11 +102,12 @@ export function TrayMenu() {
       }
     });
 
-    const stopOpen = window.tray.onOpen(({ seq, playing: nextPlaying }) => {
+    const stopOpen = window.tray.onOpen(({ seq, playing: nextPlaying, track: backgroundTrack }) => {
+      notified = true;
       if (!live) return;
       const syncAndReveal = () => {
         if (!live) return;
-        const nextTrack = readCurrentTrack();
+        const nextTrack = backgroundTrack ?? readCurrentTrack();
         flushSync(() => {
           setTrack((previous) => (sameTrackSummary(previous, nextTrack) ? previous : nextTrack));
           setPlaying(nextPlaying);
@@ -129,6 +137,7 @@ export function TrayMenu() {
       live = false;
       window.removeEventListener("storage", onStorage);
       stopPlaying();
+      stopTrack();
       stopHide();
       stopOpen();
     };

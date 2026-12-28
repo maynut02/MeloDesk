@@ -127,6 +127,28 @@ test("메인에서 A → B → A로 돌아와 처음 A의 읽기를 공유해도
   }
 });
 
+test("프로필이 다른 미니 창에 다시 들어가면 저장소 알림 없이도 로컬 가사만 갱신한다", async () => {
+  const env = installMockEnv();
+  const id = "miniReentry";
+  const displayed: (string | undefined)[] = [];
+  const watcher = watchMiniSong(id, true, (song) => displayed.push(song.lines[0]?.text));
+  try {
+    env.bridge.onInvoke("songs:get", () => ({ ok: true, value: song(id, "이전 가사") }));
+    env.bridge.onInvoke("lyrics:stored", () => ({
+      ok: true, value: { lyricsVersion: 2, lyrics: { synced: true, source: "manual", lines: [{ startMs: 0, text: "바뀐 가사" }] } },
+    }));
+    await watcher.refresh();
+    await watcher.refresh();
+    await watcher.refresh(true);
+    assert.deepEqual(displayed, ["이전 가사", "바뀐 가사"]);
+    assert.equal(env.bridge.calls.filter(({ channel }) => channel === "songs:get").length, 1);
+    assert.equal(env.bridge.calls.filter(({ channel }) => channel === "lyrics:stored").length, 1);
+  } finally {
+    watcher.stop();
+    env.restore();
+  }
+});
+
 test("미니에서 A → B → A로 돌아와 처음 A의 곡 조회를 공유하면 B에서 복원한 A의 로컬 가사만 표시한다", async () => {
   const env = installMockEnv();
   const id = "miniReturnA";

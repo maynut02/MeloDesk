@@ -7,7 +7,7 @@ import { isVideoId } from "./youtube";
 export const SEEK_SETTLE_MS = 1500;
 /** 알려 온 위치가 목표에서 이 범위 안이면 이동이 끝난 것으로 본다. */
 export const SEEK_TOLERANCE_MS = 1000;
-/** 엔진 하트비트와 GPU 진행 막대 기준점의 오차가 이 값을 넘으면 진행 막대를 즉시 재동기화한다(ms). */
+/** 엔진 하트비트와 재생 시계 기준점의 오차가 이 값을 넘으면 즉시 재동기화한다(ms). */
 export const DRIFT_RESYNC_MS = 350;
 /** 재생 중 마지막 재생 위치를 저장하는 최소 간격(ms) */
 export const POSITION_SAVE_INTERVAL_MS = 5000;
@@ -162,8 +162,8 @@ export function settleIncomingPosition(
   return { posMs: pending.ms, nextPending: pending, held: true };
 }
 
-/** 음량·음소거의 메모리 캐시와 디바운스 `localStorage` 저장을 `usePlayer`·`useMiniPlayerState`가 함께 쓴다. */
-export function useSoundPersistence(initial: SoundPref) {
+/** 두 창의 음량·음소거 저장을 같은 간격으로 모은다. 미니는 별도 프로필이라 메인에 전달한다. */
+export function useSoundPersistence(initial: SoundPref, save = soundStore.write) {
   const soundPrefRef = useRef<SoundPref>({ volume: initial.volume, muted: initial.muted });
   const viewSoundRef = useRef<SoundPref>({ volume: initial.volume, muted: initial.muted });
   const soundSaveTimerRef = useRef<number | undefined>(undefined);
@@ -174,8 +174,8 @@ export function useSoundPersistence(initial: SoundPref) {
     soundSaveTimerRef.current = undefined;
     if (!soundDirtyRef.current) return;
     soundDirtyRef.current = false;
-    soundStore.write(soundPrefRef.current);
-  }, []);
+    save(soundPrefRef.current);
+  }, [save]);
 
   const scheduleSoundSave = useCallback(() => {
     soundDirtyRef.current = true;

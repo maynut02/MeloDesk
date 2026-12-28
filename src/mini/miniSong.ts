@@ -7,7 +7,7 @@ export type MiniSong = Pick<Song, "videoId" | "title" | "artist" | "artTrack" | 
   lines: readonly LyricLine[];
 };
 
-export type MiniSongWatcher = { refresh: () => Promise<void>; stop: () => void };
+export type MiniSongWatcher = { refresh: (reentry?: boolean) => Promise<void>; stop: () => void };
 
 /** A → B → A로 돌아오면 처음 A를 떠날 때 끝나지 않은 IPC를 다시 받을 수 있다. */
 const abandonedReads = new WeakSet<Promise<unknown>>();
@@ -26,16 +26,20 @@ export function watchMiniSong(videoId: string, showLyrics: boolean, publish: (so
     }
   }
 
+  let session = 0;
   const version = () => {
     if (!showLyrics) return null;
     try {
-      return localStorage.getItem(MINI_LYRICS_VERSION_KEY);
+      return `${session}:${localStorage.getItem(MINI_LYRICS_VERSION_KEY)}`;
     } catch {
-      return null;
+      return String(session);
     }
   };
 
-  const refresh = async (): Promise<void> => {
+  const refresh = async (reentry = false): Promise<void> => {
+    // The compact WebView may use a different profile. Recheck only this
+    // song's local lyrics on warm re-entry, even without a storage event.
+    if (reentry) session++;
     if (!active || pending) return;
     let requested = version();
     if (applied === requested) return;

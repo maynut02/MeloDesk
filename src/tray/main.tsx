@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { RenderBoundary } from "@/components/RenderBoundary";
 import { createRoot } from "react-dom/client";
-import "pretendard/dist/web/variable/pretendardvariable.css";
+import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
 import "../globals.css";
 import { TrayMenu } from "./TrayMenu";
 

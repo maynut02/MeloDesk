@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { Track } from "./song";
 
 /**
  * 알림 영역 아이콘의 메뉴 창(tray.html, src/tray)과 Rust 백엔드(src-tauri/src/tray.rs)가 주고받는 약속.
  * 메뉴 창은 앱 화면과 다른 창이라 window.bridge를 받지 않고, 여기 적힌 것만 할 수 있다.
- * 지금 곡의 제목과 아티스트는 주고받지 않는다. 메뉴 창이 앱 화면과 같은 저장소(localStorage)의 현재 재생목록에서 읽는다.
+ * 메인 창이 재생목록을 관리할 때는 저장소에서 읽고, 창이 해제된 동안에는 Rust가 현재 곡을 알린다.
  */
 
 /** 메뉴에서 시키는 일: 앱 창 열기, 재생·일시정지, 다음 곡, 이전 곡, 앱 끝내기 */
@@ -22,15 +23,13 @@ const TRAY_OPEN = "tray:open";
 /** 메뉴 창이 숨겨질 때 백엔드가 보내는 이벤트 */
 const TRAY_HIDE = "tray:hide";
 
-export type TrayOpenPayload = {
-  seq: number;
-  playing: boolean;
-};
+type TrayStatus = { playing: boolean; track: Track | null };
+export type TrayOpenPayload = TrayStatus & { seq: number };
 
 /** 메뉴 창의 브리지(window.tray) */
 export type TrayBridge = {
-  /** 지금 재생 중인지. 그 뒤의 변화는 onPlaying으로 온다. */
-  playing(): Promise<boolean>;
+  status(): Promise<TrayStatus>;
+  onTrack(handler: (track: Track) => void): () => void;
   /** 재생 중인지가 바뀔 때마다 부른다. 돌려주는 함수로 그만 듣는다. */
   onPlaying(handler: (playing: boolean) => void): () => void;
   /** 재사용 메뉴 창을 열기 직전 백엔드가 현재 재생 상태와 시퀀스를 알린다. */
@@ -68,7 +67,8 @@ function subscribeTrayEvent<T>(eventName: string, handler: (payload: T) => void)
 
 function createTauriTrayBridge(): TrayBridge {
   return {
-    playing: () => invoke<boolean>("tray_playing").catch(() => false),
+    status: () => invoke<TrayStatus>("tray_status").catch(() => ({ playing: false, track: null })),
+    onTrack: (handler) => subscribeTrayEvent<Track>("tray:track", handler),
     onPlaying: (handler) => subscribeTrayEvent<boolean>(TRAY_PLAYING_CHANGED, handler),
     onOpen: (handler) => subscribeTrayEvent<TrayOpenPayload>(TRAY_OPEN, handler),
     onHide: (handler) => subscribeTrayEvent<void>(TRAY_HIDE, () => handler()),

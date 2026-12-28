@@ -383,7 +383,7 @@ impl TaskbarController {
             }
             *guard = next.to_string();
         }
-        if let Some(win) = app.get_webview_window("main") {
+        if let Some(win) = app.get_window("main") {
             let _ = win.set_title(next);
         }
     }
