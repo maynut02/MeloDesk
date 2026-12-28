@@ -35,7 +35,7 @@ https://github.com/user-attachments/assets/304a1197-5d94-44df-b583-e2e3bc4fdef5
 ## 주요 기능
 
 #### ⚡ 가볍고 쾌적한 전용 앱
-무거운 웹 브라우저 없이 YouTube Music의 탐색·보관함·플레이리스트를 빠르게 다룹니다. 창을 닫으면 트레이에서 가볍게 재생을 이어 갑니다.
+재생 중 창을 닫으면 트레이에서 음악이 계속 재생됩니다. 트레이나 미니 플레이어로 전환하고 4초가 지나면 메인 화면을 메모리에서 내립니다. 다시 열 때 화면이 준비되는 동안에도 재생은 끊기지 않습니다. 작성 중인 내용이나 불러오는 중인 재생목록이 있으면 화면을 유지합니다.
 
 #### 📡 Windows에서 쓰는 AirPlay 2
 같은 Wi-Fi의 HomePod·스피커·TV를 자동으로 찾아 무선으로 출력합니다. 지연 조절, 양방향 볼륨 동기화, 기기 터치 조작을 지원합니다.
@@ -64,6 +64,8 @@ YouTube Music·LRCLIB·NetEase·QQ Music에서 가사를 한 번에 찾고, 어�
 
 #### 🪟 방해 없는 미니 플레이어
 항상 위에 띄워 두는 반투명 미니 플레이어와 분리형 재생목록으로 다른 작업 중에도 실시간 가사와 재생을 손쉽게 다룹니다.
+
+긴 곡명은 포인터를 올리거나 키보드로 초점을 옮기면 한 번 흘러갑니다. Windows에서 애니메이션 효과를 껐다면 미니 창의 긴 제목에 초점을 둔 뒤 좌우 방향키나 Home·End로 읽을 수 있습니다.
 
 #### 🎚️ 취향대로 맞추는 사운드와 Windows 연동
 5밴드 곡선 이퀄라이저, 크로스페이드, 음량 평준화에 더해 작업 표시줄 재생 컨트롤과 앱 내 자동 업데이트를 제공합니다.
@@ -145,9 +147,10 @@ npm run version:bump -- <version>     # 예: npm run version:bump -- 0.2.0
 | `src-tauri/src/mini_backdrop.rs` | Windows 11 네이티브 `Windows.UI.Composition` + D2D1 Gaussian Blur 배경(미니 플레이어 알약·큐 패널) |
 | `src-tauri/src/account.rs` | 격리된 Google 로그인 WebView2 창, Windows DPAPI 암호화 쿠키 영구 저장(`account_cookies.dat`) 및 로그아웃 세션 정리 |
 | `src-tauri/src/ai_translate.rs` | 멀티 프로바이더(OpenAI · Claude · Gemini · OpenAI 호환 커스텀) 가사 한국어 AI 번역 클라이언트 및 Windows DPAPI 암호화 API 키 저장(`ai_keys.dat`) |
-| `src-tauri/src/tray.rs` | 시스템 트레이 아이콘 및 사전 예열(pre-warmed) 프레임리스 트레이 팝업 메뉴 |
+| `src-tauri/src/tray.rs` | 시스템 트레이 아이콘 및 아이콘에 포인터를 올릴 때 준비하는 팝업 메뉴 |
 | `src-tauri/src/taskbar.rs` | Windows 작업 표시줄 썸네일 미리보기·재생 컨트롤 버튼(`ITaskbarList3`) 및 동적 창 제목 |
-| `src-tauri/src/suspend.rs` | WebView2 보안 설정(권한 차단, 외부 링크 허용 목록, 다운로드 차단) 및 최소화/트레이 시 `TrySuspend()` 저메모리 모드 |
+| `src-tauri/src/suspend.rs` | WebView2 보안 설정, 비활성 시 메모리 절약, 최소화 시 일시 중지 및 트레이·미니 모드의 화면 해제와 복원 |
+| `src-tauri/src/background.rs` `src-tauri/src/background_queue.rs` | 메인 화면이 없을 때의 재생목록, 자동 재생·반복, 미디어 키 및 재생 위치 복원 |
 | `src-tauri/src/audio/` | 네이티브 Rust 오디오 엔진(`engine.rs`, `eq.rs`, `resolver.rs`, `cipher.rs`, `http_source.rs`, `opus_decoder.rs`, `smtc.rs`, `tracking.rs`) |
 | `src-tauri/src/audio/airplay/` | 네이티브 AirPlay 2 스택(DNS-SD 탐색·기기 분류, SRP/HAP 페어링, RTSP, PTP/NTP 클록, RTP 전송, DACP/MediaRemote 원격 제어) |
 | `src-tauri/src/innertube.rs` | InnerTube API 클라이언트(`WEB_REMIX` / `WEB`), `SAPISIDHASH` 인증 헤더 및 쿠키 자동 병합 |
@@ -189,6 +192,8 @@ MeloDesk 자체의 원격 텔레메트리·분석·크래시 리포팅 서버는
 | 암호화된 AI 번역 API 키 및 모델 설정(Windows DPAPI) | `%APPDATA%\MeloDesk\ai_keys.dat` |
 | 가사, 번역, 가사 변경 기록, YouTube 조회 캐시(7일) | `%APPDATA%\MeloDesk\lyrics.db` |
 | 마지막 메인 창 위치·크기·최대화 상태 및 미니 플레이어 위치·너비 | `%APPDATA%\MeloDesk\window_state.json` |
+| 메인 화면을 내린 상태에서 앱을 종료하면 남기는 재생목록·위치·음량(다음 실행 시 복원 후 삭제) | `%APPDATA%\MeloDesk\background_playback.json` |
+| 미니 플레이어와 분리형 재생목록 전용 WebView2 프로필 | `%LOCALAPPDATA%\MeloDesk\compact` |
 | AirPlay 2 클라이언트 식별자(무작위 생성) | `%APPDATA%\MeloDesk\airplay_device_id.txt` |
 | Google 로그인 창 격리 WebView2 프로필 | `%APPDATA%\MeloDesk\Partitions\music-account` |
 | AirPlay 2 진단 로그(최대 512 KiB 순환) | `%LOCALAPPDATA%\MeloDesk\airplay.log` 및 `airplay.log.old` |
