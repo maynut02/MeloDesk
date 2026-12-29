@@ -6,17 +6,20 @@ For the complete transitive dependency graph, see `package.json`, `package-lock.
 
 ---
 
-## 1. Pretendard (`pretendard` 1.3.9)
+## 1. Pretendard and Pretendard JP (`pretendard`, `pretendard-jp` 1.3.9)
 
 - **Upstream**: https://github.com/orioncactus/pretendard
 - **License**: SIL Open Font License 1.1 (OFL-1.1)
 - **Usage**: Bundled font software across the MeloDesk UI windows (`index.html`, `mini.html`, `mini-queue.html`, `tray.html`).
 
-The full copyright notice and license text reproduced verbatim from `pretendard/dist/LICENSE.txt`:
+Copyright notices and shared license text from `pretendard/dist/LICENSE.txt` and `pretendard-jp/dist/LICENSE.txt`:
 
 ```text
 Copyright (c) 2021, Kil Hyung-jin (https://github.com/orioncactus/pretendard),
 with Reserved Font Name Pretendard.
+
+Copyright (c) 2021, Kil Hyung-jin (https://github.com/orioncactus/pretendard),
+with Reserved Font Name Pretendard JP.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

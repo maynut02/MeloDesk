@@ -86,6 +86,8 @@ npm run build          # 타입 검사(tsc) 후 dist/에 프론트엔드 빌드
 npm run tauri:build    # 릴리즈 단일 실행 파일 생성 (src-tauri/target/release/melodesk.exe)
 ```
 
+개발·테스트 빌드는 Rust 디버그 정보 생성을 끄고 증분 컴파일은 유지합니다. 소스 줄 단위 디버깅이 필요할 때는 PowerShell에서 `$env:CARGO_PROFILE_DEV_DEBUG = "2"`로 설정한 뒤 빌드하세요. 평소에는 캐시를 재사용하도록 `cargo clean`을 피하고, 실행 파일이 필요 없는 검사에는 `cargo check --manifest-path src-tauri/Cargo.toml`을 사용하세요.
+
 **코드 검증**:
 
 ```bash

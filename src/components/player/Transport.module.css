@@ -28,11 +28,12 @@
   letter-spacing: -0.012em;
 }
 
-/* 긴 아티스트 줄은 줄바꿈하지 않고 옆으로 흐른다(ArtistLine). */
+/* 대체 글꼴이 섞여도 아티스트 줄이 앨범아트를 밀어 올리지 않도록 한다. */
 .artist {
   margin-top: 0.25rem;
   color: var(--fg-muted);
   font-size: var(--text-title);
+  line-height: 1.25;
 }
 
 .meta[data-compact] .title {
