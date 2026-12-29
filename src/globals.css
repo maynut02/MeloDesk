@@ -1,3 +1,6 @@
+@import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
+@import "pretendard-jp/dist/web/variable/pretendardvariable-jp-dynamic-subset.css";
+
 /* 배경색이 바뀔 때 부드럽게 넘어가도록 색 변수를 타입이 있는 속성으로 등록한다. */
 @property --c0 {
   syntax: "<color>";
@@ -430,6 +433,7 @@ body {
   color: var(--fg);
   font-family:
     "Pretendard Variable",
+    "Pretendard JP Variable",
     Pretendard,
     -apple-system,
     BlinkMacSystemFont,

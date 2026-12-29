@@ -1,6 +1,5 @@
 import { StrictMode, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import "pretendard/dist/web/variable/pretendardvariable.css";
 import "@/globals.css";
 import button from "@/components/Button.module.css";
 import * as icons from "@/components/icons";
@@ -47,7 +46,7 @@ const typography = [
   ["--text-heading", "최근 재생한 음악", "화면 제목", 700],
   ["--text-title", "안개 숲", "곡 목록 제목", 600],
   ["--text-body", "플레이리스트에 추가", "메뉴·버튼", 600],
-  ["--text-meta", "여울 · 싱글", "부제·안내", 400],
+  ["--text-meta", "Mi7s3, 足立レイ · 싱글", "부제·안내", 400],
   ["--text-caption", "1:24 / 3:48", "시간·단축키", 500],
 ] as const;
 
@@ -133,7 +132,7 @@ function Typography() {
   return (
     <section id="type">
       <h2>타이포그래피</h2>
-      <p>Pretendard Variable · 일반 UI 6단계와 가사 전용 1단계</p>
+      <p>기본 글꼴은 Pretendard Variable입니다. 기본 글꼴에 없는 한자는 Pretendard JP Variable로 표시합니다.</p>
       <div className={styles.table}>
         {typography.map(([name, example, role, weight]) => (
           <Token key={name} name={name} className={styles.typeRow}>

@@ -1,7 +1,6 @@
 import { StrictMode } from "react";
 import { RenderBoundary } from "@/components/RenderBoundary";
 import { createRoot } from "react-dom/client";
-import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
 import { watchWebviewIdle } from "@/lib/webviewIdle";
 import { preparePlayback } from "@/lib/backgroundPlayback";
 import "./globals.css";

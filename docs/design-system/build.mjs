@@ -34,6 +34,7 @@ if (!script || !css || output.length !== 2) {
 
 const mit = await readFile(resolve(root, "LICENSE"), "utf8");
 const ofl = await readFile(new URL(import.meta.resolve("pretendard/dist/LICENSE.txt")), "utf8");
+const jpOfl = await readFile(new URL(import.meta.resolve("pretendard-jp/dist/LICENSE.txt")), "utf8");
 const html = `<!doctype html>
 <html lang="ko">
   <head>
@@ -49,6 +50,8 @@ MeloDesk, React, React DOM, Scheduler, IconMCP:
 ${mit}
 Pretendard:
 ${ofl}
+Pretendard JP:
+${jpOfl}
 */
 ${css.source.replace(/<\/style/gi, "<\\/style")}
     </style>
